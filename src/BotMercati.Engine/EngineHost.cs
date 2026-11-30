@@ -6,6 +6,7 @@ using BotMercati.Engine.Config;
 using BotMercati.Engine.Data;
 using BotMercati.Engine.Security;
 using BotMercati.Engine.Logging;
+using BotMercati.Engine.Market;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Logging;
 
@@ -78,6 +79,20 @@ public static class EngineHost
         builder.Services.AddSingleton(repos.Kv);
         builder.Services.AddSingleton(repos.Tax);
         builder.Services.AddSingleton(sp => new Backup(sp.GetRequiredService<Db>(), paths.Backups, sp.GetRequiredService<IClock>()));   // ruling P16
+
+        // Market data clients (ruling P16: every IClock consumer is built from the container)
+        builder.Services.AddHttpClient("market", c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(15);
+            c.DefaultRequestHeaders.UserAgent.ParseAdd($"Mozilla/5.0 (Windows NT 10.0; Win64; x64) BotMercati/{Version}");
+        });
+        builder.Services.AddSingleton(sp => new YahooStockData(sp.GetRequiredService<IHttpClientFactory>().CreateClient("market"), sp.GetRequiredService<IClock>(), sp.GetService<ILogger<YahooStockData>>()));
+        builder.Services.AddSingleton(sp => new StooqData(sp.GetRequiredService<IHttpClientFactory>().CreateClient("market"), cfg.Stocks.StooqSymbols));
+        builder.Services.AddSingleton<IStockData>(sp => new FallbackStockData(sp.GetRequiredService<YahooStockData>(), sp.GetRequiredService<StooqData>()));
+        builder.Services.AddSingleton(sp => new EcbFx(sp.GetRequiredService<IHttpClientFactory>().CreateClient("market"), sp.GetRequiredService<FxRepository>(), sp.GetRequiredService<IClock>(), sp.GetService<ILogger<EcbFx>>()));
+        builder.Services.AddSingleton<IFxRates>(sp => sp.GetRequiredService<EcbFx>());
+        builder.Services.AddSingleton(sp => new FearGreedClient(sp.GetRequiredService<IHttpClientFactory>().CreateClient("market")));
+        builder.Services.AddSingleton(sp => new MarketDataHub(sp.GetRequiredService<IClock>(), cfg.Risk.MaxDataAgeSeconds));
 
         builder.Services.AddSingleton<SqlitePoolReleaser>();   // container-created so host disposal releases pooled file handles
 

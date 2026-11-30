@@ -144,3 +144,23 @@ Done: `ORDER BY time_ms DESC, id DESC` (id is AUTOINCREMENT insertion order). Te
 Plan: only `Add` (INSERT OR IGNORE returning the existing id) dedups suggestions by key.
 Reality: Task 19 must look a suggestion up by its key before creating one.
 Done: added `public StockSuggestion? GetByKey(string key)` (SELECT on the UNIQUE `key`, null when absent); `Add` keeps its backstop behaviour. Asserted inside the existing suggestions test.
+
+## Task 15 — Market clients take IClock from DI (ruling P16)
+Plan: `MarketDataHub`, `YahooStockData` and `EcbFx` built with a captured clock.
+Reality: test hosts replace `IClock` in `configure`, which runs last; a captured clock would ignore the FakeClock.
+Done: every consumer is registered with `sp => new X(..., sp.GetRequiredService<IClock>(), ...)`; `IFxRates` resolves to the `EcbFx` singleton. Test `EngineHost_ResolvesMarketServices_WithTheClockFromDi`.
+
+## Task 15 — EurPerUnitAsync is the documented throwing exception (ruling P22)
+Plan: "data clients never throw to the caller except `OperationCanceledException`".
+Reality: `IFxRates.EurPerUnitAsync` must keep the pinned `InvalidOperationException("Cambio BCE non disponibile per …")` when no rate exists within 7 days. No behaviour change.
+Done: the rule now reads "…and `IFxRates.EurPerUnitAsync`, which throws `InvalidOperationException` when no rate exists within 7 days"; XML doc on the interface says so. Consumers (Tasks 19, 21) catch it and skip the work or show `—`. A failed ECB download is logged and ends in the same exception.
+
+## Task 15 — Stooq CSV parser is line-ending agnostic (ruling P23)
+Plan: CSV parsed without stating the line-ending style.
+Reality: `core.autocrlf=true` gives the fixture CRLF endings and real Stooq answers are CRLF.
+Done: `StringReader.ReadLine()` + `Trim()`; blank lines, the `Date` header and `No data` skipped; `ParseExact("yyyy-MM-dd")` and invariant `decimal.Parse` on trimmed fields; malformed rows skipped. Test `Stooq_ParserIgnoresLineEndings_SkipsMalformedAndNoData` covers CRLF, LF and CR. The ECB XML and Yahoo JSON parsers are line-ending independent (XDocument/JsonDocument); the CRLF ECB case is tested too.
+
+## Task 15 — Only finite, positive candles leave the clients
+Plan: Yahoo skips rows with any null.
+Reality: Indicators are NaN-sticky; a zero or negative price would poison them as well. A null volume (valid for some instruments) should not drop an otherwise good bar.
+Done: Yahoo and Stooq drop rows whose open/high/low/close is missing or not positive (a partly bad Yahoo row is logged once per symbol); a missing or negative volume becomes 0. Test `Yahoo_BadRows_DroppedAndGarbageNeverThrows`.
