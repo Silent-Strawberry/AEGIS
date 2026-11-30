@@ -27,8 +27,9 @@ public sealed class RiskManager(RiskLimits limits)
             if (ctx.PositionValueEurAfterOrder / ctx.BudgetEur > limits.MaxPositionWeight) return Refuse("peso della posizione oltre il massimo");
         }
         var q = ctx.Quote;
+        if (q.Bid <= 0 || q.Ask <= 0) return Refuse("quotazione non valida");
         var mid = (q.Ask + q.Bid) / 2;
-        if (mid > 0 && (q.Ask - q.Bid) / mid > limits.MaxSpread) return Refuse("spread troppo ampio");
+        if ((q.Ask - q.Bid) / mid > limits.MaxSpread) return Refuse("spread troppo ampio");
         return Ok;
     }
 

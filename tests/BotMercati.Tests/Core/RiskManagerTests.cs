@@ -99,4 +99,17 @@ public class RiskManagerTests
         Assert.True(RiskManager.IsProtective(OrderPurpose.EmergencyStop));
         Assert.False(RiskManager.IsProtective(OrderPurpose.Manual));
     }
+    [Fact] public void EmptyBook_RefusesNonProtective_ProtectiveExempt()
+    {
+        var ctx = Ctx() with { Quote = new Quote("BTC/EUR", 0m, 0m, 0m, Now) };
+        Assert.Contains("quotazione non valida", Rm.Check(Order(OrderPurpose.Entry, OrderSide.Buy), ctx).Reason);
+        Assert.True(Rm.Check(Order(OrderPurpose.StopExit, OrderSide.Sell), ctx).Allowed);
+    }
+    [Fact] public void DailyLoss_IsMeasuredOnBudget_NotOnDayStartEquity()
+    {
+        var ctx = Ctx() with { DayStartEquityEur = 12_000m, PeakEquityEur = 12_000m, BudgetEur = 10_000m };
+        var d = Rm.CheckHaltConditions(ctx with { EquityEur = 11_700m });
+        Assert.True(d.TriggerHalt); Assert.False(d.Allowed); Assert.Equal("limite di perdita giornaliera raggiunto", d.Reason);
+        Assert.True(Rm.CheckHaltConditions(ctx with { EquityEur = 11_701m }).Allowed);
+    }
 }
