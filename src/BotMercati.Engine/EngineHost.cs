@@ -79,6 +79,8 @@ public static class EngineHost
         builder.Services.AddSingleton(repos.Tax);
         builder.Services.AddSingleton(sp => new Backup(sp.GetRequiredService<Db>(), paths.Backups, sp.GetRequiredService<IClock>()));   // ruling P16
 
+        builder.Services.AddSingleton<SqlitePoolReleaser>();   // container-created so host disposal releases pooled file handles
+
         builder.Services.AddSingleton<SessionToken>();
         builder.Services.AddSingleton(sp => new LanAuth(sp.GetRequiredService<IClock>()));   // ruling P16
 
@@ -88,6 +90,7 @@ public static class EngineHost
         configure?.Invoke(builder);
 
         var app = builder.Build();
+        _ = app.Services.GetRequiredService<SqlitePoolReleaser>();   // instantiate so the container disposes it with the host
         app.UseMiddleware<SecurityMiddleware>();
         app.UseRouting();
         app.UseStaticFiles();   // after routing so the "/index.html" endpoint wins over the raw file

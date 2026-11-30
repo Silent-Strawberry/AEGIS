@@ -17,6 +17,11 @@ public class DbTests
             Assert.Contains(t, tables);
         Assert.Equal("wal", Query(c, "PRAGMA journal_mode")[0]);
     }
+    [Fact] public void SchemaVersion_UnmigratedFile_IsZero()
+    {
+        using var dir = new TempDir();
+        Assert.Equal(0, new Db(dir.File("fresh.db")).SchemaVersion());
+    }
     static List<string> Query(SqliteConnection c, string sql)
     { using var cmd = c.CreateCommand(); cmd.CommandText = sql; using var r = cmd.ExecuteReader(); var l = new List<string>(); while (r.Read()) l.Add(r.GetString(0)); return l; }
 }

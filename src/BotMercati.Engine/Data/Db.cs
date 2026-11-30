@@ -70,6 +70,8 @@ public sealed class Db
     static int SchemaVersionOn(SqliteConnection c)
     {
         using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'";
+        if (Convert.ToInt64(cmd.ExecuteScalar()) == 0) return 0;   // not migrated yet
         cmd.CommandText = "SELECT COALESCE(MAX(version), 0) FROM schema_migrations";
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
@@ -132,4 +134,10 @@ public sealed class Db
             CREATE INDEX ix_backtests_hash ON backtests(params_hash);
             """),
     ];
+}
+
+/// <summary>Created by the DI container, so disposing the host clears the SQLite connection pools (pooled handles lock the db file).</summary>
+public sealed class SqlitePoolReleaser : IDisposable
+{
+    public void Dispose() => SqliteConnection.ClearAllPools();
 }
