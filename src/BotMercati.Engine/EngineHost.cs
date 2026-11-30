@@ -3,6 +3,7 @@ using System.Reflection;
 using BotMercati.Core.Time;
 using BotMercati.Engine.Api;
 using BotMercati.Engine.Config;
+using BotMercati.Engine.Data;
 using BotMercati.Engine.Security;
 using BotMercati.Engine.Logging;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
@@ -59,6 +60,24 @@ public static class EngineHost
             writeToConsole: !options.Headless, maxFileBytes: cfg.LogMaxFileMb * 1_048_576L));
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
+
+        var db = new Db(paths.Database);
+        db.Migrate();
+        var repos = new Repositories(db);
+        builder.Services.AddSingleton(db);
+        builder.Services.AddSingleton(repos);
+        builder.Services.AddSingleton(repos.Orders);
+        builder.Services.AddSingleton(repos.Fills);
+        builder.Services.AddSingleton(repos.Positions);
+        builder.Services.AddSingleton(repos.StockPositions);
+        builder.Services.AddSingleton(repos.Journal);
+        builder.Services.AddSingleton(repos.Suggestions);
+        builder.Services.AddSingleton(repos.Candles);
+        builder.Services.AddSingleton(repos.Fx);
+        builder.Services.AddSingleton(repos.Backtests);
+        builder.Services.AddSingleton(repos.Kv);
+        builder.Services.AddSingleton(repos.Tax);
+        builder.Services.AddSingleton(sp => new Backup(sp.GetRequiredService<Db>(), paths.Backups, sp.GetRequiredService<IClock>()));   // ruling P16
 
         builder.Services.AddSingleton<SessionToken>();
         builder.Services.AddSingleton(sp => new LanAuth(sp.GetRequiredService<IClock>()));   // ruling P16

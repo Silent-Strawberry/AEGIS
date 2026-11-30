@@ -129,3 +129,18 @@ Done: set only when `path == "/"`, `path` equals `/index.html` (ordinal ignore c
 Plan: LanPort default might need a change in Task 13.
 Reality: `SecuritySettings.LanPort = 8791` is already a property initializer from Task 12.
 Done: no change; the `ListenEndpoints` test uses bare `new SecuritySettings { ... }` unchanged.
+
+## Task 14 — Backup takes IClock from DI (ruling P16)
+Plan: `Backup(db, paths.Backups, clock)` with a captured clock.
+Reality: test hosts replace `IClock` in `configure`, which runs last; a captured clock would ignore the replacement and the backup date would not follow the FakeClock.
+Done: `services.AddSingleton(sp => new Backup(sp.GetRequiredService<Db>(), paths.Backups, sp.GetRequiredService<IClock>()))`.
+
+## Task 14 — Journal query tie-breaker (ruling P20)
+Plan: `JournalRepository.Query` ordered by `time_ms DESC`.
+Reality: entries with the same timestamp came back in a plan-dependent order; Task 22 needs the newest `restart` row deterministically.
+Done: `ORDER BY time_ms DESC, id DESC` (id is AUTOINCREMENT insertion order). Test `Journal_SameTimestamp_NewestInsertFirst`.
+
+## Task 14 — SuggestionRepository.GetByKey (ruling P21)
+Plan: only `Add` (INSERT OR IGNORE returning the existing id) dedups suggestions by key.
+Reality: Task 19 must look a suggestion up by its key before creating one.
+Done: added `public StockSuggestion? GetByKey(string key)` (SELECT on the UNIQUE `key`, null when absent); `Add` keeps its backstop behaviour. Asserted inside the existing suggestions test.
