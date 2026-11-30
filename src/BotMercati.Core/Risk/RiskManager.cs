@@ -16,6 +16,9 @@ public sealed class RiskManager(RiskLimits limits)
         var age = (ctx.Now - ctx.Quote.Time).TotalSeconds;
         if (age > limits.MaxDataAgeSeconds) return Refuse($"dati vecchi: quotazione di {age:0} s fa");
         if (Math.Abs(ctx.ClockSkewMs) > limits.MaxClockSkewMs) return Refuse($"orologio sfasato di {ctx.ClockSkewMs} ms rispetto all'exchange");
+        var q = ctx.Quote;
+        // quotazione non valida: blocca ogni ordine, anche protettivo (un limite di vendita ~0 equivale a un market sell)
+        if (q.Bid <= 0 || q.Ask <= 0 || q.Ask < q.Bid || q.Last <= 0) return Refuse("quotazione non valida");
         if (IsProtective(order.Purpose)) return Ok;
         if (ctx.Halted) return Refuse("bot bloccato: consentite solo uscite protettive");
         if (ctx.AnomalyPause) return Refuse("pausa per prezzi anomali");
@@ -26,8 +29,6 @@ public sealed class RiskManager(RiskLimits limits)
             if (ctx.BudgetEur <= 0) return Refuse("budget del bot non impostato");
             if (ctx.PositionValueEurAfterOrder / ctx.BudgetEur > limits.MaxPositionWeight) return Refuse("peso della posizione oltre il massimo");
         }
-        var q = ctx.Quote;
-        if (q.Bid <= 0 || q.Ask <= 0) return Refuse("quotazione non valida");
         var mid = (q.Ask + q.Bid) / 2;
         if ((q.Ask - q.Bid) / mid > limits.MaxSpread) return Refuse("spread troppo ampio");
         return Ok;

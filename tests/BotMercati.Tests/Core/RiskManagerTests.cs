@@ -99,11 +99,25 @@ public class RiskManagerTests
         Assert.True(RiskManager.IsProtective(OrderPurpose.EmergencyStop));
         Assert.False(RiskManager.IsProtective(OrderPurpose.Manual));
     }
-    [Fact] public void EmptyBook_RefusesNonProtective_ProtectiveExempt()
+    [Fact] public void EmptyBook_RefusesEntry()
     {
         var ctx = Ctx() with { Quote = new Quote("BTC/EUR", 0m, 0m, 0m, Now) };
         Assert.Contains("quotazione non valida", Rm.Check(Order(OrderPurpose.Entry, OrderSide.Buy), ctx).Reason);
-        Assert.True(Rm.Check(Order(OrderPurpose.StopExit, OrderSide.Sell), ctx).Allowed);
+    }
+    [Theory]
+    [InlineData(0, 100, 100)]
+    [InlineData(100, 0, 100)]
+    [InlineData(101, 100, 100)]
+    [InlineData(100, 101, 0)]
+    public void InvalidQuote_BlocksProtectiveToo(double bid, double ask, double last)
+    {
+        var ctx = Ctx() with { Quote = new Quote("BTC/EUR", (decimal)bid, (decimal)ask, (decimal)last, Now) };
+        foreach (var purpose in new[] { OrderPurpose.StopExit, OrderPurpose.EmergencyStop })
+        {
+            var d = Rm.Check(Order(purpose, OrderSide.Sell), ctx);
+            Assert.False(d.Allowed);
+            Assert.Contains("quotazione non valida", d.Reason);
+        }
     }
     [Fact] public void DailyLoss_IsMeasuredOnBudget_NotOnDayStartEquity()
     {
