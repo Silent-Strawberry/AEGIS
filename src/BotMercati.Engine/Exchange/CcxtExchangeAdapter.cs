@@ -158,7 +158,7 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
             var trades = await Read(() => _cx.FetchMyTrades(s!, sinceMs), ct).ConfigureAwait(false);   // ccxt: null symbol = all markets
             foreach (var t in trades)
             {
-                var fill = CcxtMapping.ToFill(t, ids.For(t.order, null, t.id));
+                var fill = CcxtMapping.ToFill(t, ids.For(t.order, CcxtMapping.ClientIdOf(t), t.id));
                 if (fill.Time >= since) fills.Add(fill);
             }
         }

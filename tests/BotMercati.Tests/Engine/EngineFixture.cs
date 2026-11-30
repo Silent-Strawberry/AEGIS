@@ -1,0 +1,42 @@
+using BotMercati.Core.Model;
+using BotMercati.Core.Strategies;
+using BotMercati.Core.Tax;
+using BotMercati.Core.Time;
+using BotMercati.Engine.Bot;
+using BotMercati.Engine.Config;
+using BotMercati.Engine.Data;
+using BotMercati.Engine.Exchange;
+using BotMercati.Engine.Market;
+using BotMercati.Tests.Core;
+using Microsoft.Data.Sqlite;
+
+namespace BotMercati.Tests.Engine;
+
+public sealed class EngineFixture : IDisposable
+{
+    public readonly TempDir Dir = new();
+    public readonly FakeClock Clock; public readonly Repositories Repo; public readonly Journal Journal; public readonly MarketDataHub Hub; public readonly FakeExchange Ex;
+    public readonly AppConfig Config = new();
+    public BotState State; public Reconciler? Reconciler;
+    public EngineFixture(DateTimeOffset start, bool live = false)
+    {
+        Clock = new FakeClock(start);
+        var db = new Db(Dir.File("bm.db")); db.Migrate();
+        Repo = new Repositories(db); Journal = new Journal(Repo, Clock); Hub = new MarketDataHub(Clock); Journal.AttachMarketAlerts(Hub);
+        Ex = new FakeExchange(Clock, isPaper: !live);
+        Config.Crypto.BudgetEur = 10_000m; Config.Crypto.Watchlist = ["BTC/EUR"]; Config.Tax.CryptoRegime = TaxRegime.Dichiarativo;
+        var month = SyntheticCandles.FromCloses(Enumerable.Repeat(100m, 31), new DateTimeOffset(2026, 11, 1, 0, 0, 0, TimeSpan.Zero)); // 1 Nov … 1 Dec
+        foreach (var s in new[] { "BTC/EUR", "ETH/EUR" }) { Ex.Candles[s] = month; Ex.Rules[s] = new MarketRules(8, 2, 0.0001m, 5m); }
+        State = BotState.Load(Repo, Clock); State.Mode = live ? BotMode.Live : BotMode.Paper; State.Running = true; State.Save(Repo);
+    }
+    public void Quote(string symbol, decimal last, DateTimeOffset? at = null)          // bid/ask ± 0,10 at `at` (default now)
+    { var now = Clock.UtcNow; Clock.Set(at ?? now); Ex.SetQuote(symbol, last - 0.1m, last + 0.1m, last); Clock.Set(now); }
+    public void SeedPosition(PositionState p) => Repo.Positions.Upsert(p, State.IsPaper);
+    public CryptoBot NewBot(Func<string, IStrategy> strategyFor)                       // each call = an engine restart on the same database
+    {
+        State = BotState.Load(Repo, Clock);
+        Reconciler = new Reconciler(_ => Ex, Repo, Journal, State, () => Config, Clock);
+        return new CryptoBot(_ => Ex, Reconciler, Repo, Journal, Hub, State, () => Config, Clock, strategyFor);
+    }
+    public void Dispose() { SqliteConnection.ClearAllPools(); Dir.Dispose(); }
+}

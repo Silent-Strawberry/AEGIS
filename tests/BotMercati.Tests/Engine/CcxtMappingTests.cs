@@ -67,4 +67,12 @@ public class CcxtMappingTests
         Assert.Equal("3f2b8c1e9a4d4e7b8c215d6f7a8b9c0d", CcxtClientIds.ToExchange("myokx", id));   // OKX: 32 alphanumeric chars
         Assert.Equal(("clientOrderId", "client_order_id"), (CcxtClientIds.ParamName("bitvavo"), CcxtClientIds.ParamName("coinbase")));
     }
+    // task 17 carry-over 6: a fill of an OKX algo stop's child order is matched through info.algoClOrdId, else it stays ext-…
+    [Fact] public void Trade_ClientIdFromAlgoClOrdId()
+    {
+        Assert.Equal("3f2b8c1e9a4d4e7b8c215d6f7a8b9c0d",
+            CcxtMapping.ClientIdOf(new Cx.Trade { info = new Dictionary<string, object> { ["algoClOrdId"] = "3f2b8c1e9a4d4e7b8c215d6f7a8b9c0d", ["ordId"] = "child-1" } }));
+        Assert.Null(CcxtMapping.ClientIdOf(new Cx.Trade { info = new Dictionary<string, object> { ["algoClOrdId"] = "" } }));
+        Assert.Null(CcxtMapping.ClientIdOf(new Cx.Trade()));
+    }
 }

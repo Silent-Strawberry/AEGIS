@@ -284,3 +284,88 @@ Done: `PaperExchangeAdapter.PlaceStopLimitOrderAsync` turns that exception into 
 Plan: Bitvavo fills query each distinct symbol of `orders.GetOpen(false)` + `GetClosed(false, 200)`; our id comes from `orders.GetByExchangeOrderId(id)` or a client-id match among the same rows.
 Reality: those rows include orders sent to a previously connected exchange (the user can switch exchange). Their symbols would cost extra `FetchMyTrades` calls, and an exchange order id is unique only within one exchange.
 Done: only non-paper rows whose `ExchangeId` equals the adapter's are used: the symbol list, the client-id match, `GetByExchangeOrderId` and the order lookups for cancel and trigger detection. Test `Fills_BitvavoAsksEveryKnownSymbol_ForeignTradesAreExt` (Bitvavo per-symbol calls, `ext-` for foreign trades).
+
+## Task 17 — daily-loss test comment (ruling P01)
+Plan: `DailyLoss_HaltsPersists_StopExitStillPlaced_EntryRefused` commented `// 10 660 ≤ 11 000 × 0,97`.
+Reality: since Task 6 the daily loss is measured on the bot budget (spec 17.1).
+Done: the comment reads `// 10 660 ≤ 11 000 − 10 000 × 0,03 = 10 700`. Assertions and values unchanged.
+
+## Task 17 — client order ids are never reused, and never shared between accounts (rulings P07, P33)
+Plan: TryPlace used the first k in `base..base+4` whose id was absent or stored Cancelled/Rejected, with `base = TakeProfitStepsDone` and kv `skip:{id}`.
+Reality: FakeExchange and PaperExchange answer a known id with its current ack and create nothing, so a reused Cancelled/Rejected id would place nothing and overwrite the old row. The paper adapter reports the public exchange id, so paper and live hash to the same id on the day of a mode switch.
+Done: an open order with the same symbol and purpose → return. Then `k = base..base+4` with `base = TakeProfitStepsDone × 5` for TakeProfit, else 0: no row → use it unless kv `skip:{acct}:{id}` is set (then return); a row of the other account, Cancelled or Rejected → next k; any other state (Pending incl. "esito incerto", Open, PartiallyFilled, Filled) → return; five used → return silently. The minimum-size skip writes `skip:{acct}:{id}`. Emergency stops take the smallest k with no row in any state or account. Test `CancelledOrOtherAccountIds_AreNeverReused`.
+
+## Task 17 — the Reconciler never cancels an order it could not verify (ruling P26)
+Plan: a transient `FindOrderAsync` error left the order untouched; anything else was not specified.
+Reality: `FindOrderAsync` may throw a non-transient `ExchangeException` when closed orders could not be checked (Task 16), and the paper adapter answers Rejected "saldo insufficiente al momento dell'esecuzione" for a fill-time rejection (P74).
+Done: any `ExchangeException` leaves the order untouched (caught per order); a non-transient one also journals one `alert` per id (kv `alert.find:{id}`). Only `null` marks the order Cancelled with the brief's `order` text. The paper fill-time rejection is journaled as a `decision` with that message and the order takes the exchange's state (Rejected), never Cancelled. Tests `Reconciler_UnverifiableOrder_KeptUntouched_OneAlert`, `Reconciler_PaperFillTimeRejection_IsADecisionNotACancel`.
+
+## Task 17 — limit orders never carry a StopPrice (ruling P27)
+Plan: TryPlace passed the signal's StopPrice on the order request.
+Reality: a StopPrice on a limit order is meaningless and could be read as a stop by an adapter.
+Done: every `PlaceLimitOrderAsync` request is `new OrderRequest(id, symbol, side, qty, price, purpose, reason)` with `StopPrice = null`; `Signal.StopPrice` only feeds `order.meta:{id}` `stopDistance`. Only the emergency stop request (stop-limit) has a StopPrice.
+
+## Task 17 — ApplyFill computes cost before persisting, tax by difference (ruling P28)
+Plan: the fill and the realization were stored first, then the ledgers were rebuilt and `LedgerFor(isPaper).Record(r).TaxEur` gave the tax.
+Reality: the rebuilt cost ledger already contained the sell (cost understated, false "costo non documentato" alert), the tax ledger counted it twice, and `Record` throws on a late fill dated before the newest realization.
+Done: public `ApplyFill(Fill)` uses `state.IsPaper`; a private `ApplyFill(fill, isPaper)` skips `ext-` fills, unknown orders, other-account orders and stored fills; for a sell it rebuilds the cost ledger from the stored fills (paper from `paper.reset_at`, live after the assigned holdings), sells `min(qty, ledger.Quantity)` once, builds the realization and reads `TaxForYear(y)` before any write; then `Fills.Add` (false → nothing else written), `AddRealization`, `taxEur = TaxForYear(y) after − before`, and one "costo non documentato = zero" alert when the quantity was not fully covered. `Record` is never called. Test `SellFill_CostFromStoredBuys_TaxCountedOnce` (8,25 € then 41,25 € for 2026, one alert).
+
+## Task 17 — buys capped at MaxOrderEur, non-protective sells too (rulings P29, C01)
+Plan: buy quantity `BuyAmountEur / price`; sell quantity `min(pos × SellFraction, pos − open non-emergency sells)`.
+Reality: spec 17.1 makes 500 € a per-order cap; without it the risk manager refuses large trend entries and large take-profit/rebalance sells on every cycle.
+Done: buys `RoundAmount(min(BuyAmountEur, MaxOrderEur) / price)`; sells other than StopExit and EmergencyStop `RoundAmount(min(<sell qty>, MaxOrderEur / price))` (floored, so no overshoot). When the sell cap bites, the order reason (and so the `order` journal line) ends with "(ridotto al massimo per ordine (500 €))", using the configured value. TakeProfitStepsDone still advances on the capped fill (P35). A sell whose remaining quantity is ≤ 0 (everything already in open sells) returns before an id is used.
+
+## Task 17 — short history never aborts the cycle when giving a stop (ruling P30)
+Plan: an assigned "trend" holding with `InitialStopDistance == 0` got `ExitRules.InitialStopDistance(Atr(completed)[^1], AtrStopMultiplier)`.
+Reality: with fewer candles than the ATR period the value is NaN (or the series is empty) and `InitialStopDistance` throws.
+Done: only a finite ATR > 0 sets the stop; otherwise the stop stays 0 (no stop, no emergency stop) and one `decision` "dati insufficienti per lo stop di {symbol}" is journaled per symbol per Rome day (kv `stopdata:{acct}:{symbol}:{yyyy-MM-dd}`). The ATR uses the configured `TrendAtrParams.AtrPeriod` (default 14, the brief's `Atr(completed)`), so it matches the strategy's own entry stop. Test `AssignedTrendHolding_GetsAtrStop_ShortHistoryKeepsZeroOnceADay`.
+
+## Task 17 — daily candles refreshed on the UTC date (ruling P31)
+Plan: daily candles fetched at most once per symbol per Rome day.
+Reality: crypto daily candles close at 00:00 UTC, while the Rome day starts at 23:00/22:00 UTC.
+Done: the in-memory cache (keyed by exchange and symbol) refetches `GetDailyCandlesAsync(symbol, now − 400 d)` when absent or when the cached fetch's UTC date is before today's UTC date, and upserts every fetch into `Candles` with the exchange id as source. A failed refresh keeps the cached set and retries next cycle. Only completed candles with positive prices reach the strategies.
+
+## Task 17 — the emergency stop is refreshed every live cycle (ruling P32)
+Plan: the emergency stop was refreshed only after a TryPlace.
+Reality: spec 17.4 wants a stop-limit on every live position at all times.
+Done: in live mode while Running, the routine runs after each fresh, valid symbol is handled. An open EmergencyStop row (Pending included) is the existing stop; a Pending one is left for the Reconciler. The new id is picked (smallest free k) before the old stop is cancelled, and nothing is placed unless the exchange confirms the cancel. The keep rule is unchanged. A Rejected stop is retried with the next k only when quantity or stop changed or after 15 minutes (kv `es.retry:{acct}:{symbol}`), and its `decision` is journaled once per (symbol, error, Rome day) (kv `alert.es:{acct}:{symbol}:{yyyy-MM-dd}`). Test `EmergencyStop_KeptWhileStopMovesLessThan1Pct_ReplacedAfter`.
+
+## Task 17 — shared review-alert helper (ruling P34)
+Plan: the −20 %/−35 % review rule and text lived inside CryptoBot.
+Reality: Task 19 needs the same rule and text for stocks.
+Done: `public static class ReviewAlerts` (`Bot/ReviewAlerts.cs`) with `NextLevel(drop, stored)` and `Message(symbol, level, lastText, at)`; CryptoBot stores the returned level in kv `crypto.review:{acct}:{symbol}`. Texts unchanged.
+
+## Task 17 — FilledQuantity and take-profit steps come only from fills (ruling P35)
+Plan: SyncAsync copied the exchange's state and filled quantity; a TakeProfit order reaching Filled incremented TakeProfitStepsDone.
+Reality: copying the exchange's filled quantity and then adding each fill counts it twice.
+Done: the Reconciler copies only the exchange's State (plus a missing exchange order id and the error); placement stores the ack's state with FilledQuantity 0. `ApplyFill` sets `after = before + qty`, state `after ≥ qty ? Filled : (Cancelled stays Cancelled, else PartiallyFilled)`, and increments TakeProfitStepsDone when `before < Request.Quantity ≤ after`.
+
+## Task 17 — config-derived objects rebuilt every cycle (ruling P36)
+Plan: the constructor built the risk manager, trend parameters and default strategy factory.
+Reality: settings changed in the UI must apply at the next cycle without a restart.
+Done: the constructor stores only the injected `strategyFor`; each cycle reads `config()` once and builds `RiskManager`, `TrendAtrParams` and the default `StrategyFactory` delegate. The price window, daily-candle cache and capabilities cache stay on the instance. `StopAsync`, `RemoveEmergencyStopsAsync`, `Unhalt` and `GetEquity` read `config()` at call time.
+
+## Task 17 — paper ledgers start at paper.reset_at (ruling P37)
+Plan: paper cost and tax ledgers replayed every paper fill and realization.
+Reality: a SIMULAZIONE reset must start a clean portfolio, as equity does.
+Done: the paper cost ledger replays `Fills.Since(paper.reset_at)`; `LedgerFor(true)` replays realizations dated on or after the Rome date of `paper.reset_at`. Live ledgers unchanged.
+
+## Task 17 — an invalid quote sends nothing (rulings P73, C04)
+Plan: only stale or missing quotes skipped a symbol.
+Reality: TrendAtr divides by price and ExitRules reads Last = 0 as a stop hit; a sell limit computed from bid 0 would be a market sell, and the minimum check would mark the exit's id as skipped for good.
+Done: at the top of step 5 a quote with Bid ≤ 0, Ask ≤ 0, Ask < Bid or Last ≤ 0 skips the symbol: no strategy, ExitRules, order, emergency-stop refresh or skip marker. One `decision` (P73) and one `alert` (C04) per (symbol, episode), deduped with kv `alert.badquote:{acct}:{symbol}` and re-armed by the next valid quote. An emergency stop already on the exchange stays. Invalid quotes also never enter the anomaly window and never value positions for the halt check (the check waits for valid prices). Test `InvalidQuote_NoProtectiveSell_KeepsEmergencyStop`.
+
+## Task 17 — fill sync pages through fills (carry-over 4)
+Plan: one `GetFillsSinceAsync(null, since)` call per sync.
+Reality: `CcxtExchangeAdapter` does not paginate `FetchMyTrades`, so a long downtime could return only the first page.
+Done: SyncAsync repeats with `since = last fill time + 1 ms` while a page contains fills not stored yet, up to 20 pages per sync (the next sync continues from the newest stored fill). FakeExchange gained an optional `FillsPageSize` (default unlimited, existing behaviour unchanged). Test `Sync_PagesThroughFills`.
+
+## Task 17 — OKX algo-stop fills matched through info.algoClOrdId (carry-over 6)
+Plan: a fill whose order id is unknown is `ext-<order id>`.
+Reality: when an OKX trigger stop fires, the child order gets a new ordId, so the stop's fills would surface as `ext-…`.
+Done: `CcxtMapping.ClientIdOf(Cx.Trade)` reads `info.algoClOrdId`, and `GetFillsSinceAsync` passes it as the client id to the existing our-id resolution; without it the fill stays `ext-…`. Whether OKX trades carry that field still needs the live check recorded for REALE on OKX. Bitvavo is unaffected. Test `Trade_ClientIdFromAlgoClOrdId`.
+
+## Task 17 — cases the brief leaves open
+Plan: no rule for a failed server-time call, unconfirmed cancels, unexpected placement exceptions, buys other than Entry/Pac, a failed book read, or the BotState member kind.
+Reality: each needs a safe default.
+Done: (1) a failed `GetServerTimeMsAsync` keeps the last measured skew (0 before the first). (2) A row becomes Cancelled only when the exchange confirms the cancel; `StopAsync` counts only confirmed ones, and while the bot is stopped each cycle retries cancelling open Entry/TakeProfit/Rebalance/Pac rows (e.g. an "esito incerto" order the Reconciler later finds open). A sell is not sent unless the symbol's emergency stop cancel is confirmed. (3) An `ArgumentException` from a place call (price guard) is stored Rejected; any other exception is stored Pending "esito incerto: …" for the Reconciler. (4) Every buy writes `order.meta:{id}` (Rebalance too); a buy without meta opens a position owned by "pac", "rebalance" or "manual" by purpose. (5) `BotState` members are auto-properties rather than fields (same use, JSON-serializable). (6) A depth read failure on a non-protective order refuses it once ("profondità del book non disponibile").

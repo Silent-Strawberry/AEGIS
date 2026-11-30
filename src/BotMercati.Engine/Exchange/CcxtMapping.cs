@@ -174,6 +174,13 @@ public static class CcxtMapping
         return o.info != null && o.info.TryGetValue("algoClOrdId", out var v) && v is string s && s.Length > 0 ? s : null;
     }
 
+    /// <summary>
+    /// The client id a trade carries, for fills of an OKX algo stop's child order (new ordId): <c>info.algoClOrdId</c>
+    /// when present, else null (the fill stays "ext-…"). Live check required before REALE on OKX (task 17 carry-over 6).
+    /// </summary>
+    internal static string? ClientIdOf(Cx.Trade t) =>
+        t.info != null && t.info.TryGetValue("algoClOrdId", out var v) && v is string s && s.Length > 0 ? s : null;
+
     static DateTimeOffset? Time(long? ms) => ms is { } v ? DateTimeOffset.FromUnixTimeMilliseconds(v) : null;
 }
 

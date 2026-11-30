@@ -41,6 +41,8 @@ public sealed class FakeExchange : ICryptoExchange
     public List<OrderRequest> Placed { get; } = new();
     public List<string> Cancelled { get; } = new();
     public Exception? FailAlways { get; set; }
+    /// <summary>When set, <see cref="GetFillsSinceAsync"/> returns at most this many fills, oldest first (an unpaginated exchange page).</summary>
+    public int? FillsPageSize { get; set; }
 
     /// <summary>Time = clock.UtcNow; <paramref name="last"/> defaults to (bid + ask) / 2.</summary>
     public void SetQuote(string symbol, decimal bid, decimal ask, decimal? last = null)
@@ -135,7 +137,8 @@ public sealed class FakeExchange : ICryptoExchange
             .Select(e => e.Ack).ToList());
 
     public Task<IReadOnlyList<Fill>> GetFillsSinceAsync(string? symbol, DateTimeOffset since, CancellationToken ct) =>
-        Run<IReadOnlyList<Fill>>(nameof(GetFillsSinceAsync), () => _fills.Where(f => f.Time >= since && (symbol is null || f.Symbol == symbol)).ToList());
+        Run<IReadOnlyList<Fill>>(nameof(GetFillsSinceAsync), () => _fills.Where(f => f.Time >= since && (symbol is null || f.Symbol == symbol))
+            .OrderBy(f => f.Time).Take(FillsPageSize ?? int.MaxValue).ToList());
 
     public Task<OrderAck?> FindOrderAsync(string clientOrderId, string symbol, CancellationToken ct) =>
         Run<OrderAck?>(nameof(FindOrderAsync), () => _orders.TryGetValue(clientOrderId, out var e) ? e.Ack : null);
