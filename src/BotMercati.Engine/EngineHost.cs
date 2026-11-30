@@ -85,7 +85,7 @@ public static class EngineHost
         {
             c.Timeout = TimeSpan.FromSeconds(15);
             c.DefaultRequestHeaders.UserAgent.ParseAdd($"Mozilla/5.0 (Windows NT 10.0; Win64; x64) BotMercati/{Version}");
-        });
+        }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) });   // DNS refresh for the 24/7 engine
         builder.Services.AddSingleton(sp => new YahooStockData(sp.GetRequiredService<IHttpClientFactory>().CreateClient("market"), sp.GetRequiredService<IClock>(), sp.GetService<ILogger<YahooStockData>>()));
         builder.Services.AddSingleton(sp => new StooqData(sp.GetRequiredService<IHttpClientFactory>().CreateClient("market"), cfg.Stocks.StooqSymbols));
         builder.Services.AddSingleton<IStockData>(sp => new FallbackStockData(sp.GetRequiredService<YahooStockData>(), sp.GetRequiredService<StooqData>()));

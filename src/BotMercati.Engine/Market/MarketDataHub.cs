@@ -62,20 +62,43 @@ public sealed class MarketDataHub
             alert = Evaluate(symbol, e, now);
             point = Point(e, now);
         }
-        QuoteChanged?.Invoke(symbol, point);
-        if (alert is not null) Alert?.Invoke(alert);
+        Deliver([(symbol, point, alert)]);
     }
 
     public void EvaluateStaleness()
     {
-        var raised = new List<(MarketAlert Alert, DataPoint<Quote> Point)>();
+        var raised = new List<(string Symbol, DataPoint<Quote> Point, MarketAlert? Alert)>();
         lock (_gate)
         {
             var now = _clock.UtcNow;
             foreach (var (symbol, e) in _entries)
-                if (Evaluate(symbol, e, now) is { } a) raised.Add((a, Point(e, now)));
+                if (Evaluate(symbol, e, now) is { } a) raised.Add((symbol, Point(e, now), a));
         }
-        foreach (var (a, p) in raised) { QuoteChanged?.Invoke(a.Symbol, p); Alert?.Invoke(a); }
+        Deliver(raised);
+    }
+
+    // Every alert and change is delivered even when a subscriber throws (the stale state is already recorded, so a lost
+    // alert would never be re-raised). Alert goes first; exceptions are rethrown once at the end.
+    void Deliver(IEnumerable<(string Symbol, DataPoint<Quote> Point, MarketAlert? Alert)> items)
+    {
+        List<Exception>? errors = null;
+        void Call(Delegate? d, params object?[] args)
+        {
+            if (d is null) return;
+            foreach (var h in d.GetInvocationList())
+            {
+                try { h.DynamicInvoke(args); }
+                catch (System.Reflection.TargetInvocationException ex) { (errors ??= []).Add(ex.InnerException ?? ex); }
+                catch (Exception ex) { (errors ??= []).Add(ex); }
+            }
+        }
+        foreach (var (symbol, point, alert) in items)
+        {
+            if (alert is not null) Call(Alert, alert);
+            Call(QuoteChanged, symbol, point);
+        }
+        if (errors is { Count: 1 }) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(errors[0]).Throw();
+        if (errors is { Count: > 1 }) throw new AggregateException(errors);
     }
 
     public DataPoint<int> FearGreed

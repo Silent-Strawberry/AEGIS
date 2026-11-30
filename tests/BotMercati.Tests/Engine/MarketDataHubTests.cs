@@ -105,4 +105,22 @@ public class MarketDataHubTests
         Assert.Same(host.App.Services.GetRequiredService<EcbFx>(), host.App.Services.GetRequiredService<IFxRates>());
         Assert.NotNull(host.App.Services.GetRequiredService<FearGreedClient>());
     }
+    [Fact] public void ThrowingSubscribers_DoNotLoseAlerts_ThenRethrow()
+    {
+        var clock = new FakeClock(T("2026-12-01T10:00:00Z"));
+        var hub = new MarketDataHub(clock); var alerts = new List<MarketAlert>();
+        hub.QuoteChanged += (_, _) => throw new InvalidOperationException("ui down");
+        hub.Alert += _ => throw new InvalidOperationException("telegram down");
+        hub.Alert += alerts.Add;
+        foreach (var s in new[] { "BTC/EUR", "ETH/EUR" })
+            Assert.Throws<InvalidOperationException>(() => hub.UpdateQuote(MarketKind.Crypto, s, new Quote(s, 1m, 1m, 1m, clock.UtcNow), null));   // fresh: only QuoteChanged throws, rethrown as is
+        alerts.Clear();
+        clock.Advance(TimeSpan.FromSeconds(121));
+        var ex = Assert.ThrowsAny<Exception>(hub.EvaluateStaleness);
+        Assert.Equal(2, alerts.Count);                                                            // both symbols alerted despite the throws
+        Assert.Equal(new[] { "BTC/EUR", "ETH/EUR" }, alerts.Select(a => a.Symbol).OrderBy(x => x));
+        Assert.IsType<AggregateException>(ex);
+        hub.EvaluateStaleness();                                                                  // already reported: no repeat, no throw from alerts
+        Assert.Equal(2, alerts.Count);
+    }
 }

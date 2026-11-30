@@ -164,3 +164,23 @@ Done: `StringReader.ReadLine()` + `Trim()`; blank lines, the `Date` header and `
 Plan: Yahoo skips rows with any null.
 Reality: Indicators are NaN-sticky; a zero or negative price would poison them as well. A null volume (valid for some instruments) should not drop an otherwise good bar.
 Done: Yahoo and Stooq drop rows whose open/high/low/close is missing or not positive (a partly bad Yahoo row is logged once per symbol); a missing or negative volume becomes 0. Test `Yahoo_BadRows_DroppedAndGarbageNeverThrows`.
+
+## Task 15 — FakeHttpHandler.Requests is a snapshot IReadOnlyList (controller ruling)
+Plan: `Requests` is a `List<HttpRequestMessage>`.
+Reality: the handler may be hit from several tasks; a live list would race.
+Done: `Requests` returns a thread-safe snapshot `IReadOnlyList<HttpRequestMessage>`; planned consumers only use Count/Select/Last/indexing.
+
+## Task 15 — history cache keyed by symbol and range (controller ruling)
+Plan: at most one request per 60 s per symbol and kind.
+Reality: a cached short range cannot serve a later, longer `from`.
+Done: the Yahoo history cache key is symbol + range; the quote cache is per symbol.
+
+## Task 15 — hub delivers every alert despite throwing subscribers
+Plan: events raised outside the lock.
+Reality: the stale state is recorded before delivery, so a throwing subscriber would lose an alert that is never re-raised.
+Done: `Alert` is raised before `QuoteChanged`; each handler is invoked separately, all items are delivered, then the single exception (or an AggregateException) is rethrown. Test `ThrowingSubscribers_DoNotLoseAlerts_ThenRethrow`.
+
+## Task 15 — "market" HttpClient rotates connections
+Plan: plain named client.
+Reality: singletons keep their client for the whole process, so the factory never rotates the handler (stale DNS in a 24/7 engine).
+Done: `ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { PooledConnectionLifetime = 5 min })`.

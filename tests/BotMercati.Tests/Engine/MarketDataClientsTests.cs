@@ -51,6 +51,18 @@ public class MarketDataClientsTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => y.GetQuoteAsync("CCC", cts.Token));
     }
 
+    [Fact] public async Task MissingOrNegativeVolume_KeepsTheRowWithVolumeZero()
+    {
+        var json = Fixture.Text("yahoo_chart_eni.json").Replace("\"volume\":[1000,2000,null]", "\"volume\":[null,-5,null]");
+        var y = new YahooStockData(new HttpClient(new FakeHttpHandler(_ => FakeHttpHandler.Text(json))), new FakeClock(T0));
+        var c = await y.GetDailyAsync("ENI.MI", new DateOnly(2026, 11, 1), default);
+        Assert.Equal(new[] { 0m, 0m }, c.Select(x => x.Volume));
+        var csv = "Date,Open,High,Low,Close\n2026-11-26,233.0,235.0,232.1,234.4\n2026-11-27,1,2,1,2,-7\n";   // 5 columns, then negative volume
+        var s = new StooqData(new HttpClient(new FakeHttpHandler(_ => FakeHttpHandler.Text(csv))));
+        var d = await s.GetDailyAsync("AAPL", new DateOnly(2026, 11, 1), default);
+        Assert.Equal(new[] { 0m, 0m }, d.Select(x => x.Volume));
+    }
+
     [Fact] public async Task Stooq_CsvWithSymbolMap_HistoryOnly_FallbackWhenYahooEmpty()
     {
         var http = Serve("stooq_aapl.csv");
