@@ -15,8 +15,10 @@ public static class Performance
 {
     /// <summary>
     /// Statistiche di una curva del capitale. Ratios are fractions; MaxDrawdown is &lt;= 0; Sharpe is annualized with √252.
+    /// <paramref name="priorTrades"/> (ruling C03) only seed the positions of the WinRate walk; they are never counted.
     /// </summary>
-    public static PerformanceStats Compute(IReadOnlyList<(DateTimeOffset Time, decimal Equity)> curve, IReadOnlyList<BacktestTrade> trades, double exposure)
+    public static PerformanceStats Compute(IReadOnlyList<(DateTimeOffset Time, decimal Equity)> curve, IReadOnlyList<BacktestTrade> trades, double exposure,
+        IReadOnlyList<BacktestTrade>? priorTrades = null)
     {
         if (curve.Count == 0) return new PerformanceStats(0, 0, 0, 0, 0, 0, 0m);
         var (firstTime, first) = curve[0];
@@ -49,29 +51,41 @@ public static class Performance
             if (sd > 0) sharpe = mean / sd * Math.Sqrt(252);
         }
 
-        return new PerformanceStats(cagr, (double)maxDd, sharpe, WinRate(trades), exposure, trades.Count, last);
+        return new PerformanceStats(cagr, (double)maxDd, sharpe, WinRate(trades, priorTrades), exposure, trades.Count, last);
     }
 
-    // ruling P11: per-symbol quantity and cost never go below 0 and a sell with nothing tracked is not a closed trip
-    static double WinRate(IReadOnlyList<BacktestTrade> trades)
+    static double WinRate(IReadOnlyList<BacktestTrade> trades, IReadOnlyList<BacktestTrade>? priorTrades)
     {
         var held = new Dictionary<string, (decimal Qty, decimal Cost)>();
+        foreach (var t in priorTrades ?? Array.Empty<BacktestTrade>()) Walk(held, t);
         int wins = 0, sells = 0;
         foreach (var t in trades)
-        {
-            var (qty, cost) = held.GetValueOrDefault(t.Symbol);
-            if (t.Side == OrderSide.Buy)
+            if (Walk(held, t) is { } win)
             {
-                held[t.Symbol] = (qty + t.Quantity, cost + t.Price * t.Quantity + t.Fee);
-                continue;
+                sells++;
+                if (win) wins++;
             }
-            if (qty <= 0) continue;
-            var avgCost = cost / qty;
-            sells++;
-            if (t.Price * t.Quantity - t.Fee - avgCost * t.Quantity > 0) wins++;
-            var sold = Math.Min(t.Quantity, qty);
-            held[t.Symbol] = sold == qty ? (0m, 0m) : (qty - sold, Math.Max(0m, cost - cost * sold / qty));
-        }
         return sells == 0 ? 0.0 : (double)wins / sells;
+    }
+
+    /// <summary>
+    /// Applies one trade to the per-symbol quantity and cost (buy notional plus buy fee); returns whether a closed trip won,
+    /// or null when the trade is not a closed trip. Ruling P11: quantity and cost never go below 0 and a sell with nothing
+    /// tracked is not a closed trip.
+    /// </summary>
+    static bool? Walk(Dictionary<string, (decimal Qty, decimal Cost)> held, BacktestTrade t)
+    {
+        var (qty, cost) = held.GetValueOrDefault(t.Symbol);
+        if (t.Side == OrderSide.Buy)
+        {
+            held[t.Symbol] = (qty + t.Quantity, cost + t.Price * t.Quantity + t.Fee);
+            return null;
+        }
+        if (qty <= 0) return null;
+        var avgCost = cost / qty;
+        var win = t.Price * t.Quantity - t.Fee - avgCost * t.Quantity > 0;
+        var sold = Math.Min(t.Quantity, qty);
+        held[t.Symbol] = sold == qty ? (0m, 0m) : (qty - sold, Math.Max(0m, cost - cost * sold / qty));
+        return win;
     }
 }

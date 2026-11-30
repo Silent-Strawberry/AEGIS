@@ -41,4 +41,13 @@ public class PerformanceTests
         var s = Performance.Compute(Curve(100m, 101m, 102m), t, 0.5);
         Assert.Equal((1.0, 3), (s.WinRate, s.TradeCount));
     }
+    // ruling C03: prior trades seed the positions of the WinRate walk but are never counted
+    [Fact] public void WinRate_PriorTradesSeedPositions_NotCounted()
+    {
+        var prior = new[] { new BacktestTrade(T0, "X", OrderSide.Buy, 10m, 100m, 0m, 0m, "in"),
+                            new BacktestTrade(T0.AddDays(1), "X", OrderSide.Sell, 5m, 90m, 0m, 0m, "loss") };
+        var t = new[] { new BacktestTrade(T0.AddDays(2), "X", OrderSide.Sell, 5m, 120m, 0m, 0m, "win") };
+        var s = Performance.Compute(Curve(100m, 101m), t, 0.5, prior);
+        Assert.Equal((1.0, 1), (s.WinRate, s.TradeCount));
+    }
 }

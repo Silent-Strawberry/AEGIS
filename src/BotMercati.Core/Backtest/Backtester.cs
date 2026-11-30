@@ -112,11 +112,7 @@ public static class Backtester
                     if (index[inst.Symbol].TryGetValue(d, out var ci)) Step(inst, ci);
 
                 if (cfg.ApplyTaxes && cfg.Regime == TaxRegime.Dichiarativo && (di == dates.Count - 1 || dates[di + 1].Year != d.Year))
-                {
-                    var due = tax.TaxForYear(d.Year);
-                    cash -= due;
-                    taxesPaid += due;
-                }
+                    PayTax(tax.TaxForYear(d.Year));
 
                 var positionsValue = positions.Sum(kv => kv.Value.Quantity * lastClose[kv.Key]);
                 equity = cash + positionsValue;
@@ -146,17 +142,20 @@ public static class Backtester
             var cut = split ? TimeOf(dates[k]) : DateTimeOffset.MaxValue;
             var crypto = cfg.Instruments.Any(i => i.Market == MarketKind.Crypto);
 
-            PerformanceStats Stats(int from, int to, IReadOnlyList<BacktestTrade> segTrades, Func<EquityPoint, decimal> value, double? exp)
+            PerformanceStats Stats(int from, int to, IReadOnlyList<BacktestTrade> segTrades, Func<EquityPoint, decimal> value, double? exp,
+                IReadOnlyList<BacktestTrade>? prior = null)
             {
                 var seg = curve.Skip(from).Take(to - from).ToList();
                 var s = Performance.Compute(seg.Select(p => (p.Time, value(p))).ToList(), segTrades,
-                    exp ?? (to > from ? exposure.Skip(from).Take(to - from).Average() : 0.0));
+                    exp ?? (to > from ? exposure.Skip(from).Take(to - from).Average() : 0.0), prior);
                 return crypto ? s with { Sharpe = s.Sharpe * Math.Sqrt(365.0 / 252.0) } : s;
             }
 
-            var stats = Stats(0, k, trades.Where(t => t.Time < cut).ToList(), p => p.Equity, null);
+            var inSampleTrades = trades.Where(t => t.Time < cut).ToList();
+            var stats = Stats(0, k, inSampleTrades, p => p.Equity, null);
             var bhStats = Stats(0, k, bhTrades.Where(t => t.Time < cut).ToList(), p => p.BuyAndHold, 1.0);
-            var oos = split ? Stats(k - 1, n, trades.Where(t => t.Time >= cut).ToList(), p => p.Equity, null) : null;
+            // ruling C03: the out-of-sample WinRate walk starts from the positions bought in-sample
+            var oos = split ? Stats(k - 1, n, trades.Where(t => t.Time >= cut).ToList(), p => p.Equity, null, inSampleTrades) : null;
 
             var warnings = new List<string>();
             if (series.Values.Any(l => l.Count < MinCandles)) warnings.Add(FewDataWarning);
@@ -258,7 +257,7 @@ public static class Backtester
                 // ruling P10: the realization date is the candle's own UTC date
                 var o = tax.Record(new Realization(sym, inst.TaxCategory, DateOf(c.Time), qty * price, cost, fee));
                 taxEur = o.TaxEur;
-                if (cfg.Regime == TaxRegime.Amministrato) { cash -= o.TaxEur; taxesPaid += o.TaxEur; }
+                if (cfg.Regime == TaxRegime.Amministrato) PayTax(o.TaxEur);
             }
             if (ledger.Quantity <= 0) positions.Remove(sym);
             else positions[sym] = pos with
@@ -268,6 +267,15 @@ public static class Backtester
             };
             sellCapped |= capped;
             Record(new BacktestTrade(c.Time, sym, OrderSide.Sell, qty, price, fee, taxEur, reason));
+        }
+
+        // ruling C02: a tax payment is a withdrawal, not a trading loss, so the halt references drop with the cash
+        void PayTax(decimal amount)
+        {
+            cash -= amount;
+            taxesPaid += amount;
+            dayStart -= amount;
+            peak -= amount;
         }
 
         bool Allowed(string sym, Candle c, OrderSide side, decimal qty, decimal price, OrderPurpose purpose, string reason, decimal positionValueAfter)

@@ -74,3 +74,13 @@ Done: buy-and-hold trades live in a private list used only for `BuyAndHoldStats`
 Plan: sell quantity `pos.Quantity × SellFraction`; buy quantity `spend / (price × (1 + fee))`.
 Reality: `rm.Check` refuses any non-protective order above `MaxOrderEur` (spec 17.1: the 500 € cap is per order), so a TakeProfit tranche, SMA200 half sale or trim above the cap was refused and the position never reduced. In `System.Decimal`, `(500 / p) × p` can overshoot 500 by about 1e-26 (e.g. p = 50,0137), so an order sized exactly at the cap was still refused; with FeeRate 0 the buy formula overshoots the same way.
 Done: non-protective sells use `qty = Math.Min(qty, Math.Round(MaxOrderEur / price, 10, MidpointRounding.ToZero))`; stop exits (`StopExit`) are never capped; the rest of a one-shot signal is not chased. Buys use `qty = Math.Round(spend / (price × (1 + fee)), 10, MidpointRounding.ToZero)`. When a cap reduced an executed sell, the warning `"Vendite ridotte al massimo per ordine"` follows the "Ordini rifiutati" warning. Tests `RebalanceSell_CappedAtMaxOrderEur_RestStaysHeld`, `StopExit_NeverCapped`, `OrdersAtCap_ZeroFee_FlooredNotRefused`.
+
+## Task 10 — taxes are withdrawals for halt checks (ruling C02)
+Plan: tax taken out of cash (Amministrato withholding at each sale, Dichiarativo `cash −= TaxForYear` at year end) lowered the equity seen by `CheckHaltConditions` while `dayStart` and `peak` stayed put.
+Reality: a tax payment is a withdrawal, not a trading loss; spec 17.1's halts measure trading results. A year-end tax above 3 % of the budget halted the bot on 31/12 and refused every entry for the rest of a multi-year run.
+Done: every tax payment lowers `cash`, `dayStart` and `peak` by the same amount (one `PayTax` helper), before that day's `CheckHaltConditions`. Test `TaxPayments_DoNotTriggerHalt` (Dichiarativo 330 € on 31/12 then an entry on 03/01; Amministrato 390 € withheld then a later entry; no "Blocco di rischio").
+
+## Task 10 — OOS win rate seeded with in-sample positions (ruling C03)
+Plan: `Performance.Compute(curve, trades, exposure)`; the out-of-sample WinRate walk started empty, so sells of positions bought in-sample were not closed trips (ruling P11) and OOS WinRate was often 0.
+Reality: those sells are real closed trips of the out-of-sample segment.
+Done: backward-compatible contract addition `Performance.Compute(curve, trades, exposure, IReadOnlyList<BacktestTrade>? priorTrades = null)`; prior trades only seed the per-symbol qty/cost of the WinRate walk and are never counted in TradeCount or WinRate. The backtester passes the in-sample trades when computing `OutOfSample`. Tests `WinRate_PriorTradesSeedPositions_NotCounted` and `OutOfSampleWinRate_SeededWithInSamplePositions` (OOS WinRate 1, TradeCount 1).

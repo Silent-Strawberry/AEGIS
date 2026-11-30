@@ -201,6 +201,36 @@ public class BacktesterTests
         Assert.DoesNotContain(SellCapped, r.Warnings);
     }
 
+    // ruling C02: taxes are withdrawals, never a daily loss or a drawdown
+    [Fact] public void TaxPayments_DoNotTriggerHalt()
+    {
+        var haltLimits = new RiskLimits(MaxPositionWeight: 1m, MaxOrderEur: 1_000_000m);   // 3 % daily loss, 15 % drawdown of 10 000 €
+        Signal Out(MarketSnapshot s) => new(SignalAction.Sell, s.Instrument.Symbol, 1m, 0m, OrderPurpose.Rebalance, "out");
+
+        // Dichiarativo crypto: +1 000 € in December → 330 € (> 300 €) paid on 31/12/2026; entry signal on 02/01/2027
+        var c = SyntheticCandles.FromCloses(new[] { 100m, 100m }.Concat(Enumerable.Repeat(200m, 15)), new DateTimeOffset(2026, 12, 20, 0, 0, 0, TimeSpan.Zero));
+        var k = Backtester.Run(Cfg(Btc, c, taxes: true, regime: TaxRegime.Dichiarativo) with { Limits = haltLimits },
+            new ScriptedStrategy((s, p) => (s.Daily.Count - 1) switch { 0 or 13 => BuySig(s), 2 => Out(s), _ => NoSig(s) }));
+        Assert.Equal(330m, k.TaxesPaidEur);
+        Assert.Contains(k.Trades, t => t.Side == OrderSide.Buy && t.Time == c[14].Time);
+        Assert.DoesNotContain(k.Warnings, w => w.StartsWith("Blocco di rischio"));
+
+        // Amministrato: +1 500 € → 390 € withheld on the sale day; a later entry still executes
+        var a = Backtester.Run(Cfg(Eni, SyntheticCandles.FromCloses(new[] { 100m, 100m }.Concat(Enumerable.Repeat(250m, 6)), Start), taxes: true) with { Limits = haltLimits },
+            new ScriptedStrategy((s, p) => (s.Daily.Count - 1) switch { 0 or 4 => BuySig(s), 2 => Out(s), _ => NoSig(s) }));
+        Assert.Equal(390m, a.TaxesPaidEur);
+        Assert.Equal(2, a.Trades.Count(t => t.Side == OrderSide.Buy));
+        Assert.DoesNotContain(a.Warnings, w => w.StartsWith("Blocco di rischio"));
+    }
+
+    // ruling C03: the out-of-sample win rate knows the positions bought in-sample
+    [Fact] public void OutOfSampleWinRate_SeededWithInSamplePositions()
+    {
+        var c = SyntheticCandles.FromCloses(Enumerable.Range(0, 400).Select(i => 100m + i), Start);
+        var r = Backtester.Run(Cfg(Eni, c, inSample: 0.5), BuyThenSell(50, 300));   // buy in-sample, sell at a profit out-of-sample
+        Assert.Equal((1.0, 1), (r.OutOfSample!.WinRate, r.OutOfSample.TradeCount));
+    }
+
     // controller flooring: with FeeRate 0, (500 / 50,0137) × 50,0137 overshoots 500 by a decimal residue unless floored
     [Fact] public void OrdersAtCap_ZeroFee_FlooredNotRefused()
     {
