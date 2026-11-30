@@ -13,6 +13,7 @@ public sealed class ConfigStore
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
     };
 
+    const string BackupWarning = "Configurazione danneggiata: caricata la copia di riserva (config.json.bak).";
     readonly string _path;
     readonly object _gate = new();
     AppConfig? _current;
@@ -28,7 +29,17 @@ public sealed class ConfigStore
         {
             LoadWarning = null;
             AppConfig cfg;
-            if (!File.Exists(_path)) cfg = new AppConfig();
+            if (!File.Exists(_path))
+            {
+                // A previous corrupt load moved config.json away: keep serving the backup until the next Save.
+                var backup = File.Exists(_path + ".bak") ? TryRead(_path + ".bak") : null;
+                if (backup is not null)
+                {
+                    cfg = backup;
+                    LoadWarning = BackupWarning;
+                }
+                else cfg = new AppConfig();
+            }
             else
             {
                 var parsed = TryRead(_path);
@@ -42,7 +53,7 @@ public sealed class ConfigStore
                     if (backup is not null)
                     {
                         cfg = backup;
-                        LoadWarning = "Configurazione danneggiata: caricata la copia di riserva (config.json.bak).";
+                        LoadWarning = BackupWarning;
                     }
                     else
                     {
@@ -58,15 +69,11 @@ public sealed class ConfigStore
 
     static AppConfig? TryRead(string file)
     {
-        try
-        {
-            var text = File.ReadAllText(file);
-            if (string.IsNullOrWhiteSpace(text)) return null;
-            return JsonSerializer.Deserialize<AppConfig>(text, JsonOptions);
-        }
+        // Only an empty file or invalid JSON is corruption; a persistent IO error propagates.
+        var text = Encoding.UTF8.GetString(AtomicFile.ReadAllBytes(file));
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        try { return JsonSerializer.Deserialize<AppConfig>(text, JsonOptions); }
         catch (JsonException) { return null; }
-        catch (IOException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
     }
 
     public void Save(AppConfig cfg)
@@ -83,6 +90,20 @@ public sealed class ConfigStore
 // .tmp (write-through, flushed) then up to 4 move attempts, waiting 100/200/400 ms on IO failures.
 internal static class AtomicFile
 {
+    static readonly int[] Delays = [100, 200, 400];
+
+    public static byte[] ReadAllBytes(string path)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return File.ReadAllBytes(path); }
+            catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && attempt < Delays.Length)
+            {
+                Thread.Sleep(Delays[attempt]);
+            }
+        }
+    }
+
     public static void Write(string path, byte[] bytes, bool keepBackup)
     {
         var dir = Path.GetDirectoryName(path);

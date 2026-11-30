@@ -45,7 +45,8 @@ public static class EngineHost
         builder.Services.AddSingleton<IClock, SystemClock>();   // ruling P16: consumers resolve IClock from DI
 
         builder.Logging.ClearProviders();
-        builder.Logging.AddProvider(new ScrubbingLoggerProvider(paths.Logs, secrets.CurrentValues,
+        // Registered through the container so the host disposes it (closes the log file).
+        builder.Services.AddSingleton<ILoggerProvider>(_ => new ScrubbingLoggerProvider(paths.Logs, secrets.CurrentValues,
             writeToConsole: !options.Headless, maxFileBytes: cfg.LogMaxFileMb * 1_048_576L));
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);

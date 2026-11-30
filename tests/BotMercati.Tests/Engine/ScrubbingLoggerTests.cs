@@ -28,6 +28,15 @@ public class ScrubbingLoggerTests
         Assert.Contains("chiave *** rifiutata", text);
         Assert.DoesNotContain(secret, text);
     }
+    [Fact] public void SecretsUnavailable_FailsClosed()
+    {
+        using var dir = new TempDir();
+        using (var provider = new ScrubbingLoggerProvider(dir.Path, () => throw new InvalidOperationException("boom")))
+            provider.CreateLogger("Test").LogInformation("chiave Un-Segreto-123 in chiaro");
+        var text = string.Concat(Directory.GetFiles(dir.Path, "engine-*.log").Select(File.ReadAllText));
+        Assert.Contains("*** (messaggio omesso: segreti non disponibili)", text);
+        Assert.DoesNotContain("Un-Segreto-123", text);
+    }
     [Fact] public void Rotation_PrunesOnlyEngineLogs_Newest_MaxFiles()   // ruling P18
     {
         using var dir = new TempDir();

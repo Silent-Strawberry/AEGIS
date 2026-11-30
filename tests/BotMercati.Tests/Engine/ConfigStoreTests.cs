@@ -59,6 +59,31 @@ public class ConfigStoreTests
         Assert.Single(Directory.GetFiles(dir.Path, "config.json.corrupt-*"));
         Assert.False(File.Exists(path));
     }
+    [Fact] public void Load_LockedFile_RetriesAndLoadsNormally()
+    {
+        using var dir = new TempDir();
+        var path = dir.File("config.json");
+        var store = new ConfigStore(path); var c = store.Load(); c.Crypto.BudgetEur = 77m; store.Save(c); c.Crypto.BudgetEur = 78m; store.Save(c);
+        var locker = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+        _ = Task.Delay(150).ContinueWith(_ => locker.Dispose());
+        var reloaded = new ConfigStore(path);
+        Assert.Equal(78m, reloaded.Load().Crypto.BudgetEur);
+        Assert.Null(reloaded.LoadWarning);
+        Assert.Empty(Directory.GetFiles(dir.Path, "config.json.corrupt-*"));
+        Assert.True(File.Exists(path));
+    }
+    [Fact] public void AfterCorruptLoad_NextRestartStillLoadsBackupWithWarning()
+    {
+        using var dir = new TempDir();
+        var path = dir.File("config.json");
+        var store = new ConfigStore(path);
+        var c = store.Load(); c.Crypto.BudgetEur = 100m; store.Save(c); c.Crypto.BudgetEur = 200m; store.Save(c);
+        File.WriteAllText(path, "{ truncated");
+        new ConfigStore(path).Load();                        // renames the corrupt file, no Save follows
+        var restarted = new ConfigStore(path);
+        Assert.Equal(100m, restarted.Load().Crypto.BudgetEur);
+        Assert.Equal("Configurazione danneggiata: caricata la copia di riserva (config.json.bak).", restarted.LoadWarning);
+    }
     [Fact] public void Save_RetriesWhileFileIsLocked()
     {
         using var dir = new TempDir();

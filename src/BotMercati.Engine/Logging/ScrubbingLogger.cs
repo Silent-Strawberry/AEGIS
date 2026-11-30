@@ -71,7 +71,12 @@ public sealed class ScrubbingLoggerProvider : ILoggerProvider
         if (exception is not null) sb.AppendLine().Append(exception.ToString());
         string text;
         try { text = LogScrubber.Scrub(sb.ToString(), _secrets()); }
-        catch { text = LogScrubber.Scrub(sb.ToString(), []); }
+        catch
+        {
+            // Fail closed: never write the raw text when the secret list is unavailable.
+            text = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)
+                   + " [" + Tag(level) + "] " + category + ": *** (messaggio omesso: segreti non disponibili)";
+        }
         text += Environment.NewLine;
 
         lock (_gate)

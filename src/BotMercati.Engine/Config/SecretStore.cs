@@ -33,10 +33,10 @@ public sealed class SecretStore
         if (!File.Exists(_path)) return;
         try
         {
-            var plain = ProtectedData.Unprotect(File.ReadAllBytes(_path), Entropy, DataProtectionScope.CurrentUser);
+            var plain = ProtectedData.Unprotect(AtomicFile.ReadAllBytes(_path), Entropy, DataProtectionScope.CurrentUser);
             _values = JsonSerializer.Deserialize<Dictionary<string, string>>(plain) ?? new(StringComparer.Ordinal);
         }
-        catch (Exception e) when (e is CryptographicException or JsonException or IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is CryptographicException or JsonException)
         {
             _values = new(StringComparer.Ordinal);
             _unreadableFile = true;

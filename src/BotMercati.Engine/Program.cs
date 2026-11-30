@@ -25,6 +25,8 @@ internal static class Program
             return 2;
         }
 
+        // No ReleaseMutex: it must run on the owning thread and RunAsync resumes on a pool thread.
+        // Process-lifetime exclusivity is all that is needed; the handle closes at exit.
         try
         {
             var app = EngineHost.Build(options);
@@ -36,6 +38,5 @@ internal static class Program
             Console.Error.WriteLine($"Porta {options.Port} occupata.");
             return 3;
         }
-        finally { mutex.ReleaseMutex(); }
     }
 }
