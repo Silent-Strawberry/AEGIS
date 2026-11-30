@@ -1,7 +1,9 @@
 using System.Net;
 using System.Reflection;
 using BotMercati.Core.Time;
+using BotMercati.Engine.Api;
 using BotMercati.Engine.Config;
+using BotMercati.Engine.Security;
 using BotMercati.Engine.Logging;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Logging;
@@ -18,6 +20,13 @@ public static class EngineHost
                 ?? typeof(EngineHost).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
         var plus = v.IndexOf('+');
         return plus >= 0 ? v[..plus] : v;
+    }
+
+    public static IReadOnlyList<IPEndPoint> ListenEndpoints(EngineOptions options, SecuritySettings security)
+    {
+        var list = new List<IPEndPoint> { new(IPAddress.Loopback, options.Port) };
+        if (security.LanEnabled && security.PasswordHash is not null) list.Add(new IPEndPoint(IPAddress.Any, security.LanPort));
+        return list;
     }
 
     // Returns an unstarted app. Tests may map endpoints and replace services (configure runs last).
@@ -51,11 +60,19 @@ public static class EngineHost
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
 
-        builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, options.Port));   // Task 13 replaces it
+        builder.Services.AddSingleton<SessionToken>();
+        builder.Services.AddSingleton(sp => new LanAuth(sp.GetRequiredService<IClock>()));   // ruling P16
+
+        var endpoints = ListenEndpoints(options, cfg.Security);   // LAN changes apply at the next engine start
+        builder.WebHost.ConfigureKestrel(k => { foreach (var ep in endpoints) k.Listen(ep.Address, ep.Port); });
 
         configure?.Invoke(builder);
 
         var app = builder.Build();
+        app.UseMiddleware<SecurityMiddleware>();
+        app.UseRouting();
+        app.UseStaticFiles();   // after routing so the "/index.html" endpoint wins over the raw file
+        app.MapSecurityEndpoints();
         var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Engine");
         if (configStore.LoadWarning is { } cw) log.LogWarning("{Warning}", cw);
         if (secrets.LoadWarning is { } sw) log.LogWarning("{Warning}", sw);

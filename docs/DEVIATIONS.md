@@ -114,3 +114,18 @@ Done: in the missing-file branch, a parsable `config.json.bak` is loaded with th
 Plan: Task 6 refused an empty book (bid or ask 0) only for non-protective orders; StopExit and EmergencyStop were exempt.
 Reality: for a protective Sell, MarketableLimitPrice(Sell, quote) gives a limit of 0 (or close to it) when the bid is 0, and a sell limit at about 0 behaves like a market sell that would fill at the bottom of a flash crash.
 Done: RiskManager.Check now refuses ANY order (protective included) with "quotazione non valida" when Bid <= 0, Ask <= 0, Ask < Bid or Last <= 0, right after the stale-data and clock-skew checks and before the IsProtective early return. The old non-protective-only empty-book check is removed. The emergency stop already resting on the exchange stays in place and protects the position meanwhile. Tests `EmptyBook_RefusesEntry`, `InvalidQuote_BlocksProtectiveToo`.
+
+## Task 13 — LanAuth takes IClock from DI (ruling P16)
+Plan: `LanAuth(IClock)` registered with a clock.
+Reality: test hosts replace `IClock` in `configure`, which runs last; a captured clock would ignore the replacement.
+Done: `services.AddSingleton(sp => new LanAuth(sp.GetRequiredService<IClock>()))`.
+
+## Task 13 — Cache-Control no-store exact match (ruling P19)
+Plan: `no-store` on `/`, `/index.html`, `/api/*`.
+Reality: a prefix match on `/` would also hit static files and break Task 23's `no-cache` assertion on JS modules.
+Done: set only when `path == "/"`, `path` equals `/index.html` (ordinal ignore case) or `StartsWithSegments("/api")`; every other path is left untouched.
+
+## Task 13 — SecuritySettings defaults (ruling P15)
+Plan: LanPort default might need a change in Task 13.
+Reality: `SecuritySettings.LanPort = 8791` is already a property initializer from Task 12.
+Done: no change; the `ListenEndpoints` test uses bare `new SecuritySettings { ... }` unchanged.
