@@ -9,16 +9,20 @@ public static class CcxtMapping
     // ccxt precisionMode values
     internal const int DecimalPlaces = 2, SignificantDigits = 3, TickSize = 4;
 
+    /// <summary>A value ≤ 0 counts as missing (C04/P73): bid/ask fall back to last, last to close; nothing valid → "ticker vuoto".</summary>
     public static Quote ToQuote(string symbol, Cx.Ticker t, DateTimeOffset fallbackTime)
     {
-        var last = Dec(t.last) ?? Dec(t.close);
-        var bid = Dec(t.bid) ?? last;
-        var ask = Dec(t.ask) ?? last;
+        var last = Pos(t.last) ?? Pos(t.close);
+        var bid = Pos(t.bid) ?? last;
+        var ask = Pos(t.ask) ?? last;
         if (bid is null || ask is null || last is null) throw new ExchangeException($"ticker vuoto per {symbol}", transient: true);
         return new Quote(symbol, bid.Value, ask.Value, last.Value, Time(t.timestamp) ?? fallbackTime);
     }
 
-    /// <summary>Best levels and the EUR depth within 2 % of them (bids ≥ best bid × 0.98, asks ≤ best ask × 1.02).</summary>
+    /// <summary>
+    /// Best levels and the EUR depth within 2 % of them (bids ≥ best bid × 0.98, asks ≤ best ask × 1.02).
+    /// A level whose price or amount is ≤ 0 counts as missing; a side with no valid level → "book vuoto".
+    /// </summary>
     public static OrderBookTop ToBookTop(Cx.OrderBook b, DateTimeOffset fallbackTime)
     {
         var bids = Levels(b.bids);
@@ -153,10 +157,22 @@ public static class CcxtMapping
     static ExchangeException NoPrecision(Cx.MarketInterface m) => new($"precisione non disponibile per {m.symbol}", transient: false);
 
     static List<(decimal Price, decimal Amount)> Levels(List<List<double>>? rows) =>
-        rows is null ? new() : rows.Where(r => r is { Count: >= 2 } && double.IsFinite(r[0]) && double.IsFinite(r[1]))
+        rows is null ? new() : rows.Where(r => r is { Count: >= 2 } && Pos(r[0]) is not null && Pos(r[1]) is not null)
             .Select(r => (Convert.ToDecimal(r[0]), Convert.ToDecimal(r[1]))).ToList();
 
     static decimal? Dec(double? v) => v is { } d && double.IsFinite(d) ? Convert.ToDecimal(d) : null;
+
+    static decimal? Pos(double? v) => Dec(v) is { } d && d > 0 ? d : null;
+
+    /// <summary>
+    /// The client id an order carries: ccxt's <c>clientOrderId</c>, else OKX's <c>info.algoClOrdId</c>
+    /// (ccxt 4.5.94 leaves clientOrderId empty for algo/trigger orders).
+    /// </summary>
+    internal static string? ClientIdOf(Cx.Order o)
+    {
+        if (!string.IsNullOrEmpty(o.clientOrderId)) return o.clientOrderId;
+        return o.info != null && o.info.TryGetValue("algoClOrdId", out var v) && v is string s && s.Length > 0 ? s : null;
+    }
 
     static DateTimeOffset? Time(long? ms) => ms is { } v ? DateTimeOffset.FromUnixTimeMilliseconds(v) : null;
 }

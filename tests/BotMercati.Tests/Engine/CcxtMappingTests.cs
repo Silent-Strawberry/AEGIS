@@ -22,6 +22,20 @@ public class CcxtMappingTests
         Assert.Equal(new Fill("bm-x", "BTC/EUR", OrderSide.Sell, 0.01m, 52_000m, 0.52m, "EUR", T0),
             CcxtMapping.ToFill(new Cx.Trade { symbol = "BTC/EUR", side = "sell", amount = 0.01, price = 52_000, timestamp = Ms, fee = new Cx.Fee { cost = 0.52, currency = "EUR" } }, "bm-x"));
     }
+    // controller ruling (C04/P73): a ticker or book value <= 0 counts as missing, never as a price
+    [Fact] public void NonPositiveTickerAndBookValues_TreatedAsMissing()
+    {
+        Assert.Equal(new Quote("BTC/EUR", 50_000.15m, 50_000.2m, 50_000.15m, T0),
+            CcxtMapping.ToQuote("BTC/EUR", new Cx.Ticker { bid = 0, ask = 50_000.2, last = 50_000.15 }, T0));                  // bid 0 → last
+        Assert.Equal(new Quote("BTC/EUR", 48_990m, 49_000m, 49_000m, T0),
+            CcxtMapping.ToQuote("BTC/EUR", new Cx.Ticker { bid = 48_990, ask = -1, last = 0, close = 49_000 }, T0));          // last 0 → close; ask -1 → last
+        Assert.Throws<ExchangeException>(() => CcxtMapping.ToQuote("BTC/EUR", new Cx.Ticker { bid = 100, ask = 101, last = 0, close = 0 }, T0));
+        Assert.Throws<ExchangeException>(() => CcxtMapping.ToQuote("BTC/EUR", new Cx.Ticker { bid = -5, ask = -4, last = -4.5 }, T0));
+        Assert.Equal(new OrderBookTop(100m, 101m, 298m, 101m, T0),
+            CcxtMapping.ToBookTop(new Cx.OrderBook { bids = [[0, 5], [100, 1], [99, 2], [99.5, 0]], asks = [[-1, 3], [101, 1], [101.5, -2]] }, T0));
+        Assert.Throws<ExchangeException>(() => CcxtMapping.ToBookTop(new Cx.OrderBook { bids = [[0, 1], [-1, 2]], asks = [[101, 1]] }, T0));
+        Assert.Throws<ExchangeException>(() => CcxtMapping.ToBookTop(new Cx.OrderBook { bids = [[100, 1]], asks = [[101, 0]] }, T0));
+    }
     [Fact] public void Market_ToRules_TickSizeAndDecimalPlaces()
     {
         var limits = new Cx.Limits { amount = new Cx.MinMax { min = 0.0001 }, cost = new Cx.MinMax { min = 0.5 } };

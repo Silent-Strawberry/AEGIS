@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using BotMercati.Core.Model;
 using BotMercati.Core.Time;
 using BotMercati.Engine.Data;
@@ -6,6 +7,43 @@ using BotMercati.Engine.Exchange;
 using Cx = ccxt;
 
 namespace BotMercati.Tests.Engine;
+
+/// <summary>
+/// The REAL ccxt.myokx request builder with the transport cut off (strict network rule): every url of the client points at
+/// http://127.0.0.1:9 from the constructor on, before any call, and <c>fetch</c> never calls the base implementation.
+/// Each request is recorded and answered with canned OKX JSON parsed by ccxt's own JsonHelper.
+/// </summary>
+sealed class OfflineOkx : Cx.myokx
+{
+    public const string Origin = "http://127.0.0.1:9";
+    public sealed record Request(string Method, string Url, string? Body);
+    public List<Request> Requests { get; } = new();
+    public Func<Request, string> Respond { get; set; } = _ => """{"code":"0","msg":"","data":[]}""";
+
+    public OfflineOkx(Dictionary<string, object> config) : base(config)
+    {
+        Redirect(urls);
+        hostname = "127.0.0.1:9";
+    }
+
+    static void Redirect(IDictionary<string, object> d)
+    {
+        foreach (var k in d.Keys.ToList())
+        {
+            if (d[k] is string s && s.StartsWith("http", StringComparison.Ordinal)) d[k] = Origin;
+            else if (d[k] is IDictionary<string, object> sub) Redirect(sub);
+        }
+    }
+
+    public override Task<object> fetch(object url2, object? method2 = null, object? headers2 = null, object? body2 = null)
+    {
+        var r = new Request(method2?.ToString() ?? "GET", url2.ToString()!, body2?.ToString());
+        Requests.Add(r);
+        if (!r.Url.StartsWith(Origin + "/", StringComparison.Ordinal))
+            return Task.FromException<object>(new InvalidOperationException("richiesta non intercettata: " + r.Url));
+        return Task.FromResult(Cx.JsonHelper.Deserialize(Respond(r)));
+    }
+}
 
 /// <summary>Offline ccxt client: every call the adapter makes is overridden, recorded and answered by a script.</summary>
 sealed class ScriptedCcxt : Cx.Exchange
@@ -91,6 +129,12 @@ public class CcxtExchangeAdapterTests
         Assert.Equal(OrderState.Rejected, funds.State); Assert.Contains("saldo insufficiente", funds.Error);
         cx.OnCreate = _ => new Cx.Order { id = "OX2", status = "rejected" };
         Assert.Equal(OrderState.Rejected, (await a.PlaceLimitOrderAsync(Buy(), default)).State);
+        // controller ruling: ccxt maps Bitvavo errorCode 101 to the bare catch-all ExchangeError: the order may exist
+        cx.OnCreate = _ => throw new Cx.ExchangeError("bitvavo {\"errorCode\":101,\"error\":\"Unknown error. Operation may or may not have succeeded.\"}");
+        var unknown = await a.PlaceLimitOrderAsync(Buy(), default);
+        Assert.Equal((OrderState.Pending, (string?)null), (unknown.State, unknown.ExchangeOrderId)); Assert.StartsWith("esito incerto: ExchangeError: ", unknown.Error);
+        cx.OnCreate = _ => throw new Cx.InvalidOrder("bitvavo amount too small");                 // a specific subclass stays a definite refusal
+        Assert.Equal(OrderState.Rejected, (await a.PlaceLimitOrderAsync(Buy(), default)).State);
 
         var noStops = new ScriptedCcxt(stopLossPrice: false);
         var b = new CcxtExchangeAdapter("bitvavo", noStops, Creds, null, Clock);
@@ -117,6 +161,11 @@ public class CcxtExchangeAdapterTests
         cx.OnCancel = _ => throw new Cx.NetworkError("bitvavo connection reset");
         var net = await a.CancelOrderAsync(Id, "BTC/EUR", default);
         Assert.Equal(OrderState.Pending, net.State); Assert.StartsWith("esito incerto: ", net.Error);
+        cx.OnCancel = _ => throw new Cx.ExchangeError("bitvavo {\"errorCode\":101,\"error\":\"Unknown error. Operation may or may not have succeeded.\"}");
+        var unknown = await a.CancelOrderAsync(Id, "BTC/EUR", default);
+        Assert.Equal(OrderState.Pending, unknown.State); Assert.StartsWith("esito incerto: ExchangeError: ", unknown.Error);
+        cx.OnCancel = _ => throw new Cx.PermissionDenied("bitvavo key cannot trade");
+        Assert.Equal(OrderState.Rejected, (await a.CancelOrderAsync(Id, "BTC/EUR", default)).State);
         cx.OnCancel = _ => new Cx.Order { id = "OX7", status = "canceled" };
         Assert.Equal(OrderState.Cancelled, (await a.CancelOrderAsync("ext-OX7", "BTC/EUR", default)).State);   // not ours: cancelled by exchange id
         Assert.Equal(("cancelOrder", (string?)"OX7"), (cx.Calls[^1].Method, cx.Calls[^1].Arg));
@@ -205,5 +254,67 @@ public class CcxtExchangeAdapterTests
         var fills = await new CcxtExchangeAdapter("bitvavo", cx, Creds, orders, Clock).GetFillsSinceAsync(null, Clock.UtcNow.AddDays(-1), default);
         Assert.Equal(new[] { ("ext-OX5", "ETH/EUR", 3.75m), (Id, "BTC/EUR", 0m) }, fills.Select(f => (f.ClientOrderId, f.Symbol, f.Fee)));
         Assert.Equal(new[] { "BTC/EUR", "ETH/EUR" }, cx.Calls.Select(c => c.Arg!).Order());
+    }
+
+    // review fix 1: on OKX the emergency stop must be a SPOT "trigger" algo order that the trigger listings and the
+    // algoClOrdId lookup see. Drives the real ccxt.myokx request builder; nothing leaves the machine (OfflineOkx).
+    [Fact] public async Task Okx_EmergencyStop_IsSpotTriggerAlgoOrder_SeenByListingAndLookup()
+    {
+        const string StopId = "9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d", StopOkx = "9a1b2c3d4e5f4a6b8c7d0e1f2a3b4c5d";
+        const string AlgoOrder = """{"code":"0","msg":"","data":[{"algoId":"AL1","algoClOrdId":"9a1b2c3d4e5f4a6b8c7d0e1f2a3b4c5d","clOrdId":"","instId":"BTC-EUR","instType":"SPOT","ordType":"trigger","side":"sell","sz":"0.01","tdMode":"cash","state":"live","triggerPx":"45000","orderPx":"44800","cTime":"1796119200000","uTime":"1796119200000","actualSz":"","actualPx":"","fee":"","feeCcy":"","tag":""}]}""";
+        static string Answer(OfflineOkx.Request r) => r.Url switch
+        {
+            var u when u.Contains("/api/v5/public/time") => """{"code":"0","msg":"","data":[{"ts":"1796119200000"}]}""",
+            var u when u.Contains("/api/v5/public/instruments") && u.Contains("instType=SPOT") =>
+                """{"code":"0","msg":"","data":[{"alias":"","baseCcy":"BTC","category":"1","ctMult":"","ctType":"","ctVal":"","ctValCcy":"","expTime":"","instFamily":"","instId":"BTC-EUR","instType":"SPOT","lever":"","listTime":"1606468572000","lotSz":"0.00000001","maxLmtSz":"9999999999","minSz":"0.00001","optType":"","quoteCcy":"EUR","settleCcy":"","state":"live","stk":"","tickSz":"0.1","uly":""}]}""",
+            var u when r.Method == "POST" && u.EndsWith("/api/v5/trade/order-algo", StringComparison.Ordinal) =>
+                """{"code":"0","msg":"","data":[{"algoId":"AL1","algoClOrdId":"9a1b2c3d4e5f4a6b8c7d0e1f2a3b4c5d","clOrdId":"","sCode":"0","sMsg":"","tag":""}]}""",
+            var u when r.Method == "POST" && u.EndsWith("/api/v5/trade/batch-orders", StringComparison.Ordinal) =>
+                """{"code":"0","msg":"","data":[{"ordId":"OX1","clOrdId":"3f2b8c1e9a4d4e7b8c215d6f7a8b9c0d","sCode":"0","sMsg":"","tag":""}]}""",
+            var u when u.Contains("/api/v5/trade/orders-algo-pending") || (r.Method == "GET" && u.Contains("/api/v5/trade/order-algo?")) => AlgoOrder,
+            _ => """{"code":"0","msg":"","data":[]}""",
+        };
+        static JsonElement Body(OfflineOkx.Request r) => JsonDocument.Parse(r.Body!).RootElement;
+        static string? S(JsonElement e, string name) => e.TryGetProperty(name, out var v) ? v.GetString() : null;
+
+        using var dir = new TempDir();
+        var db = new Db(dir.File("bm.db")); db.Migrate(); var orders = new OrderRepository(db);
+        var creds = new ExchangeCredentials("placeholder-key", "placeholder-secret", "placeholder-pass");   // signed locally, never sent
+        var okx = new OfflineOkx(CcxtExchangeAdapter.ClientConfig("myokx", creds)) { Respond = Answer };
+        Assert.Equal(OfflineOkx.Origin, ((IDictionary<string, object>)okx.urls["api"])["rest"]);             // redirected before the first call
+        Assert.Empty(okx.Requests);
+        var a = new CcxtExchangeAdapter("myokx", okx, creds, orders, Clock);
+
+        var stop = Stop with { ClientOrderId = StopId };
+        var ack = await a.PlaceStopLimitOrderAsync(stop, default);
+        Assert.Equal(("AL1", (string?)null), (ack.ExchangeOrderId, ack.Error));
+        var place = Assert.Single(okx.Requests, r => r.Method == "POST");
+        Assert.Equal(OfflineOkx.Origin + "/api/v5/trade/order-algo", place.Url);
+        var body = Body(place);
+        Assert.Equal(("trigger", "cash", StopOkx, "45000", "44800", "sell"),
+            (S(body, "ordType"), S(body, "tdMode"), S(body, "algoClOrdId"), S(body, "triggerPx"), S(body, "orderPx"), S(body, "side")));
+        Assert.Null(S(body, "slTriggerPx"));                                                                // not a "conditional" order
+
+        // the bot stored the stop without its exchange id (e.g. after an "esito incerto"): it is found by its algoClOrdId
+        orders.Upsert(new OrderRecord(stop, "myokx", false, OrderState.Pending, null, 0m, null, "esito incerto: timeout", Clock.UtcNow, Clock.UtcNow));
+        var open = Assert.Single(await a.GetOpenOrdersAsync(null, default));
+        Assert.Equal((StopId, "AL1", OrderState.Open), (open.ClientOrderId, open.ExchangeOrderId, open.State));
+        var listing = Assert.Single(okx.Requests, r => r.Url.Contains("/api/v5/trade/orders-algo-pending"));
+        Assert.Contains("ordType=trigger", listing.Url);                                                     // the same ordType as the placement
+
+        var found = await a.FindOrderAsync(StopId, "BTC/EUR", default);
+        Assert.Equal((OrderState.Open, "AL1"), (found!.State, found.ExchangeOrderId));
+        var lookup = okx.Requests[^1];
+        Assert.Equal("GET", lookup.Method);
+        Assert.StartsWith(OfflineOkx.Origin + "/api/v5/trade/order-algo?", lookup.Url);
+        Assert.Contains("algoClOrdId=" + StopOkx, lookup.Url);
+
+        Assert.Equal("OX1", (await a.PlaceLimitOrderAsync(Buy(), default)).ExchangeOrderId);            // a plain limit stays a spot (cash) order
+        var limit = okx.Requests[^1];
+        Assert.Equal(OfflineOkx.Origin + "/api/v5/trade/batch-orders", limit.Url);                        // ccxt 4.5.94 sends single OKX orders as a batch of one
+        var order = Assert.Single(Body(limit).EnumerateArray());
+        Assert.Equal(("limit", "cash", "3f2b8c1e9a4d4e7b8c215d6f7a8b9c0d"), (S(order, "ordType"), S(order, "tdMode"), S(order, "clOrdId")));
+
+        Assert.All(okx.Requests, r => Assert.StartsWith(OfflineOkx.Origin + "/", r.Url));                // every request intercepted
     }
 }

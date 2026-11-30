@@ -58,6 +58,15 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
     {
         if (!ExchangeCatalog.All.Any(e => e.Id == exchangeId))
             throw new ArgumentException($"exchange non supportato: {exchangeId}", nameof(exchangeId));
+        return (Cx.Exchange)Cx.BaseExchange.DynamicallyCreateInstance(exchangeId, ClientConfig(exchangeId, credentials), false, false);
+    }
+
+    /// <summary>
+    /// The ccxt constructor config (also used by the offline request-builder tests). Note: <c>adjustForTimeDifference</c>
+    /// has no effect on Bitvavo (its fetchMarkets never loads the time difference); clock skew is guarded by MaxClockSkewMs.
+    /// </summary>
+    internal static Dictionary<string, object> ClientConfig(string exchangeId, ExchangeCredentials? credentials)
+    {
         var options = new Dictionary<string, object> { ["adjustForTimeDifference"] = true };
         if (exchangeId == "bitvavo") options["operatorId"] = BitvavoOperatorId;
         var config = new Dictionary<string, object> { ["enableRateLimit"] = true, ["timeout"] = 15000, ["options"] = options };
@@ -67,7 +76,7 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
             config["secret"] = credentials.Secret;
             if (!string.IsNullOrEmpty(credentials.Passphrase)) config["password"] = credentials.Passphrase;
         }
-        return (Cx.Exchange)Cx.BaseExchange.DynamicallyCreateInstance(exchangeId, config, false, false);
+        return config;
     }
 
     // ---- reads ----
@@ -168,7 +177,7 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
         foreach (var o in list)
         {
             if (o.id != null && !seen.Add(o.id)) continue;
-            acks.Add(CcxtMapping.ToAck(o, ids.For(o.id, o.clientOrderId)));
+            acks.Add(CcxtMapping.ToAck(o, ids.For(o.id, CcxtMapping.ClientIdOf(o))));
         }
         return acks;
     }
@@ -188,8 +197,9 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
             try
             {
                 var o = await _cx.FetchOrder("", symbol, p).WaitAsync(ct).ConfigureAwait(false);
-                if (o.clientOrderId is null || o.clientOrderId == exchangeClientId) return CcxtMapping.ToAck(o, clientOrderId);
-                _log?.LogWarning("{Exchange}: la ricerca di {ClientOrderId} ha restituito l'ordine {OtherClientOrderId}; controllo gli elenchi", ExchangeId, clientOrderId, o.clientOrderId);
+                var answered = CcxtMapping.ClientIdOf(o);
+                if (answered is null || answered == exchangeClientId) return CcxtMapping.ToAck(o, clientOrderId);
+                _log?.LogWarning("{Exchange}: la ricerca di {ClientOrderId} ha restituito l'ordine {OtherClientOrderId}; controllo gli elenchi", ExchangeId, clientOrderId, answered);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Cx.OrderNotFound) { closedChecked = true; }
@@ -208,7 +218,7 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
         }
         foreach (var scan in scans)
         {
-            var found = (await Read(scan, ct).ConfigureAwait(false)).Where(o => o.clientOrderId == exchangeClientId).ToList();
+            var found = (await Read(scan, ct).ConfigureAwait(false)).Where(o => CcxtMapping.ClientIdOf(o) == exchangeClientId).ToList();
             if (found.Count > 0) return CcxtMapping.ToAck(found[0], clientOrderId);
         }
         if (hasClosed) closedChecked = true;
@@ -240,6 +250,14 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
         {
             var stopParam = CcxtMapping.StopParamName(_cx.has, SpotCreateOrderFeatures());
             if (order.StopPrice is not { } stopPrice || stopParam is null) return Rejected(id, $"stop-limit non supportato da {ExchangeId}");
+            if (_profile.StopsAreTriggerOrders)
+            {
+                // OKX: stopLossPrice would build a margin-mode ("cross") "conditional" algo order that the trigger listings
+                // (ordType=trigger) never show; triggerPrice builds a spot "trigger" algo order found by its algoClOrdId.
+                stopParam = "triggerPrice";
+                p["tdMode"] = "cash";
+                p["algoClOrdId"] = CcxtClientIds.ToExchange(ExchangeId, id);
+            }
             p[stopParam] = (double)stopPrice;
         }
         ct.ThrowIfCancellationRequested();
@@ -337,10 +355,12 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
     static bool IsNetwork(Exception ex) => ex is Cx.NetworkError or HttpRequestException or TimeoutException or TaskCanceledException;
 
     /// <summary>
-    /// After a send, only a ccxt ExchangeError is a definite refusal. OperationFailed (NetworkError, RequestTimeout,
-    /// BadResponse, NullResponse …) and any non-ccxt failure leave the outcome unknown.
+    /// After a send, only a specific ccxt ExchangeError subclass (InvalidOrder, InsufficientFunds, AuthenticationError …) is a
+    /// definite refusal. The bare catch-all <c>ExchangeError</c> (e.g. Bitvavo errorCode 101 "Operation may or may not have
+    /// succeeded"), OperationFailed (NetworkError, RequestTimeout, BadResponse, NullResponse …) and any non-ccxt failure
+    /// leave the outcome unknown (controller ruling; spec 18.2: look the order up before sending it again).
     /// </summary>
-    static bool IsUncertain(Exception ex) => ex is Cx.OperationFailed || ex is not Cx.BaseError;
+    static bool IsUncertain(Exception ex) => ex is Cx.OperationFailed || ex is not Cx.BaseError || ex.GetType() == typeof(Cx.ExchangeError);
 
     static string Describe(Exception ex) => $"{ex.GetType().Name}: {ex.Message}";
 

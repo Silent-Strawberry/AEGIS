@@ -223,7 +223,17 @@ Done: `PlaceLimitOrderAsync` and `PlaceStopLimitOrderAsync` of both adapters thr
 ## Task 16 — unreadable order answers are "esito incerto"
 Plan: `NetworkError` (incl. `RequestTimeout`) → Pending "esito incerto: …"; `InvalidOrder`/`InsufficientFunds`/`AuthenticationError`/other non-network `BaseError` → Rejected.
 Reality: ccxt's `BadResponse`, `NullResponse` and `CancelPending` are OperationFailed, not NetworkError: the request may have reached the exchange (order accepted, answer unparsable). The same holds for a non-ccxt exception (`HttpRequestException`, a parse error). Reporting them as Rejected would let the bot resend an order that may exist.
-Done: place and cancel map a ccxt `ExchangeError` (and `OrderNotFound` → "ordine non trovato" on cancel) to Rejected, and every `OperationFailed` and any non-ccxt exception to Pending "esito incerto: <type>: <message>". A cancel call that returns without error maps a missing or open status to Cancelled. `CancelOrderAsync("ext-<exchange id>")` (an order the bot did not place) cancels by exchange order id. Tests `Place_ClientIdAndStopParams_OutcomesNeverThrow`, `Cancel_OutcomesNeverThrow`.
+Done: place and cancel map every `OperationFailed` and any non-ccxt exception to Pending "esito incerto: <type>: <message>"; a specific ccxt `ExchangeError` subclass (and `OrderNotFound` → "ordine non trovato" on cancel) stays Rejected. The bare `ExchangeError` is also uncertain: see "ccxt catch-all ExchangeError is esito incerto". Tests `Place_ClientIdAndStopParams_OutcomesNeverThrow`, `Cancel_OutcomesNeverThrow`.
+
+## Task 16 — a cancel answer without a final status maps to Cancelled
+Plan: the cancel bullet lists only the error mappings; the result of a successful call is not specified.
+Reality: many exchanges answer a cancel with just the order id (Bitvavo `{orderId}`, OKX `{ordId|algoId, sCode}`), so ccxt's `status` is null (Pending in `ToAck`) or still "open".
+Done: when `CancelOrder`/`CancelOrderWithClientOrderId` returns without an exception, a Pending, Open or PartiallyFilled ack becomes Cancelled (FilledQuantity kept, `ExchangeOrderId` falls back to the id we sent); a terminal status (Filled, Cancelled, Rejected) from the answer is kept. Test `Cancel_OutcomesNeverThrow`.
+
+## Task 16 — ext- orders are cancelled by exchange id
+Plan: cancel by the exchange id from `orders.GetByClientId(…)`, else by client id.
+Reality: an order the bot did not place is reported as `"ext-" + exchange order id` (Task 17 rule); it has no order row, and sending `"ext-…"` as a client id would address nothing.
+Done: `CancelOrderAsync("ext-<id>", …)` calls `CancelOrder(<id>, symbol)` directly. Test `Cancel_OutcomesNeverThrow`.
 
 ## Task 16 — candle rows with non-finite or non-positive values skipped
 Plan: `ToCandles` skips rows with a null.
@@ -233,4 +243,44 @@ Done: rows are also skipped when a value is non-finite, a price ≤ 0 or the vol
 ## Task 16 — CcxtExchangeAdapter test seam and extra tests
 Plan: only mapping, catalog, paper and FakeExchange tests; the live adapter is checked by the opt-in smoke test.
 Reality: the order paths (C04, P26, P27, "esito incerto", OKX trigger stops, our-id resolution, Bitvavo per-symbol fills) could not be tested without a network.
-Done: an `internal` constructor takes a `ccxt.Exchange` (InternalsVisibleTo is already present). New `tests/BotMercati.Tests/Engine/CcxtExchangeAdapterTests.cs` (6 tests) with an offline `ScriptedCcxt : ccxt.Exchange` that overrides every call the adapter makes; its placeholder credentials are never sent. The Step 7 filter now counts 18 tests (16 + the paper C04 test + the P74 test).
+Done: an `internal` constructor takes a `ccxt.Exchange` (InternalsVisibleTo is already present). New `tests/BotMercati.Tests/Engine/CcxtExchangeAdapterTests.cs` (7 tests since fix round 1) with an offline `ScriptedCcxt : ccxt.Exchange` that overrides every call the adapter makes, and `OfflineOkx : ccxt.myokx` (the real request builder, `fetch` overridden, urls at http://127.0.0.1:9); placeholder credentials are never sent. The Step 7 filter now counts 20 tests (16 + the paper C04 test + the P74 test + the two fix-round-1 tests in ExchangeLayerTests and CcxtMappingTests).
+
+## Task 16 — OKX emergency stops are spot trigger algo orders (review fix)
+Plan: the stop param is `StopParamName(has, features)`: `stopLossPrice` when `features.spot.createOrder.stopLossPrice` is true; OKX stops are listed and cancelled with `params["trigger"] = true`.
+Reality: on `myokx` that feature is true, and ccxt 4.5.94 then sends POST `/api/v5/trade/order-algo` with `ordType "conditional"` and `tdMode "cross"` (margin mode on SPOT). The `trigger = true` listings and lookups query `ordType=trigger`, so the stop was never found and Task 17 would have placed duplicate stops. Also, ccxt's `parseOrder` leaves `clientOrderId` empty for algo orders: the id is only in `info.algoClOrdId`. Single OKX limit orders go to `/api/v5/trade/batch-orders` (a batch of one) with `tdMode "cash"`. All of this was observed offline on the real `ccxt.myokx` request builder, with `fetch` overridden and every url pointed at http://127.0.0.1:9.
+Done: with `profile.StopsAreTriggerOrders` (OKX) a stop-limit is placed with `triggerPrice` (`ordType "trigger"`), `tdMode = "cash"` and `algoClOrdId` = our id without dashes, sent explicitly. The normal `clientOrderId` param stays, so ccxt does not inject its broker `clOrdId`/`tag`. Capability detection is unchanged: StopLimit is still `StopParamName(...) != null`. Order matching (FindOrderAsync's FetchOrder check, the open/closed scans and the our-id resolution of open orders) uses `CcxtMapping.ClientIdOf(order)` = `clientOrderId`, else `info.algoClOrdId`. Test `Okx_EmergencyStop_IsSpotTriggerAlgoOrder_SeenByListingAndLookup` asserts:
+- the placement body: `ordType` trigger, `tdMode` cash, `algoClOrdId`, `triggerPx`, `orderPx`, and no `slTriggerPx`;
+- the listing URL `orders-algo-pending?…ordType=trigger`;
+- the lookup URL `order-algo?…algoClOrdId=…`;
+- a plain limit's `tdMode` cash;
+- that every captured URL starts with http://127.0.0.1:9/.
+
+## Task 16 — ccxt catch-all ExchangeError is esito incerto (controller ruling)
+Plan: `InvalidOrder`/`InsufficientFunds`/`AuthenticationError`/other non-network `BaseError` → Rejected.
+Reality: ccxt 4.5.94 maps Bitvavo errorCode 101 ("Unknown error. Operation may or may not have succeeded") to the bare `ccxt.ExchangeError`. Rejected would let the bot send again an order that may exist (spec 18.2: look an order up before sending it again).
+Done: in place and cancel, an exception whose exact type is `Cx.ExchangeError` gives Pending "esito incerto: ExchangeError: …". Its subclasses keep their mapping: InvalidOrder, InsufficientFunds, AuthenticationError and PermissionDenied stay Rejected, and on cancel OrderNotFound stays "ordine non trovato". FindOrderAsync is unchanged (P26: a refused lookup falls through to the scans). Tests `Place_ClientIdAndStopParams_OutcomesNeverThrow`, `Cancel_OutcomesNeverThrow`.
+
+## Task 16 — FakeExchange refuses what the adapters refuse (controller ruling)
+Plan: FakeExchange accepts any order and rejects a stop-limit only when `!Capabilities.StopLimit`.
+Reality: both real adapters throw on a limit or stop price ≤ 0 (C04) and refuse a stop-limit without StopPrice. A fake that accepts those would let Task 17 tests pass on orders the real bot can never send.
+Done: both FakeExchange place methods call `OrderPriceGuard.Check` synchronously, before `Placed` records the call. A stop-limit with `StopPrice == null` is `Rejected "stop-limit non supportato da {id}"` and is not stored. Test `FakeExchange_RefusesWhatTheAdaptersRefuse`.
+
+## Task 16 — ticker and book values ≤ 0 count as missing (controller ruling)
+Plan: `ToQuote`: bid/ask fall back to `last`, `last` to `close`; `ToBookTop`: best = first level.
+Reality: a 0 or negative bid, ask or level is not a price; passing it on breaks C04 (a limit computed from it) and P73.
+Done: `ToQuote` treats a value ≤ 0 like null and then applies the same fallback, so a bid of 0 becomes `last`. With nothing valid left it throws the existing `ExchangeException("ticker vuoto per …", transient: true)`. `ToBookTop` drops a level whose price or amount is ≤ 0. A side with no valid level throws the existing "book vuoto" error. Test `NonPositiveTickerAndBookValues_TreatedAsMissing`.
+
+## Task 16 — adjustForTimeDifference has no effect on Bitvavo
+Plan: the client config sets `options.adjustForTimeDifference = true` for every exchange.
+Reality: in ccxt 4.5.94 only some exchanges load the time difference in `fetchMarkets` (OKX does). Bitvavo's `FetchMarkets` calls only `publicGetMarkets`/`parseMarkets` (IL scan), so ccxt signs Bitvavo requests with local time and never fetches the server time.
+Done: the option is kept (harmless, and useful on OKX). Clock-skew safety on Bitvavo relies on Task 17's `MaxClockSkewMs` (5 000 ms, inside Bitvavo's 10 000 ms access window) through `GetServerTimeMsAsync` (`FetchTime`). This is documented on `CcxtExchangeAdapter.ClientConfig`.
+
+## Task 16 — paper adapter: a capability fetch failure is Rejected
+Plan: a paper stop-limit is placed only when the real exchange's `StopLimit` capability is true; the failure of that read is not specified.
+Reality: `publicData.GetCapabilitiesAsync` can throw `ExchangeException` (markets not loadable); place methods never throw for exchange errors.
+Done: `PaperExchangeAdapter.PlaceStopLimitOrderAsync` turns that exception into `Rejected "capacità di {id} non disponibili: {message}"`. No paper order is created, so a later retry is safe. A known id still returns its current ack first.
+
+## Task 16 — exchange-id filter on Bitvavo fills and our-id resolution
+Plan: Bitvavo fills query each distinct symbol of `orders.GetOpen(false)` + `GetClosed(false, 200)`; our id comes from `orders.GetByExchangeOrderId(id)` or a client-id match among the same rows.
+Reality: those rows include orders sent to a previously connected exchange (the user can switch exchange). Their symbols would cost extra `FetchMyTrades` calls, and an exchange order id is unique only within one exchange.
+Done: only non-paper rows whose `ExchangeId` equals the adapter's are used: the symbol list, the client-id match, `GetByExchangeOrderId` and the order lookups for cancel and trigger detection. Test `Fills_BitvavoAsksEveryKnownSymbol_ForeignTradesAreExt` (Bitvavo per-symbol calls, `ext-` for foreign trades).

@@ -60,4 +60,21 @@ public class ExchangeLayerTests
         Assert.Equal(50_000m, (await fx.GetQuoteAsync("BTC/EUR", default)).Ask);
         Assert.Equal(new MarketRules(8, 1, 0.0001m, 0.5m), await fx.GetMarketRulesAsync("ETH/EUR", default));
     }
+
+    // controller ruling: the fake refuses what both real adapters refuse, so Task 17 tests stay faithful
+    [Fact] public async Task FakeExchange_RefusesWhatTheAdaptersRefuse()
+    {
+        var fx = new FakeExchange(new FakeClock(new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero)));
+        var buy = new OrderRequest("bm-1", "BTC/EUR", OrderSide.Buy, 0.01m, 0m, OrderPurpose.Entry, "t");
+        var stop = new OrderRequest("bm-2", "BTC/EUR", OrderSide.Sell, 0.01m, 44_800m, OrderPurpose.EmergencyStop, "stop", 45_000m);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => fx.PlaceLimitOrderAsync(buy, default));                          // C04
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => fx.PlaceLimitOrderAsync(buy with { LimitPrice = -1m }, default));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => fx.PlaceStopLimitOrderAsync(stop with { StopPrice = 0m }, default));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => fx.PlaceStopLimitOrderAsync(stop with { LimitPrice = 0m }, default));
+        Assert.Empty(fx.Placed);
+        Assert.Equal(new OrderAck("bm-2", null, OrderState.Rejected, 0m, null, "stop-limit non supportato da fake"),
+            await fx.PlaceStopLimitOrderAsync(stop with { StopPrice = null }, default));
+        Assert.Null(await fx.FindOrderAsync("bm-2", "BTC/EUR", default));
+        Assert.Equal(OrderState.Open, (await fx.PlaceStopLimitOrderAsync(stop, default)).State);
+    }
 }

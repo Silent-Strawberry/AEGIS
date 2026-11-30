@@ -108,9 +108,18 @@ public sealed class FakeExchange : ICryptoExchange
     public Task<MarketRules> GetMarketRulesAsync(string symbol, CancellationToken ct) =>
         Run(nameof(GetMarketRulesAsync), () => Rules.TryGetValue(symbol, out var r) ? r : DefaultRules);
 
-    public Task<OrderAck> PlaceLimitOrderAsync(OrderRequest order, CancellationToken ct) => Run(nameof(PlaceLimitOrderAsync), () => Place(order, stop: false));
+    // like both real adapters (ruling C04): a limit or stop price <= 0 throws synchronously and never reaches the "exchange"
+    public Task<OrderAck> PlaceLimitOrderAsync(OrderRequest order, CancellationToken ct)
+    {
+        OrderPriceGuard.Check(order);
+        return Run(nameof(PlaceLimitOrderAsync), () => Place(order, stop: false));
+    }
 
-    public Task<OrderAck> PlaceStopLimitOrderAsync(OrderRequest order, CancellationToken ct) => Run(nameof(PlaceStopLimitOrderAsync), () => Place(order, stop: true));
+    public Task<OrderAck> PlaceStopLimitOrderAsync(OrderRequest order, CancellationToken ct)
+    {
+        OrderPriceGuard.Check(order);
+        return Run(nameof(PlaceStopLimitOrderAsync), () => Place(order, stop: true));
+    }
 
     public Task<OrderAck> CancelOrderAsync(string clientOrderId, string symbol, CancellationToken ct) => Run(nameof(CancelOrderAsync), () =>
     {
@@ -135,7 +144,7 @@ public sealed class FakeExchange : ICryptoExchange
     {
         Placed.Add(order);
         if (_orders.TryGetValue(order.ClientOrderId, out var known)) return known.Ack;
-        if (stop && !Capabilities.StopLimit)
+        if (stop && (!Capabilities.StopLimit || order.StopPrice is null))                 // as both adapters
             return new OrderAck(order.ClientOrderId, null, OrderState.Rejected, 0m, null, $"stop-limit non supportato da {ExchangeId}");
         var e = new Entry { Request = order, Ack = new OrderAck(order.ClientOrderId, "fake-" + order.ClientOrderId, OrderState.Open, 0m, null) };
         _orders[order.ClientOrderId] = e;
