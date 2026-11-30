@@ -34,3 +34,43 @@ Done: `Place` on a known id returns `OrderAck(id, "paper-"+id, current state, fi
 Plan: fills happen at `LimitPrice`.
 Reality: the bot sends marketable limits (ask×1.005 / bid×0.995); a real exchange fills at the touch, so filling at the limit would cost SIMULAZIONE ~0.5 % extra per trade.
 Done: buy fills at `min(LimitPrice, Ask)`, sell at `max(LimitPrice, Bid)` (stop-limits too once triggered); fee, balance changes, fill-time balance re-check and `Fill.Price` use that price; the place-time balance check stays at `LimitPrice`. Test `Fills_AtTouchCappedByLimit` (buy limit 50 500, ask 50 000 fills at 50 000).
+
+## Task 10 — zero-quantity orders dropped silently (ruling P04)
+Plan: steps 1 and 2 computed the quantity and sent every order to `rm.Check`, then filled it.
+Reality: a stale pending buy with no cash left (`spend` 0) or a sell with no position or quantity 0 reached `ledger.Buy(qty 0)`, which throws (Task 4), or dereferenced a missing position.
+Done: the quantity is computed before the risk check. A buy with `spend <= 0` or `qty <= 0`, and a sell with no position or `qty <= 0`, are dropped: no `rm.Check`, no `BacktestTrade`, not counted in `refused` or `ordersToday`. Test `ZeroQuantityOrders_DroppedSilently`.
+
+## Task 10 — fee deductibility from TaxRates.FeesDeductible (ruling P09)
+Plan: buy fill `ledger.Buy(c.Time, qty, qty × price + (category == Crypto ? 0 : fee))`.
+Reality: deductibility is defined once in `TaxRates.FeesDeductible` (Task 4, spec 10), which is also false for `EmtEuro`.
+Done: `ledger.Buy(c.Time, qty, qty × price + (TaxRates.FeesDeductible(inst.TaxCategory) ? fee : 0m))`. Financial and Crypto results are unchanged; an EmtEuro buy fee no longer enters the cost basis. Test `EmtEuro_BuyFeeNotInCostBasis` (41,60 € instead of 0).
+
+## Task 10 — realization date is the candle's UTC date (ruling P10)
+Plan: `Realization` date `MarketCalendar.LocalDate(inst.Venue, c.Time)`.
+Reality: NYSE candles at UTC midnight of their trading date map to the previous New York day (D−1), so a mixed Milan/NYSE run recorded realizations out of date order and `TaxLedger.Record` threw.
+Done: the date is `DateOnly.FromDateTime(c.Time.UtcDateTime)`; `MarketCalendar` is not used by the backtester. Test `MixedMilanNyse_SameDaySales_RecordInDateOrder`.
+
+## Task 10 — WinRate walk never divides by zero (ruling P11)
+Plan: every Sell counts as a closed trip with `avgCost = cost / qty`.
+Reality: an out-of-sample segment can start with a sell of a position bought in-sample (tracked quantity 0), which threw `DivideByZeroException`.
+Done: a sell with tracked quantity 0 counts only in `TradeCount`; otherwise it counts in the WinRate denominator, then `sold = min(Qty, qty)` reduces quantity and cost (both never below 0). Tests `WinRate_SellWithNoTrackedQuantity_OnlyInTradeCount` and the pinned `InSampleFraction_SplitsStatsAndTrades`.
+
+## Task 10 — backtest without FX (ruling P12)
+Plan: spec 5 ("Plusvalenze su titoli in valuta calcolate in euro ai cambi delle date di acquisto e vendita") and spec 10 ("Conversione in euro ai cambi BCE delle date di acquisto e vendita") require EUR conversion at ECB rates on the purchase and sale dates.
+Reality: v1 has no FX history: the ECB client (Task 15, `EcbFx`) keeps only recent rates (`eurofxref-hist-90d.xml`), so a multi-year backtest cannot convert USD prices.
+Done: prices are not converted. For each distinct non-EUR `Instrument.Currency` (OrdinalIgnoreCase, instrument order) the result carries, right after the few-data warning, `"Prezzi in {cur} non convertiti in euro: capitale, rendimenti e tasse ignorano il cambio (stima approssimata)."`. Test `NonEurCurrency_WarnedOnce_AfterFewData`.
+
+## Task 10 — buy-and-hold counts unallocated capital as cash (ruling P13)
+Plan: `bhEquity = Σ bhQty × last close`.
+Reality: with instruments starting on different dates the curve started too low and jumped, inflating the buy-and-hold CAGR.
+Done: `bhEquity` adds `InitialCapitalEur / Instruments.Count` as cash for every instrument whose first candle is after the date. Test `BuyAndHold_LaterInstrumentCapitalHeldAsCash`.
+
+## Task 10 — buy-and-hold trades stay private (ruling P14)
+Plan: "one BacktestTrade each" for the buy-and-hold purchases, without saying where they go.
+Reality: the pinned tests require `Trades` and `Stats.TradeCount` to hold only the strategy's orders.
+Done: buy-and-hold trades live in a private list used only for `BuyAndHoldStats` (the in-sample ones); they never enter `Trades`, `Stats` or `OutOfSample`. Asserted in `BuyAndHold_LaterInstrumentCapitalHeldAsCash` (`BuyAndHoldStats.TradeCount` 2, `Trades` empty).
+
+## Task 10 — non-protective sells capped at MaxOrderEur, quantities floored (ruling C01 + controller refinement)
+Plan: sell quantity `pos.Quantity × SellFraction`; buy quantity `spend / (price × (1 + fee))`.
+Reality: `rm.Check` refuses any non-protective order above `MaxOrderEur` (spec 17.1: the 500 € cap is per order), so a TakeProfit tranche, SMA200 half sale or trim above the cap was refused and the position never reduced. In `System.Decimal`, `(500 / p) × p` can overshoot 500 by about 1e-26 (e.g. p = 50,0137), so an order sized exactly at the cap was still refused; with FeeRate 0 the buy formula overshoots the same way.
+Done: non-protective sells use `qty = Math.Min(qty, Math.Round(MaxOrderEur / price, 10, MidpointRounding.ToZero))`; stop exits (`StopExit`) are never capped; the rest of a one-shot signal is not chased. Buys use `qty = Math.Round(spend / (price × (1 + fee)), 10, MidpointRounding.ToZero)`. When a cap reduced an executed sell, the warning `"Vendite ridotte al massimo per ordine"` follows the "Ordini rifiutati" warning. Tests `RebalanceSell_CappedAtMaxOrderEur_RestStaysHeld`, `StopExit_NeverCapped`, `OrdersAtCap_ZeroFee_FlooredNotRefused`.
