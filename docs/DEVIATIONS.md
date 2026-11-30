@@ -109,3 +109,8 @@ Done: only `engine-yyyyMMdd(-N)?.log` names are listed, parsed and pruned (newes
 Plan: a corrupt `config.json` is renamed away and `.bak` is loaded into memory only.
 Reality: if the engine restarted before any Save, `config.json` was missing and Load silently returned defaults.
 Done: in the missing-file branch, a parsable `config.json.bak` is loaded with the same backup warning; without a `.bak` the defaults load with no warning. Transient IO errors are retried (100/200/400 ms) and never treated as corruption (only an empty file or invalid JSON is; for secrets only CryptographicException/JsonException). Test `AfterCorruptLoad_NextRestartStillLoadsBackupWithWarning`, `Load_LockedFile_RetriesAndLoadsNormally`.
+
+## C04 — invalid quote blocks every order, protective included (controller ruling)
+Plan: Task 6 refused an empty book (bid or ask 0) only for non-protective orders; StopExit and EmergencyStop were exempt.
+Reality: for a protective Sell, MarketableLimitPrice(Sell, quote) gives a limit of 0 (or close to it) when the bid is 0, and a sell limit at about 0 behaves like a market sell that would fill at the bottom of a flash crash.
+Done: RiskManager.Check now refuses ANY order (protective included) with "quotazione non valida" when Bid <= 0, Ask <= 0, Ask < Bid or Last <= 0, right after the stale-data and clock-skew checks and before the IsProtective early return. The old non-protective-only empty-book check is removed. The emergency stop already resting on the exchange stays in place and protects the position meanwhile. Tests `EmptyBook_RefusesEntry`, `InvalidQuote_BlocksProtectiveToo`.
