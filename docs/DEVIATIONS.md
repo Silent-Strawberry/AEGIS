@@ -24,3 +24,13 @@ Done: one line added to the pinned test (`last = Now.AddDays(-7)` with the `losi
 Plan: `StrategyFactory.Create` only checked missing params and unknown kind.
 Reality: out-of-range parameters must be rejected before construction (Task 21 maps to 422 `invalid_request`).
 Done: per-kind validation with the ruling's bounds and exact messages ("Parametri della strategia non validi: {campo} fuori dall'intervallo {min}–{max}" or "... {campo} non valido"). Constructors unchanged. Extra test `Factory_ValidatesParameterRanges`.
+
+## Task 9 — Known client order id returns its current ack (ruling P07)
+Plan: "A known id returns the stored ack" (the ack as created).
+Reality: ids are never reused (spec 18.2); a known id in any stored state must return its current state, and a Cancelled id must never be re-opened.
+Done: `Place` on a known id returns `OrderAck(id, "paper-"+id, current state, filled quantity, average fill price or null)` and creates/replaces nothing; `Cancel` on Filled/Cancelled returns the same current ack. Rejected orders are still not stored. Test `KnownId_ReturnsCurrentAck_CancelledNeverReopened`.
+
+## Task 9 — Fills at the touch, capped by the limit (ruling P08)
+Plan: fills happen at `LimitPrice`.
+Reality: the bot sends marketable limits (ask×1.005 / bid×0.995); a real exchange fills at the touch, so filling at the limit would cost SIMULAZIONE ~0.5 % extra per trade.
+Done: buy fills at `min(LimitPrice, Ask)`, sell at `max(LimitPrice, Bid)` (stop-limits too once triggered); fee, balance changes, fill-time balance re-check and `Fill.Price` use that price; the place-time balance check stays at `LimitPrice`. Test `Fills_AtTouchCappedByLimit` (buy limit 50 500, ask 50 000 fills at 50 000).
