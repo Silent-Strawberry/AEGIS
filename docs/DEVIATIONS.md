@@ -184,3 +184,53 @@ Done: `Alert` is raised before `QuoteChanged`; each handler is invoked separatel
 Plan: plain named client.
 Reality: singletons keep their client for the whole process, so the factory never rotates the handler (stale DNS in a 24/7 engine).
 Done: `ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { PooledConnectionLifetime = 5 min })`.
+
+## Task 16 — ccxt 4.5.94 C# API differences
+Plan: the Step 1 member list (Object Browser).
+Reality (reflection on the installed 4.5.94; the package ships no XML docs): `BaseExchange.DynamicallyCreateInstance(string, object, bool, bool)` exists and returns the lowercase class (`ccxt.bitvavo : ccxt.Exchange : ccxt.BaseExchange`; the PascalCase `ccxt.Bitvavo` is a subclass of it), so the `Activator` fallback is not needed. `FetchOHLCV`, `FetchBalance` and `FetchTime` are declared on `BaseExchange`, the order/ticker/book methods on `Exchange`; all are virtual and overridden per exchange. `LoadMarkets()` takes no arguments (no reload flag). Params are `IDictionary<string, object>`. `precisionMode` and `timeout` are `object` (boxed Int64; `precisionMode` is 4 for all seven catalog exchanges); `options` is a `ConcurrentDictionary<string, object>`. `has` and `features` are `Dictionary<string, object>` holding boxed bool, `"emulated"` or null; `features["spot"]["createOrder"]` is a nested `Dictionary<string, object>`. Ticker, OrderBook, OHLCV, Trade, Fee, Order, Balances, MarketInterface, Precision, Limits and MinMax are structs with nullable fields (`double?`, `long?`, `Precision?`, `Limits?`, `MinMax?`, `Fee?`). `symbol` parameters are annotated non-nullable although they default to null. Exceptions: `NetworkError : OperationFailed : BaseError` (RequestTimeout, ExchangeNotAvailable, DDoSProtection, RateLimitExceeded, InvalidNonce, OnMaintenance); `ExchangeError : BaseError` (AuthenticationError, InvalidOrder → OrderNotFound, InsufficientFunds, BadRequest, NotSupported …); `BadResponse`, `NullResponse` and `CancelPending` are OperationFailed but not NetworkError. Offline `has`: `cancelOrderWithClientOrderId` is null on all seven (the base method sends `CancelOrder("", symbol, {clientOrderId})`), `fetchClosedOrders` is null on Bitvavo and Bitstamp and "emulated" on Binance, `fetchTime` is null on Bitstamp. Bitvavo's `FetchOrder` and `cancelOrderRequest` read `params["clientOrderId"]` and send `orderId` only without it (IL string scan). `Exchange.FetchOrderWithClientOrderId` also exists. Offline `features.spot.fetchOHLCV.limit`: bitvavo 1440, myokx 300, kraken 720, coinbase 300, bitstamp 1000, binance 1000 (as the catalog), onetrading 5000 (the catalog keeps the brief's 500).
+Done: our types are unchanged; the calls are adapted: `Convert.ToInt32(precisionMode)`, `symbol!` where ccxt's null means "all markets", the 24 h reload is `loadMarkets(true)` then `LoadMarkets()`. `FindOrderAsync` keeps the brief's `FetchOrder("", symbol, {[ParamName] = id})` rather than `FetchOrderWithClientOrderId`, because Coinbase's param is `client_order_id`.
+
+## Task 16 — Bitvavo smoke test reported as skipped (ruling P24)
+Plan: `[Fact]` with an early `return` when `BOTMERCATI_LIVE_TESTS` is not "1".
+Reality: that test passes vacuously (a test that asserts nothing).
+Done: `LiveFactAttribute : FactAttribute` sets `Skip = "Test manuale su dati pubblici Bitvavo: imposta BOTMERCATI_LIVE_TESTS=1"` unless the variable is "1"; `[LiveFact]` on `BitvavoPublic_BtcEur`, the return line is removed, the assertions are unchanged. A normal `dotnet test` reports 1 skipped. Step 8 (the live run) was not executed in this task (dispatch: no public market data needed).
+
+## Task 16 — FakeExchange behaviours pinned (ruling P25)
+Plan: Step 6 (fills, FailNext, defaults).
+Reality: Task 17's restart and STOP tests need unchecked balances, a base/quote split, a candle filter and defined cancel results.
+Done: balances are never checked or reserved, a missing key counts as 0 and may go negative; `Fill` buy `quote −= qty × price + fee`, `base += qty` (sell the reverse); `GetDailyCandlesAsync` returns `Candles[symbol]` with `Time >= since` ordered by time (absent symbol → empty list); `CancelOrderAsync` always appends to `Cancelled`, cancels Open/PartiallyFilled (FilledQuantity kept), returns a terminal order's current ack, and `Rejected "ordine non trovato"` for an unknown id. Also: `ExchangeOrderId` is `"fake-" + id`; a stop-limit refused for the capability is not stored (FindOrderAsync → null); a scripted failure is thrown before the call is recorded in `Placed`.
+
+## Task 16 — FindOrderAsync returns null only after closed orders were checked (ruling P26)
+Plan: `FetchOrder` by client id, `OrderNotFound` → continue; scan open and (if supported) closed orders; not found → null.
+Reality: Bitvavo has no `fetchClosedOrders`; a refused lookup followed by an open-only scan would answer "no such order" for a filled order, and the bot would send it again.
+Done: `closedChecked` is set by `OrderNotFound` or by a successful closed scan (`FetchClosedOrders(symbol, now − 7 d)`); otherwise `ExchangeException("impossibile verificare l'ordine {id} su {exchange}", transient: false)`. FetchOrder network errors throw transient, other errors log a warning and fall through to the scan; scan errors throw (network transient, others not). Also: a `FetchOrder` answer carrying a different clientOrderId is not trusted; for OKX the closed scan also runs the `trigger = true` variant (algo stops). Test `FindOrder_NullOnlyAfterClosedOrdersChecked`.
+
+## Task 16 — limit orders never carry a StopPrice (ruling P27)
+Plan: one place path with an optional stop param.
+Reality: `PaperExchange` rejects a buy with a StopPrice, and a stop param on a live limit order turns it into a stop order.
+Done: `PaperExchangeAdapter.PlaceLimitOrderAsync` places `order with { StopPrice = null }`; `CcxtExchangeAdapter.PlaceLimitOrderAsync` never adds the stop param (only `PlaceStopLimitOrderAsync` adds `[stopParam] = (double)StopPrice`). Asserted in `Place_ClientIdAndStopParams_OutcomesNeverThrow`.
+
+## Task 16 — paper adapter ignores bad quotes and reports fill-time rejections (ruling P74)
+Plan: `OnQuote` = `paper.OnQuote` + drain fills; `FindOrderAsync` from open orders and stored fills.
+Reality: `PaperExchange.OnQuote` trusts quotes; `Restore` keeps only open orders, and a fill-time "saldo insufficiente" drops the order silently with no fill.
+Done: quotes with Last, Bid or Ask ≤ 0 are not fed to `PaperExchange`. The adapter diffs the open orders around each quote and records terminal orders (Filled, Cancelled, fill-time Rejected) in the kv state as `closedOrders` (dropped after 90 days, like fills). `FindOrderAsync` answers from them: a fill-time rejection is `OrderAck(id, "paper-" + id, Rejected, 0, null, "saldo insufficiente al momento dell'esecuzione")`. Place and cancel of a known terminal id return its ack without touching `PaperExchange`, so ids are never reused after a restart either (Task 9 P07). Test `BadQuotesIgnored_TerminalStatesFoundAfterRestart`.
+
+## Task 16 — non-positive limit or stop price throws (ruling C04)
+Plan: a definite refusal is a Rejected ack.
+Reality: a sell limit at or near 0 behaves like a market sell and would fill at the bottom of a flash crash.
+Done: `PlaceLimitOrderAsync` and `PlaceStopLimitOrderAsync` of both adapters throw `ArgumentOutOfRangeException` synchronously when `LimitPrice <= 0`, or `StopPrice <= 0` when a stop is set, before the keys check, any ccxt call or `PaperExchange.Place`. Tests `PlaceLimit_NonPositivePrice_Throws` in `CcxtExchangeAdapterTests` and `PaperExchangeAdapterTests`.
+
+## Task 16 — unreadable order answers are "esito incerto"
+Plan: `NetworkError` (incl. `RequestTimeout`) → Pending "esito incerto: …"; `InvalidOrder`/`InsufficientFunds`/`AuthenticationError`/other non-network `BaseError` → Rejected.
+Reality: ccxt's `BadResponse`, `NullResponse` and `CancelPending` are OperationFailed, not NetworkError: the request may have reached the exchange (order accepted, answer unparsable). The same holds for a non-ccxt exception (`HttpRequestException`, a parse error). Reporting them as Rejected would let the bot resend an order that may exist.
+Done: place and cancel map a ccxt `ExchangeError` (and `OrderNotFound` → "ordine non trovato" on cancel) to Rejected, and every `OperationFailed` and any non-ccxt exception to Pending "esito incerto: <type>: <message>". A cancel call that returns without error maps a missing or open status to Cancelled. `CancelOrderAsync("ext-<exchange id>")` (an order the bot did not place) cancels by exchange order id. Tests `Place_ClientIdAndStopParams_OutcomesNeverThrow`, `Cancel_OutcomesNeverThrow`.
+
+## Task 16 — candle rows with non-finite or non-positive values skipped
+Plan: `ToCandles` skips rows with a null.
+Reality: `Convert.ToDecimal(double)` throws on NaN/∞, and a zero price poisons the indicators (Task 15 precedent).
+Done: rows are also skipped when a value is non-finite, a price ≤ 0 or the volume < 0; non-finite ticker, book and trade values count as missing.
+
+## Task 16 — CcxtExchangeAdapter test seam and extra tests
+Plan: only mapping, catalog, paper and FakeExchange tests; the live adapter is checked by the opt-in smoke test.
+Reality: the order paths (C04, P26, P27, "esito incerto", OKX trigger stops, our-id resolution, Bitvavo per-symbol fills) could not be tested without a network.
+Done: an `internal` constructor takes a `ccxt.Exchange` (InternalsVisibleTo is already present). New `tests/BotMercati.Tests/Engine/CcxtExchangeAdapterTests.cs` (6 tests) with an offline `ScriptedCcxt : ccxt.Exchange` that overrides every call the adapter makes; its placeholder credentials are never sent. The Step 7 filter now counts 18 tests (16 + the paper C04 test + the P74 test).
