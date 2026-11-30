@@ -1,0 +1,63 @@
+using System.Net;
+using System.Reflection;
+using BotMercati.Core.Time;
+using BotMercati.Engine.Config;
+using BotMercati.Engine.Logging;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.Logging;
+
+namespace BotMercati.Engine;
+
+public static class EngineHost
+{
+    public static string Version { get; } = ReadVersion();
+
+    static string ReadVersion()
+    {
+        var v = typeof(EngineHost).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+                ?? typeof(EngineHost).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+        var plus = v.IndexOf('+');
+        return plus >= 0 ? v[..plus] : v;
+    }
+
+    // Returns an unstarted app. Tests may map endpoints and replace services (configure runs last).
+    public static WebApplication Build(EngineOptions options, Action<WebApplicationBuilder>? configure = null)
+    {
+        var paths = options.Home is null ? AppPaths.Current : new EnginePaths(options.Home);
+        paths.EnsureCreated();
+
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            Args = [],
+            ContentRootPath = AppContext.BaseDirectory,
+            WebRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot"),
+        });
+
+        var configStore = new ConfigStore(paths.ConfigFile);
+        var cfg = configStore.Load();
+        cfg.ApplyCalendarOverrides();
+        var secrets = new SecretStore(paths.SecretsFile);
+
+        builder.Services.AddSingleton(options);
+        builder.Services.AddSingleton(paths);
+        builder.Services.AddSingleton(configStore);
+        builder.Services.AddSingleton(secrets);
+        builder.Services.AddSingleton<IClock, SystemClock>();   // ruling P16: consumers resolve IClock from DI
+
+        builder.Logging.ClearProviders();
+        builder.Logging.AddProvider(new ScrubbingLoggerProvider(paths.Logs, secrets.CurrentValues,
+            writeToConsole: !options.Headless, maxFileBytes: cfg.LogMaxFileMb * 1_048_576L));
+        builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+        builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
+
+        builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, options.Port));   // Task 13 replaces it
+
+        configure?.Invoke(builder);
+
+        var app = builder.Build();
+        var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Engine");
+        if (configStore.LoadWarning is { } cw) log.LogWarning("{Warning}", cw);
+        if (secrets.LoadWarning is { } sw) log.LogWarning("{Warning}", sw);
+        return app;
+    }
+}

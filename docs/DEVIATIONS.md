@@ -84,3 +84,28 @@ Done: every tax payment lowers `cash`, `dayStart` and `peak` by the same amount 
 Plan: `Performance.Compute(curve, trades, exposure)`; the out-of-sample WinRate walk started empty, so sells of positions bought in-sample were not closed trips (ruling P11) and OOS WinRate was often 0.
 Reality: those sells are real closed trips of the out-of-sample segment.
 Done: backward-compatible contract addition `Performance.Compute(curve, trades, exposure, IReadOnlyList<BacktestTrade>? priorTrades = null)`; prior trades only seed the per-symbol qty/cost of the WinRate walk and are never counted in TradeCount or WinRate. The backtester passes the in-sample trades when computing `OutOfSample`. Tests `WinRate_PriorTradesSeedPositions_NotCounted` and `OutOfSampleWinRate_SeededWithInSamplePositions` (OOS WinRate 1, TradeCount 1).
+
+## Task 12 — section defaults live on each section class (ruling P15)
+Plan: defaults were set in `AppConfig`'s initializer.
+Reality: Task 13 builds a bare `new SecuritySettings { ... }` and expects `LanPort` 8791, and a partial JSON section must keep its defaults.
+Done: every default is a property initializer on its own section class (`CryptoSettings`, `StockSettings`, `TaxSettings`, `NotifySettings`, `EmailSettings`, `SecuritySettings`, `PaperSettings`); `AppConfig` only does `new()` per section. System.Text.Json default `Replace` handling: JSON lists replace default lists. Test `PartialSection_KeepsSectionDefaults_ListsReplace`.
+
+## Task 12 — IClock from DI everywhere (ruling P16)
+Plan: not stated; a local `clock` could be passed to constructors.
+Reality: test hosts swap `IClock` through DI and `configure` runs last.
+Done: `EngineHost.Build` registers `AddSingleton<IClock, SystemClock>()` and keeps no local clock variable; later clock consumers are registered by factories resolving `IClock` from the container.
+
+## Task 12 — AllowNonEurPairs kept but unsupported (ruling P17)
+Plan: contract member `CryptoSettings.AllowNonEurPairs`.
+Reality: PaperExchange, EUR risk limits and equity/tax maths assume `*/EUR`.
+Done: member kept (default false) with the comment `// Non supportato in questa versione: ignorato`; Task 21 rejects any non-`/EUR` watchlist symbol regardless of the flag.
+
+## Task 12 — log rotation touches only engine logs (ruling P18)
+Plan: delete the oldest files beyond `maxFiles` after a roll.
+Reality: the desktop writes `desktop-*.log` into the same folder.
+Done: only `engine-yyyyMMdd(-N)?.log` names are listed, parsed and pruned (newest `maxFiles` by (date, N)); other names are never deleted. Pruning runs at construction and whenever a file is opened (day change or size roll); IO errors are swallowed. Tests `Rotation_PrunesOnlyEngineLogs_Newest_MaxFiles`, `SizeRoll_CreatesNumberedFile`.
+
+## Task 12 — EngineHost.ListenEndpoints deferred to Task 13
+Plan: the Part B1 contract lists `EngineHost.ListenEndpoints(options, security)`; the Task 12 brief only requires `Build`/`Version` and says Task 13 replaces the loopback Kestrel binding.
+Reality: it needs the LAN binding logic that belongs to Task 13.
+Done: not added here; `Build` listens on `127.0.0.1:{port}` only.

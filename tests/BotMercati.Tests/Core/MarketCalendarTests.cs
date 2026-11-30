@@ -4,6 +4,7 @@ using BotMercati.Core.Model;
 
 namespace BotMercati.Tests.Core;
 
+[Collection("HolidayOverrides")]
 public class MarketCalendarTests
 {
     static DateTimeOffset T(string iso) => DateTimeOffset.Parse(iso, CultureInfo.InvariantCulture);
