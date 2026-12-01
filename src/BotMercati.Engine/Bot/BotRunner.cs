@@ -17,8 +17,9 @@ namespace BotMercati.Engine.Bot;
 /// <summary>
 /// Feeds the <see cref="MarketDataHub"/> every 20 s (spec 9.1): crypto quotes (in SIMULAZIONE the same call fills paper
 /// orders), stock quotes at most once per 60 s per symbol, Fear &amp; Greed hourly, the ECB rates once per Rome day after
-/// 16:30, then the staleness check. Each source has its own try/catch and its own alert, once per failure streak; nothing is
-/// rethrown, so one failing source never slows the loop for the others (fix round 1). Called from one loop only.
+/// 16:30, the crypto watchlist's daily candles once per UTC day (UI polish E1), then the staleness check. Each source has its
+/// own try/catch and its own alert, once per failure streak; nothing is rethrown, so one failing source never slows the loop
+/// for the others (fix round 1). Called from one loop only.
 /// </summary>
 public sealed class MarketRefresher
 {
@@ -26,6 +27,7 @@ public sealed class MarketRefresher
     static readonly TimeSpan FearGreedEvery = TimeSpan.FromHours(1);
     static readonly TimeSpan EcbRetry = TimeSpan.FromHours(1);
     static readonly TimeOnly EcbAfter = new(16, 30);
+    static readonly TimeSpan CandlesRetry = TimeSpan.FromMinutes(15);
     const string NoStockQuote = "quotazione non disponibile";
     const string NoFearGreed = "indice Fear & Greed non disponibile";
 
@@ -42,6 +44,8 @@ public sealed class MarketRefresher
     readonly Journal? _journal;
     readonly Dictionary<string, DateTimeOffset> _stockFetched = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> _failingSources = new(StringComparer.Ordinal);
+    readonly Dictionary<string, DateOnly> _candlesDone = new(StringComparer.Ordinal);        // "{exchangeId}|{symbol}" → UTC day fetched
+    readonly Dictionary<string, DateTimeOffset> _candlesFailedAt = new(StringComparer.Ordinal);
     DateTimeOffset? _fearGreedAt, _ecbAttemptAt;
     string? _ecbDoneDay;
 
@@ -67,6 +71,7 @@ public sealed class MarketRefresher
         await SourceAsync("delle quotazioni azionarie", () => StocksAsync(cfg, ct), ct).ConfigureAwait(false);
         await SourceAsync("dell'indice Fear & Greed", () => FearGreedAsync(ct), ct).ConfigureAwait(false);
         await SourceAsync("dei cambi BCE", () => EcbAsync(ct), ct).ConfigureAwait(false);
+        await SourceAsync("delle candele giornaliere crypto", () => CryptoCandlesAsync(cfg, ct), ct).ConfigureAwait(false);
         await SourceAsync("dello stato dei dati", () => { _hub.EvaluateStaleness(); return Task.FromResult(true); }, ct).ConfigureAwait(false);
     }
 
@@ -106,6 +111,51 @@ public sealed class MarketRefresher
             _hub.UpdateQuote(MarketKind.Crypto, symbol, quote, error);
         }
         return true;
+    }
+
+    /// <summary>
+    /// UI polish E1: the HUD's 24 h change and sparks (and the Stime cache) without the bot running. The crypto watchlist's daily
+    /// candles come from the current mode's exchange into <c>Repositories.Candles</c> (source = exchange id), like the bot's own
+    /// fetch (ruling P31): <c>now − 400 days</c>, stored as fetched, refreshed on the UTC date. A symbol is done for the UTC day once
+    /// a fetch returns a completed, sane candle; otherwise it is retried at most every 15 minutes and the source fails, so its
+    /// alert is raised once per streak. An exchange that cannot be built (REALE without keys) is left to the quotes source.
+    /// </summary>
+    async Task<bool> CryptoCandlesAsync(AppConfig cfg, CancellationToken ct)
+    {
+        if (_repo is null) return false;
+        var symbols = cfg.Crypto.Watchlist.Distinct(StringComparer.Ordinal).ToList();
+        if (symbols.Count == 0) return false;
+        ICryptoExchange ex;
+        try { ex = _exchangeFor(_state.Mode); }
+        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { return false; }
+        var now = _clock.UtcNow;
+        var day = DateOnly.FromDateTime(now.UtcDateTime);
+        var worked = false;
+        Exception? first = null;
+        foreach (var symbol in symbols)
+        {
+            var key = $"{ex.ExchangeId}|{symbol}";
+            if (_candlesDone.TryGetValue(key, out var done) && done == day) continue;
+            if (_candlesFailedAt.TryGetValue(key, out var failedAt) && now - failedAt < CandlesRetry) continue;
+            worked = true;
+            try
+            {
+                var candles = await ex.GetDailyCandlesAsync(symbol, now.AddDays(-400), ct).ConfigureAwait(false);
+                if (candles.Count > 0) _repo.Candles.Upsert(ex.ExchangeId, symbol, candles);
+                // completed and sane, as the bot reads them (P31)
+                if (!candles.Any(k => k.Time.AddDays(1) <= now && k.Open > 0 && k.High > 0 && k.Low > 0 && k.Close > 0))
+                    throw new InvalidOperationException($"candele giornaliere mancanti per {symbol}");
+                _candlesDone[key] = day;
+                _candlesFailedAt.Remove(key);
+            }
+            catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
+            {
+                _candlesFailedAt[key] = now;
+                first ??= e;
+            }
+        }
+        if (first is not null) ExceptionDispatchInfo.Capture(first).Throw();
+        return worked;
     }
 
     // The StockAdvisor's and the HUD's spelling (watchlist, then positions; trimmed, first spelling wins). Ruling P59: a symbol

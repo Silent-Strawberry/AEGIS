@@ -176,7 +176,8 @@ input:focus, select:focus { border-color: var(--accent); }
 .light-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
 .light { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 .light-green { background: var(--gain); } .light-yellow { background: var(--warn); } .light-red { background: var(--loss); }
-.view > .banner-info { position: sticky; top: -16px; z-index: 10; margin: -16px -16px 16px; }
+/* opaque while sticky (U3): the base colour hides what scrolls under it, the tint stays as an image layer */
+.view > .banner-info { position: sticky; top: -16px; z-index: 10; margin: -16px -16px 16px; background-color: var(--bg-1); background-image: linear-gradient(rgb(99 102 241 / .14), rgb(99 102 241 / .14)); }
 
 /* Crypto, Azioni */
 .sub-title { font-size: 13px; font-weight: 600; color: var(--text-2); margin: 16px 0 8px; }
@@ -212,7 +213,8 @@ input:focus, select:focus { border-color: var(--accent); }
 .table tr.clickable { cursor: pointer; }
 .table tr.clickable:focus-visible { outline: 2px solid var(--accent-light); outline-offset: -2px; }
 .table tr.warn td { color: var(--warn); }
-.journal-detail td { background: var(--bg-1); }
-.journal-data { margin: 0; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-num); font-size: 12px; color: var(--text-2); }
+.journal-details { margin-top: 4px; }
+.journal-details summary { cursor: pointer; color: var(--text-3); font-size: 12px; }
+.journal-data { margin: 4px 0 0; padding: 6px 8px; list-style: none; border-radius: var(--r-sm); background: var(--bg-1); overflow-wrap: anywhere; font-family: var(--font-num); font-size: 12px; color: var(--text-2); }
 .note-list { margin: 8px 0 0; padding-left: 18px; }
 a.btn { text-decoration: none; }

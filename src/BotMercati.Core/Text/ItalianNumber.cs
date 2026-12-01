@@ -41,4 +41,30 @@ public static class ItalianNumber
         if (double.IsNaN(value) || double.IsInfinity(value)) return "—";
         return (value * 100).ToString("F" + decimals, Nfi) + "%";
     }
+
+    /// <summary>
+    /// UI polish U10: <paramref name="shown"/> (a number as displayed, e.g. "8,2%") preceded by "del", "dell'" or "dello", as
+    /// Italian reads the number: "dello 0,3%" (zero), "dell'8,2%" (otto; also uno, undici, ottanta…, ottocento…, ottomila…),
+    /// "del 18,0%" (diciotto) otherwise. The integer part decides; a leading sign reads "più"/"meno", so it takes "del".
+    /// </summary>
+    public static string WithDel(string shown)
+    {
+        var s = shown ?? "";
+        var end = 0;
+        while (end < s.Length && (char.IsAsciiDigit(s[end]) || s[end] == '.')) end++;
+        var digits = s[..end].Replace(".", "", StringComparison.Ordinal);
+        if (digits.Length == 0 || !long.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var n)) return "del " + s;
+        if (n == 0) return "dello " + s;
+        return StartsWithVowelSound(n) ? "dell'" + s : "del " + s;
+    }
+
+    // n ≥ 1, by its Italian words: uno, otto, undici, ottanta…, ottocento…, ottomila…, undicimila…, un milione, un miliardo
+    static bool StartsWithVowelSound(long n)
+    {
+        if (n >= 1_000_000_000) { var b = n / 1_000_000_000; return b == 1 || StartsWithVowelSound(b); }
+        if (n >= 1_000_000) { var m = n / 1_000_000; return m == 1 || StartsWithVowelSound(m); }
+        if (n >= 1_000) { var t = n / 1_000; return t != 1 && StartsWithVowelSound(t); }   // "mille…" vs "ottomila…"
+        if (n >= 100) return n / 100 == 8;                                                  // "cento…" vs "ottocento…"
+        return n is 1 or 8 or 11 || n / 10 == 8;
+    }
 }

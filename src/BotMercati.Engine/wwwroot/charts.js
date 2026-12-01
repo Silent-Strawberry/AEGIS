@@ -1,6 +1,6 @@
 // Canvas charts, no libraries. Only defines exports: no DOM access at top level.
 // Sizes come from CSS classes (clientWidth/clientHeight), never from inline styles. Colours are read from the CSS tokens at draw time.
-import { eur, date } from './format.js';
+import { eur, num, date } from './format.js';
 
 const fin = v => typeof v === 'number' && Number.isFinite(v);
 
@@ -140,7 +140,7 @@ export function lineChart(canvas, opts) {
     });
   }
   st.opts = opts;
-  const { times, series, yFormat = v => String(v), splitIndex } = opts;
+  const { times, series, yFormat = v => num(v), splitIndex } = opts;
   const { ctx, width, height } = setupCanvas(canvas);
   const e = extent(series.map(s => s.values));
   st.layout = null;
@@ -168,12 +168,13 @@ export function lineChart(canvas, opts) {
     ctx.fillStyle = css('--warn'); ctx.textAlign = 'left'; ctx.fillText('Verifica', sx + 4, top + 10);
   }
   for (const s of series) strokeRuns(ctx, s.values, x, y, s.color, 2, s.dashed);
-  // hover: crosshair and tooltip
+  // hover: crosshair and tooltip. The tooltip lives in canvas.parentElement: re-appended when the first call came before the
+  // canvas was attached, or after its wrapper was rebuilt.
   if (!st.tip) {
     st.tip = document.createElement('div');
     st.tip.className = 'chart-tip'; st.tip.hidden = true;
-    canvas.parentElement?.append(st.tip);
   }
+  if (!st.tip.isConnected || st.tip.parentElement !== canvas.parentElement) canvas.parentElement?.append(st.tip);
   if (st.hover >= 0 && st.hover < n) {
     const hx = Math.round(x(st.hover)) + 0.5;
     ctx.strokeStyle = css('--border-strong'); ctx.beginPath(); ctx.moveTo(hx, top); ctx.lineTo(hx, bottom); ctx.stroke();

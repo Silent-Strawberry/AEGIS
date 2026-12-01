@@ -158,7 +158,8 @@ public static class ServiceSetup
 
         services.AddSingleton(sp => new SseHub(sp.GetRequiredService<IOptions<HttpJsonOptions>>().Value.SerializerOptions, sp.GetRequiredService<IHostApplicationLifetime>()));
         services.AddSingleton(sp => new ApiViews(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<MarketDataHub>(),
-            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetRequiredService<IFxRates>()));
+            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetRequiredService<IFxRates>(),
+            sp.GetService<EngineOptions>(), sp.GetService<EnginePaths>()));
         services.AddSingleton<IAutostartProbe>(_ => new WindowsAutostartProbe());
 
         // Task 22: the 24/7 runner's pieces. Program.Main alone hosts BotRunner, so EngineTestHost never starts the loops.

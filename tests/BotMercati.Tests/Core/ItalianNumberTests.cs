@@ -22,6 +22,15 @@ public class ItalianNumberTests
         Assert.False(ItalianNumber.TryParseDecimal(text, out var v));
         Assert.Equal(0m, v);
     }
+    [Theory]                                                                                        // UI polish U10: the article of the spoken number
+    [InlineData("0,3%", "dello 0,3%")] [InlineData("0,0%", "dello 0,0%")]                            // zero
+    [InlineData("1,0%", "dell'1,0%")] [InlineData("8,0%", "dell'8,0%")] [InlineData("11,4%", "dell'11,4%")]   // uno, otto, undici
+    [InlineData("80,1%", "dell'80,1%")] [InlineData("89,9%", "dell'89,9%")] [InlineData("800,0%", "dell'800,0%")]
+    [InlineData("8000,0%", "dell'8000,0%")] [InlineData("11.000,0%", "dell'11.000,0%")] [InlineData("1.000.000%", "dell'1.000.000%")]
+    [InlineData("2,5%", "del 2,5%")] [InlineData("18,0%", "del 18,0%")] [InlineData("19,8%", "del 19,8%")]   // due, diciotto, diciannove
+    [InlineData("90,0%", "del 90,0%")] [InlineData("100,0%", "del 100,0%")] [InlineData("111,0%", "del 111,0%")]
+    [InlineData("1000,0%", "del 1000,0%")] [InlineData("1.100,0%", "del 1.100,0%")] [InlineData("2.000%", "del 2.000%")]
+    public void WithDel_ArticleFollowsTheSpokenNumber(string shown, string expected) => Assert.Equal(expected, ItalianNumber.WithDel(shown));
     [Fact]
     public void Format_ItalianStyle_RoundTrips()
     {

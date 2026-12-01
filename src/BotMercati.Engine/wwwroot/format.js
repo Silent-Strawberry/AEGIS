@@ -23,6 +23,9 @@ export const num = (v, d = 2) => fmt(v, { minimumFractionDigits: d, maximumFract
 export const qty = v => fmt(v, { minimumFractionDigits: 0, maximumFractionDigits: 8 });
 export const pct = (v, d = 1) => fmt(v, { style: 'percent', minimumFractionDigits: d, maximumFractionDigits: d });
 export const pctSigned = (v, d = 1) => fmt(v, { style: 'percent', minimumFractionDigits: d, maximumFractionDigits: d, signDisplay: 'exceptZero' });
+// form fields show percents, the API takes fractions (0,5 % <-> 0.005)
+export const toPercent = v => Math.round(v * 100 * 1e8) / 1e8;       // fraction -> percent without float noise
+export const toFraction = n => Number((n / 100).toFixed(10));        // percent -> fraction
 export function inputNumber(v, maxD = 4) {
   return ok(v) ? fixSpaces(nf({ minimumFractionDigits: 0, maximumFractionDigits: maxD }).format(v)) : '';
 }

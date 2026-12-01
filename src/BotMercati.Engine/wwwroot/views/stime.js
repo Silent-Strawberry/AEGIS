@@ -8,6 +8,12 @@ export const title = 'Stime';
 
 const MOMENTUM = [['1 mese', 'mom1m'], ['3 mesi', 'mom3m'], ['6 mesi', 'mom6m'], ['12 mesi', 'mom12m']];
 
+/** E2: `aboveSma200` is null with fewer than 200 candles; then the slope is unknown too. */
+export function trendText(e) {
+  if (typeof e?.aboveSma200 !== 'boolean') return 'Media a 200 giorni: dati insufficienti';
+  return `${e.aboveSma200 ? 'Sopra' : 'Sotto'} la media a 200 giorni, pendenza 20 g ${pctSigned(e.sma200Slope20d)}`;
+}
+
 export async function mount(root, { signal } = {}) {
   // the banner is the first child, rendered before loading and kept through errors
   const banner = h('div', { class: 'banner banner-info', attrs: { role: 'note' }, text: ESTIMATES_BANNER });
@@ -23,7 +29,7 @@ export async function mount(root, { signal } = {}) {
       .filter(s => typeof s === 'string' && s))];
     if (!symbols.length) return { symbols, estimates: [], crypto: null, stale: new Set() };
     const [est, hud] = await Promise.all([
-      get('/api/estimates?symbols=' + encodeURIComponent(symbols.join(',')), { timeoutMs: 60000, signal }),
+      get('/api/estimates?symbols=' + encodeURIComponent(symbols.join(',')), { timeoutMs: 60000, quiet: true, signal }),   // U4: the error box reports it once
       get('/api/hud', opts).catch(() => null),
     ]);
     const stale = new Set((hud?.quotes ?? []).filter(q => q.stale).map(q => q.symbol));
@@ -42,10 +48,9 @@ export async function mount(root, { signal } = {}) {
   function estimateCard(e, stale) {
     const light = h('span', { class: 'light-chip' }, h('span', { class: `light light-${e.light}` }), label('light', e.light));
     const c = card(e.symbol, { actions: light, cls: stale.has(e.symbol) ? 'estimate stale' : 'estimate' });
-    const trend = typeof e.aboveSma200 === 'boolean' ? `${e.aboveSma200 ? 'Sopra' : 'Sotto'} la media a 200 giorni` : 'Media a 200 giorni —';
     c.body.append(
       h('div', { class: 'estimate-price num', text: price(e.symbol, e.last) }),
-      h('div', { text: `${trend}, pendenza 20 g ${pctSigned(e.sma200Slope20d)}` }),
+      h('div', { text: trendText(e) }),
       h('div', { class: 'momentum' }, MOMENTUM.map(([name, key]) => h('span', { class: 'chip' }, `${name} `, h('span', { class: `num ${tone(e[key])}`, text: pctSigned(e[key]) })))),
       h('ul', { class: 'indicators' }, [
         `RSI 14 ${num(e.rsi14, 0)}`, `ATR ${pct(e.atrPct)}`, `Volatilità annua ${pct(e.annualVol)}`, `Dal massimo ${pct(e.drawdownFromMax)}`,

@@ -21,11 +21,21 @@ export function journalQuery({ kind, from, to, limit }) {
   return `/api/journal?${q}`;
 }
 
+/** U9: "Carica altri" only when the last page request came back full (live SSE rows do not count). */
+export const hasMore = (lastCount, limit, max = MAX) => lastCount >= limit && limit < max;
+
+/** U9: an entry's `data` as "chiave: valore" lines for its Dettagli box; nested values stay JSON. */
+export function dataLines(data) {
+  if (data === null || data === undefined) return [];
+  if (typeof data !== 'object' || Array.isArray(data)) return [JSON.stringify(data)];
+  return Object.entries(data).map(([k, v]) => `${k}: ${v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
+}
+
 export async function mount(root, { signal } = {}) {
   const filters = { kind: '', from: '', to: '' };
   let limit = PAGE;
-  let entries = [];
-  const open = new Set();
+  let entries = []; let lastCount = 0;   // lastCount: rows the server returned for the last page request
+  const open = new Set();                // ids whose Dettagli are open, kept across repaints
 
   const kindSel = select([{ value: '', label: 'Tutti' }, ...KINDS.map(k => ({ value: k, label: label('journalKind', k) }))], '');
   const fromIn = textInput({ type: 'date' }); const toIn = textInput({ type: 'date' });
@@ -48,35 +58,35 @@ export async function mount(root, { signal } = {}) {
   listCard.body.append(listBox);
   root.append(filterCard.el, listCard.el);
 
-  function rowsFor(e) {
-    const hasData = e.data !== null && e.data !== undefined;
-    const tr = h('tr', { class: hasData ? 'clickable' : '', attrs: hasData ? { tabindex: 0, 'aria-expanded': String(open.has(e.id)) } : {} },
-      h('td', { text: `${date(e.time)} ${time(e.time)}` }), h('td', { text: label('journalKind', e.kind) }),
-      h('td', { text: e.market ? label('market', e.market) : '—' }), h('td', { text: e.symbol ?? '—' }), h('td', { class: 'journal-msg', text: e.message }));
-    const out = [tr];
-    if (hasData) {
-      const pre = h('pre', { class: 'journal-data', text: JSON.stringify(e.data, null, 2) });
-      const detail = h('tr', { class: 'journal-detail' }, h('td', { attrs: { colspan: 5 } }, pre));
-      detail.hidden = !open.has(e.id);
-      const toggle = () => { if (open.has(e.id)) open.delete(e.id); else open.add(e.id); detail.hidden = !open.has(e.id); tr.setAttribute('aria-expanded', String(open.has(e.id))); };
-      tr.addEventListener('click', toggle);
-      tr.addEventListener('keydown', ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); } });
-      out.push(detail);
+  // U9: `data` sits under the message in a closed <details> ("Dettagli"), never as raw JSON in the row
+  function rowFor(e) {
+    let details = null;
+    if (e.data !== null && e.data !== undefined) {
+      details = h('details', { class: 'journal-details' }, h('summary', { text: 'Dettagli' }),
+        h('ul', { class: 'journal-data' }, dataLines(e.data).map(t => h('li', { text: t }))));
+      details.open = open.has(e.id);
+      details.addEventListener('toggle', () => { if (details.open) open.add(e.id); else open.delete(e.id); });
     }
-    return out;
+    return h('tr', null,
+      h('td', { text: `${date(e.time)} ${time(e.time)}` }), h('td', { text: label('journalKind', e.kind) }),
+      h('td', { text: e.market ? label('market', e.market) : '—' }), h('td', { text: e.symbol ?? '—' }),
+      h('td', { class: 'journal-msg' }, h('div', { text: e.message }), details));
   }
   function paint() {
     if (!entries.length) return h('div', { class: 'empty', text: 'Nessuna voce per questi filtri.' });
-    const more = entries.length >= limit && limit < MAX
+    const more = hasMore(lastCount, limit)
       ? h('div', { class: 'form-actions' }, h('button', { class: 'btn', attrs: { type: 'button' }, text: 'Carica altri', on: { click: () => { limit = Math.min(MAX, limit + PAGE); load(); } } }))
       : null;
     return h('div', null,
       h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
         h('thead', null, h('tr', null, ['Data', 'Tipo', 'Mercato', 'Simbolo', 'Messaggio'].map(t => h('th', { text: t })))),
-        h('tbody', null, entries.map(rowsFor)))),
+        h('tbody', null, entries.map(rowFor)))),
       more);
   }
-  const load = () => loadInto(listBox, () => get(journalQuery({ ...filters, limit }), { quiet: true, signal }), rows => { entries = rows ?? []; return paint(); }, { signal });
+  const load = () => loadInto(listBox, () => get(journalQuery({ ...filters, limit }), { quiet: true, signal }), rows => {
+    entries = rows ?? []; lastCount = entries.length;
+    return paint();
+  }, { signal });
 
   // live append: only while the range is open-ended and the kind matches
   on('journal', e => {

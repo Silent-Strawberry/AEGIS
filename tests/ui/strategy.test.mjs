@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { strategyToFields, fieldsToStrategy, parseSymbols, italianizeServerMessage } from '../../src/BotMercati.Engine/wwwroot/strategy.js';
+import { strategyToFields, fieldsToStrategy, parseSymbols, symbolTokens, italianizeServerMessage } from '../../src/BotMercati.Engine/wwwroot/strategy.js';
 const DEF = { kind: 'trend', trend: null, pac: null, rebalance: null };
 test('untouched trend defaults are sent as null so the server default (and its ParamsHash) is used', () => {
   const f = strategyToFields(DEF);
@@ -56,4 +56,8 @@ test('rebalance targets are validated per market', () => {
   assert.deepEqual(fieldsToStrategy('rebalance', { rebalance: rb('btc/eur') }, 'crypto').errors, []);
   assert.deepEqual(fieldsToStrategy('rebalance', { rebalance: rb('BTC/EUR') }, 'stock').errors, ['Riga 1: BTC/EUR: simbolo non valido, es. ENI.MI o AAPL']);
   assert.deepEqual(fieldsToStrategy('rebalance', { rebalance: rb('eni.mi') }, 'stock').value.rebalance.targetWeights, { 'ENI.MI': 1 });
+});
+test('symbolTokens is the one tokenizer of the symbol fields (U12)', () => {
+  assert.deepEqual(symbolTokens(' btc/eur, ETH/EUR ;;  eni.mi\n'), ['BTC/EUR', 'ETH/EUR', 'ENI.MI']);
+  assert.deepEqual(symbolTokens(null), []); assert.deepEqual(symbolTokens(' , ; '), []);
 });

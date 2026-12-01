@@ -40,3 +40,7 @@ test('labels, tones and fixed copy', () => {
   assert.deepEqual([1, -0.5, 0, null].map(v => f.tone(v)), ['gain', 'loss', '', '']);
   assert.equal(f.TAX_NOTE, 'Stima, da verificare con un commercialista.'); assert.equal(f.ESTIMATES_BANNER, 'Stime statistiche basate sul passato, non previsioni.');
 });
+test('percent <-> fraction helpers shared by the forms (U12)', () => {
+  assert.equal(f.toPercent(0.005), 0.5); assert.equal(f.toPercent(0.07), 7); assert.equal(f.toPercent(1 / 3), 33.33333333);
+  assert.equal(f.toFraction(0.5), 0.005); assert.equal(f.toFraction(12.5), 0.125); assert.equal(f.toFraction(7), 0.07);
+});

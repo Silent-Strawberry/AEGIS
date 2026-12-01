@@ -9,11 +9,13 @@ class FakeNode {
   addEventListener(t, fn) { (this.listeners[t] ??= []).push(fn); }
   append(...c) { this.children.push(...c); }
   replaceChildren(...c) { this.children = [...c]; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c); }
+  get childNodes() { return this.children; }
   set textContent(v) { this.children = [{ text: String(v) }]; }
   get text() { return this.children.map(c => c.text ?? c.text).join(''); }
 }
 globalThis.document = { createElement: t => new FakeNode(t), createTextNode: s => ({ text: s }) };
-const { loadInto } = await import('../../src/BotMercati.Engine/wwwroot/ui.js');
+const { loadInto, btn } = await import('../../src/BotMercati.Engine/wwwroot/ui.js');
 const { on } = await import('../../src/BotMercati.Engine/wwwroot/api.js');
 
 const flat = n => (n.text !== undefined && !n.children ? n.text : (n.children ?? []).map(flat).join('|'));
@@ -69,4 +71,53 @@ test('loadInto: a result from an older load of the same target is dropped', asyn
   release('x'); await first;
   assert.match(flat(t), /nuovo nuovo/);
   assert.doesNotMatch(flat(t), /vecchio/);
+});
+
+const tick = () => new Promise(r => setTimeout(r, 0));
+const gate = () => { let open; const p = new Promise(r => { open = r; }); return [p, open]; };
+
+test('loadInto: an async render that fills the target itself leaves no late output after a newer load has rendered (U12)', async () => {
+  const t = new FakeNode('div');
+  const [held, release] = gate();
+  const first = loadInto(t, async () => 'a', async (d, target) => { target.append(new FakeNode('vecchio-1')); await held; target.append(new FakeNode('vecchio-2')); });
+  await tick();                                                                     // the first load is inside its render
+  let calls = 0;
+  await loadInto(t, async () => 'b', (d, target) => { calls++; target.append(new FakeNode('nuovo')); });
+  release(); await first;
+  assert.equal(calls, 1);
+  assert.deepEqual(t.children.map(c => c.tag), ['nuovo']);
+});
+
+test('loadInto: late output while the newer load is still fetching is removed; the newer result then shows alone (U12)', async () => {
+  const t = new FakeNode('div');
+  const [heldOld, releaseOld] = gate(); const [heldNew, releaseNew] = gate();
+  let oldRenders = 0;
+  const first = loadInto(t, async () => 'a', async (d, target) => { oldRenders++; await heldOld; target.append(new FakeNode('vecchio')); });
+  await tick();
+  const second = loadInto(t, () => heldNew, () => new FakeNode('nuovo'));
+  releaseOld(); await first;
+  assert.equal(oldRenders, 1);
+  assert.deepEqual(t.children.map(c => c.className), ['loading']);                   // only the newer load's spinner
+  releaseNew('x'); await second;
+  assert.deepEqual(t.children.map(c => c.tag), ['nuovo']);
+  const third = new FakeNode('div');                                                 // an outdated fetch never reaches its render
+  const [slow, done] = gate(); let rendered = 0;
+  const stale = loadInto(third, () => slow, () => { rendered++; return 'vecchio'; });
+  await loadInto(third, async () => 1, async () => { await tick(); return new FakeNode('async'); });   // an async render that returns its node
+  done('x'); await stale;
+  assert.equal(rendered, 0);
+  assert.deepEqual(third.children.map(c => c.tag), ['async']);
+});
+
+test('btn: one shared button helper (U12)', () => {
+  const fn = () => {};
+  const b = btn('Salva', fn, 'btn-primary');
+  assert.equal(b.tag, 'button'); assert.equal(b.className, 'btn btn-primary'); assert.equal(b.listeners.click[0], fn); assert.equal(flat(b), 'Salva');
+  assert.equal(btn('Annulla', fn).className, 'btn');
+});
+
+test('css: the sticky Stime banner is opaque, with the tint as an image layer (U3)', () => {
+  const css = readFileSync(new URL('../../src/BotMercati.Engine/wwwroot/app.css', import.meta.url), 'utf8');
+  const rule = /\.view > \.banner-info \{([^}]*)\}/.exec(css)?.[1] ?? '';
+  assert.match(rule, /position: sticky/); assert.match(rule, /background-color: var\(--bg-1\)/); assert.match(rule, /background-image: linear-gradient\(/);
 });

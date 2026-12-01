@@ -1,6 +1,8 @@
+using System.Globalization;
 using BotMercati.Core.Estimates;
 using BotMercati.Core.Indicators;
 using BotMercati.Core.Model;
+using BotMercati.Core.Text;
 using Xunit;
 
 namespace BotMercati.Tests.Core;
@@ -21,7 +23,7 @@ public class MarketEstimatorTests
     [Fact] public void Uptrend_IsGreen()
     {
         var e = MarketEstimator.Estimate(Eni, SyntheticCandles.Zigzag(300, 100m, 0.015m, -0.01m));
-        Assert.True(e.AboveSma200 && e.Mom6m > 0 && e.Rsi14 < 70);
+        Assert.True(e.AboveSma200 == true && e.Mom6m > 0 && e.Rsi14 < 70);
         Assert.Equal(TrafficLight.Green, e.Light);
         Assert.Contains("Semaforo verde: tendenza e momentum positivi.", e.Explanations);
         Assert.Contains(e.Explanations, x => x.StartsWith("Negli ultimi 6 mesi il prezzo è salito del "));
@@ -53,9 +55,19 @@ public class MarketEstimatorTests
     [Fact] public void ShortHistory_NaNFields_Yellow_Explained()
     {
         var e = MarketEstimator.Estimate(Eni, SyntheticCandles.Zigzag(50, 100m, 0.015m, -0.01m));
-        Assert.False(e.AboveSma200); Assert.True(double.IsNaN(e.Mom6m)); Assert.Equal(TrafficLight.Yellow, e.Light);
+        Assert.Null(e.AboveSma200); Assert.True(double.IsNaN(e.Mom6m));   // UI polish E2: unknown, not "below" Assert.Equal(TrafficLight.Yellow, e.Light);
         Assert.Contains("Dati insufficienti per la media a 200 giorni.", e.Explanations);
         Assert.Throws<ArgumentException>(() => MarketEstimator.Estimate(Eni, Array.Empty<Candle>()));
+    }
+    [Fact] public void Explanations_ArticleFollowsTheSpokenPercentage()                                // UI polish U10
+    {
+        var g = Math.Pow(1.08, 1.0 / 126);                                                          // +8 % over 6 months, no volatility
+        var e = MarketEstimator.Estimate(Eni, SyntheticCandles.FromCloses(Enumerable.Range(0, 300).Select(i => (decimal)(100 * Math.Pow(g, i)))));
+        Assert.Contains("Negli ultimi 6 mesi il prezzo è salito dell'8,0%.", e.Explanations);
+        Assert.Contains("Volatilità annua dello 0,0%: più è alta, più la forbice di prezzo è ampia.", e.Explanations);
+        var up = MarketEstimator.Estimate(Eni, SyntheticCandles.Zigzag(300, 100m, 0.015m, -0.01m));
+        string Shown(double x) => (Math.Abs(x) * 100).ToString("0.0", CultureInfo.GetCultureInfo("it-IT")) + "%";
+        Assert.Contains($"Negli ultimi 6 mesi il prezzo è salito {ItalianNumber.WithDel(Shown(up.Mom6m))}.", up.Explanations);
     }
     [Fact] public void Crypto_HalvingCycleMonths()
     {

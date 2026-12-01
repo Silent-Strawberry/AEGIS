@@ -99,16 +99,28 @@ export function card(title, { actions, cls } = {}) {
   return { el: h('section', { class: `card${cls ? ' ' + cls : ''}` }, head, body), body };
 }
 
-const generations = new WeakMap();   // per target: a result from an older load is dropped (tab switches, reloads)
+export function btn(text, onClick, cls = '') {
+  return h('button', { class: `btn ${cls}`.trim(), attrs: { type: 'button' }, text, on: { click: onClick } });
+}
+
+// Per target: the newest load's generation and the nodes it put there (null while its render runs). A result from an older
+// load is dropped (tab switches, reloads), and anything an older async render writes after a newer load took over is removed.
+const loads = new WeakMap();
 export async function loadInto(target, fetcher, render, { isEmpty, emptyText = 'Nessun dato.', signal } = {}) {
   // Contract: render(data, target) either returns a Node / string / array (appended; null, undefined and false are skipped)
-  // or returns nothing and fills target itself. A throw from fetcher or render shows the error box with Riprova.
-  const showError = e => target.replaceChildren(h('div', { class: 'error-box' }, `Impossibile caricare: ${e?.message ?? e}`,
-    h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Riprova', on: { click: () => { run().catch(() => {}); } } })));
+  // or returns nothing and fills target itself (it may be async). A throw from fetcher or render shows the error box with Riprova.
   const run = async () => {
-    const gen = (generations.get(target) ?? 0) + 1; generations.set(target, gen);
-    const outdated = () => generations.get(target) !== gen;
-    target.replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Caricamento…'));
+    const gen = (loads.get(target)?.gen ?? 0) + 1;
+    loads.set(target, { gen, owned: null });
+    const outdated = () => loads.get(target)?.gen !== gen;
+    const show = (...nodes) => { target.replaceChildren(...nodes); claim(); };
+    const claim = () => { if (!outdated()) loads.get(target).owned = new Set(target.childNodes); };
+    // late output: nodes an outdated render added. Only when the newest load is not inside its own render (owned == null).
+    const dropLate = () => {
+      const owned = loads.get(target)?.owned;
+      if (owned) for (const n of [...target.childNodes]) if (!owned.has(n)) target.removeChild(n);
+    };
+    show(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Caricamento…'));
     try {
       let data;
       try { data = await fetcher(); }
@@ -118,14 +130,18 @@ export async function loadInto(target, fetcher, render, { isEmpty, emptyText = '
       }
       if (signal?.aborted || outdated()) return;
       const empty = isEmpty ? isEmpty(data) : data === null || data === undefined;
+      if (empty) { show(h('div', { class: 'empty', text: emptyText })); return; }
       target.replaceChildren();
-      if (empty) { target.append(h('div', { class: 'empty', text: emptyText })); return; }
+      loads.get(target).owned = null;                // rendering: its nodes are not known until it returns
+      if (signal?.aborted || outdated()) return;     // the generation is checked right before render…
       const out = await render(data, target);
-      if (signal?.aborted || outdated()) return;
+      if (signal?.aborted || outdated()) { dropLate(); return; }   // …and right after it
       appendAll(target, [out]);
+      claim();
     } catch (e) {
-      if (signal?.aborted || outdated()) return;
-      showError(e);
+      if (signal?.aborted || outdated()) { dropLate(); return; }
+      show(h('div', { class: 'error-box' }, `Impossibile caricare: ${e?.message ?? e}`,
+        h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Riprova', on: { click: () => { run().catch(() => {}); } } })));
     }
   };
   await run();

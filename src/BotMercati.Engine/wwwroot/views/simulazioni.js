@@ -1,29 +1,39 @@
 // Simulazioni: backtest form and results, Storico, paper trading.
 import { get, post, secured, on, refreshStatus, currentStatus } from '../api.js';
-import { h, card, loadInto, table, field, textInput, checkbox, toast, errorList } from '../ui.js';
-import { strategyEditor, parseSymbols } from '../strategy.js';
+import { h, btn, card, loadInto, table, field, textInput, checkbox, toast, errorList } from '../ui.js';
+import { strategyEditor, parseSymbols, symbolTokens, italianizeServerMessage } from '../strategy.js';
 import { autoRedraw, equityChart } from '../charts.js';
-import { eur, num, pct, qty, price, date, dateTime, label, todayRome, parseNumber, TAX_NOTE } from '../format.js';
+import { eur, num, pct, qty, price, date, dateTime, label, todayRome, parseNumber, toFraction, TAX_NOTE } from '../format.js';
 
 export const title = 'Simulazioni';
 
 const TRADES_SHOWN = 200;
-const toFraction = n => Number((n / 100).toFixed(10));
+const MAX_YEARS = 15;
 
 /** P48: the Verifica marker comes from the shown result, never from the form. */
 export function splitIndexOf(r) {
   if (r?.outOfSample && typeof r.inSampleFraction === 'number' && r.inSampleFraction < 1 && Array.isArray(r.equity)) return Math.floor(r.equity.length * r.inSampleFraction);
   return undefined;
 }
-const marketOf = text => {
-  const tokens = String(text ?? '').split(/[\s,;]+/).filter(Boolean).map(t => t.toUpperCase());
+/** The market of the typed symbols (U12: the strategy.js tokenizer): crypto only when every symbol is a …/EUR pair. */
+export function marketOf(text) {
+  const tokens = symbolTokens(text);
   return tokens.length && tokens.every(t => t.endsWith('/EUR')) ? 'crypto' : 'stock';
-};
-const threeYearsBefore = day => {
+}
+/** A 'YYYY-MM-DD' day moved by n years; 29 February becomes 28 February, as .NET AddYears does. */
+export function addYears(day, n) {
   const [y, m, d] = day.split('-').map(Number);
-  return new Date(Date.UTC(y - 3, m - 1, d)).toISOString().slice(0, 10);
-};
-const btn = (text, onClick, cls = '') => h('button', { class: `btn ${cls}`.trim(), attrs: { type: 'button' }, text, on: { click: onClick } });
+  const last = new Date(Date.UTC(y + n, m, 0)).getUTCDate();
+  return new Date(Date.UTC(y + n, m - 1, Math.min(d, last))).toISOString().slice(0, 10);
+}
+/** U7: the server's date rules, checked before sending, with its Italian messages. Days are 'YYYY-MM-DD', `today` in Rome. */
+export function backtestDateErrors(from, to, today) {
+  if (!from || !to || from >= to) return ['La data iniziale deve precedere quella finale.'];
+  const errors = [];
+  if (to > today) errors.push('La data finale non può essere nel futuro.');
+  if (from < addYears(to, -MAX_YEARS)) errors.push(`Il periodo può essere al massimo di ${MAX_YEARS} anni.`);
+  return errors;
+}
 
 export async function mount(root, { signal } = {}) {
   const opts = { quiet: true, signal };
@@ -35,6 +45,7 @@ export async function mount(root, { signal } = {}) {
 
   // ---------------- risultati ----------------
   let chartAbort = null;
+  let resultGen = 0;   // U7: the newest backtest or Storico load wins; a late one never overwrites it
   const resultBody = h('div', null, h('div', { class: 'empty', text: 'Lancia un backtest o aprine uno dallo Storico.' }));
   resultCard.body.append(resultBody);
 
@@ -90,12 +101,14 @@ export async function mount(root, { signal } = {}) {
   const loadForm = () => loadInto(formCard.body, () => get('/api/crypto/settings', opts), s => {
     const today = todayRome();
     const symbolsIn = textInput({ value: (s.watchlist ?? []).join(', ') });
-    const fromIn = textInput({ type: 'date', value: threeYearsBefore(today) });
+    const fromIn = textInput({ type: 'date', value: addYears(today, -3) });
     const toIn = textInput({ type: 'date', value: today });
-    let editor = strategyEditor(s.strategy);
+    fromIn.max = today; toIn.max = today;                                // U7: no future dates in the pickers
+    const market = () => marketOf(symbolsIn.value);                      // U7: rebalance targets are checked against the symbols' market
+    let editor = strategyEditor(s.strategy, { market });
     const editorBox = h('div', null, editor.el);
     const resetStrategy = async () => {
-      try { const cur = await get('/api/crypto/settings', opts); editor = strategyEditor(cur.strategy); editorBox.replaceChildren(editor.el); }
+      try { const cur = await get('/api/crypto/settings', opts); editor = strategyEditor(cur.strategy, { market }); editorBox.replaceChildren(editor.el); }
       catch (e) { if (e.code !== 'aborted') toast(e.message, 'error'); }
     };
     const capital = textInput({ value: '10.000', inputmode: 'decimal' });
@@ -103,7 +116,7 @@ export async function mount(root, { signal } = {}) {
     const slip = textInput({ value: '0,1', inputmode: 'decimal' });
     const taxes = checkbox('Applica le tasse italiane', true);
     const regime = h('select', null, ['dichiarativo', 'amministrato'].map(v => h('option', { attrs: { value: v }, text: label('regime', v) })));
-    const regimeFor = () => { regime.value = marketOf(symbolsIn.value) === 'crypto' ? 'dichiarativo' : 'amministrato'; };
+    const regimeFor = () => { regime.value = market() === 'crypto' ? 'dichiarativo' : 'amministrato'; };
     regimeFor();
     symbolsIn.addEventListener('change', regimeFor);
     const split = checkbox('Dividi in periodo di prova (70%) e di verifica (30%)', true);
@@ -112,10 +125,10 @@ export async function mount(root, { signal } = {}) {
     async function start() {
       errBox.replaceChildren();
       const errors = [];
-      const parsed = parseSymbols(symbolsIn.value, marketOf(symbolsIn.value));
+      const parsed = parseSymbols(symbolsIn.value, market());
       errors.push(...parsed.errors);
       if (!parsed.errors.length && (parsed.symbols.length < 1 || parsed.symbols.length > 10)) errors.push('Da 1 a 10 simboli.');
-      if (!fromIn.value || !toIn.value || fromIn.value >= toIn.value) errors.push('La data iniziale deve precedere quella finale.');
+      errors.push(...backtestDateErrors(fromIn.value, toIn.value, todayRome()));
       const cap = parseNumber(capital.value);
       if (cap === null || !(cap > 0)) errors.push('Capitale iniziale (€): numero maggiore di 0');
       const f = parseNumber(fee.value); const sl = parseNumber(slip.value);
@@ -125,17 +138,18 @@ export async function mount(root, { signal } = {}) {
       if (errors.length) { errBox.append(errorList(errors)); return; }
       const fraction = split.input.checked ? 0.7 : 1.0;
       run.disabled = true; run.replaceChildren(h('span', { class: 'spinner' }), ' Calcolo in corso…');
+      const gen = ++resultGen;
       try {
         const r = await post('/api/sim/backtest', {
           symbols: parsed.symbols, from: fromIn.value, to: toIn.value, strategy: st.value, initialCapitalEur: cap, feeRate: toFraction(f), slippageRate: toFraction(sl),
           applyTaxes: taxes.input.checked, regime: regime.value, inSampleFraction: fraction,
         }, { timeoutMs: 180000, quiet: true, signal });
-        showResult(r);
+        if (gen === resultGen) { showResult(r); resultCard.el.scrollIntoView?.({ block: 'nearest' }); }
         loadHistory();
-        resultCard.el.scrollIntoView?.({ block: 'nearest' });
       } catch (e) {
         if (e.code === 'unauthorized' || e.code === 'aborted') return;
-        errBox.append(errorList([e.message])); toast(e.message, 'error');
+        const msg = italianizeServerMessage(e.message);                   // U7: C# field names in a 422 become the form's labels
+        errBox.append(errorList([msg])); toast(msg, 'error');
       } finally { run.disabled = false; run.textContent = 'Avvia backtest'; }
     }
     run.addEventListener('click', start);
@@ -164,8 +178,12 @@ export async function mount(root, { signal } = {}) {
     t.querySelectorAll('tbody tr').forEach((tr, i) => {
       tr.classList.add('clickable'); tr.tabIndex = 0;
       const open = async () => {
-        try { showResult(await get(`/api/sim/backtests/${rows[i].id}`, opts)); resultCard.el.scrollIntoView?.({ block: 'nearest' }); }
-        catch (e) { if (e.code !== 'aborted') toast(e.message, 'error'); }
+        const gen = ++resultGen;
+        try {
+          const r = await get(`/api/sim/backtests/${rows[i].id}`, opts);
+          if (gen !== resultGen) return;
+          showResult(r); resultCard.el.scrollIntoView?.({ block: 'nearest' });
+        } catch (e) { if (e.code !== 'aborted') toast(e.message, 'error'); }
       };
       tr.addEventListener('click', open);
       tr.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); open(); } });
@@ -174,43 +192,57 @@ export async function mount(root, { signal } = {}) {
   }, { signal, isEmpty: d => !d?.length, emptyText: 'Nessun backtest ancora: lanciane uno qui sopra.' });
 
   // ---------------- paper trading ----------------
-  const loadPaper = () => loadInto(paperCard.body, async () => {
-    const [status, hud, elig] = await Promise.all([currentStatus() ?? refreshStatus(), get('/api/hud', opts), get('/api/crypto/live-eligibility', opts)]);
-    return { status, hud, elig };
-  }, ({ status, hud, elig }) => {
+  // the reset form stays put; the info above it reloads on reconnect and when the SSE status changes mode, bot or engine start (U7)
+  const paperInfo = h('div');
+  const initial = textInput({ value: '10.000', inputmode: 'decimal' });
+  const resetErr = h('div', { class: 'loss' });
+  async function reset() {
+    resetErr.textContent = '';
+    const v = parseNumber(initial.value);
+    if (v === null || !(v > 0)) { resetErr.textContent = 'Saldo virtuale iniziale (€): numero maggiore di 0'; return; }
+    try {
+      const res = await secured('POST', '/api/sim/paper/reset', { initialEur: v }, {
+        title: 'Azzerare la simulazione?', text: 'Saldo, ordini e posizioni simulate vengono cancellati. Il conteggio dei 7 giorni riparte.', quiet: true,
+      });
+      if (res === null) return;
+      toast('Simulazione azzerata.', 'success');
+      await refreshStatus().catch(() => {});
+      loadPaper();
+    } catch (e) {
+      if (e.code === 'unauthorized' || e.code === 'aborted') return;
+      resetErr.textContent = e.message; toast(e.message, 'error');
+    }
+  }
+  paperCard.body.append(paperInfo,
+    h('div', { class: 'form-grid' }, field('Saldo virtuale iniziale (€)', initial)),
+    resetErr,
+    h('div', { class: 'form-actions' }, btn('Azzera simulazione', reset, 'btn-danger')));
+  let shown = null;
+  const loadPaper = () => loadInto(paperInfo, async () => {
+    const status = currentStatus() ?? await refreshStatus();
+    const paper = status?.mode !== 'live';
+    const [hud, elig, balances] = await Promise.all([get('/api/hud', opts), get('/api/crypto/live-eligibility', opts),
+      paper ? get('/api/crypto/balances', opts).catch(e => { if (e.code === 'aborted') throw e; return null; }) : null]);   // U11: '—' when unavailable
+    return { status, hud, elig, balances };
+  }, ({ status, hud, elig, balances }) => {
+    shown = status;
     const live = status?.mode === 'live';
     const days = (elig?.checks ?? []).find(c => c.id === 'paper7d');
-    const initial = textInput({ value: '10.000', inputmode: 'decimal' });
-    const resetErr = h('div', { class: 'loss' });
-    async function reset() {
-      resetErr.textContent = '';
-      const v = parseNumber(initial.value);
-      if (v === null || !(v > 0)) { resetErr.textContent = 'Saldo virtuale iniziale (€): numero maggiore di 0'; return; }
-      try {
-        const res = await secured('POST', '/api/sim/paper/reset', { initialEur: v }, {
-          title: 'Azzerare la simulazione?', text: 'Saldo, ordini e posizioni simulate vengono cancellati. Il conteggio dei 7 giorni riparte.', quiet: true,
-        });
-        if (res === null) return;
-        toast('Simulazione azzerata.', 'success');
-        await refreshStatus().catch(() => {});
-        loadPaper();
-      } catch (e) {
-        if (e.code === 'unauthorized' || e.code === 'aborted') return;
-        resetErr.textContent = e.message; toast(e.message, 'error');
-      }
-    }
+    const eurBalance = (balances?.items ?? []).find(b => b.asset === 'EUR')?.total;
     return [
       h('div', { class: 'inline-row' },
         h('span', { class: `pill ${live ? 'pill-live' : 'pill-paper'}`, text: live ? 'REALE' : 'SIMULAZIONE' }),
         h('span', { text: `Bot ${status?.running ? 'in funzione' : 'fermo'} · motore avviato il ${dateTime(status?.startedAt)}` })),
-      live ? null : h('div', { text: `Patrimonio simulato ${eur(hud?.portfolio?.cryptoEur)}` }),
+      // U11: the bot's own (budget) equity and the simulated exchange's EUR balance are two different figures
+      live ? null : h('div', { text: `Patrimonio del bot (budget): ${eur(hud?.portfolio?.cryptoEur)}` }),
+      live ? null : h('div', { text: `Saldo virtuale dell'exchange simulato: ${eur(eurBalance)}` }),
       h('div', { text: `Giorni di SIMULAZIONE validi per la modalità REALE: ${days?.detail ?? '—'}` }),
-      h('div', { class: 'form-grid' }, field('Saldo virtuale iniziale (€)', initial)),
-      resetErr,
-      h('div', { class: 'form-actions' }, btn('Azzera simulazione', reset, 'btn-danger')),
     ];
   }, { signal });
   on('reconnect', () => loadPaper(), signal);
+  on('status', s => {
+    if (shown && s && (s.mode !== shown.mode || s.running !== shown.running || s.startedAt !== shown.startedAt)) loadPaper();
+  }, signal);
 
   await Promise.all([loadForm(), loadHistory(), loadPaper()]);
 }

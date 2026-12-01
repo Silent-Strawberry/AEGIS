@@ -1,6 +1,6 @@
 // Strategy editor: field <-> StrategyConfig conversion, validation and the form. Pure functions first, DOM only inside functions.
 import { h, field, select, textInput } from './ui.js';
-import { inputNumber, parseNumber, label } from './format.js';
+import { inputNumber, parseNumber, label, toPercent, toFraction } from './format.js';
 
 export const TREND_DEFAULTS = {
   smaLong: 200, smaShort: 50, rsiPeriod: 14, rsiMaxEntry: 75, atrPeriod: 14, atrStopMultiplier: 3, momentumLookback: 126,
@@ -31,8 +31,6 @@ const PAC_DAYS_LABEL = 'Ogni quanti giorni';
 const ABS_BAND_LABEL = 'Banda assoluta (punti %)';
 const REL_BAND_LABEL = 'Banda relativa (%)';
 
-const scale = v => Math.round(v * 100 * 1e8) / 1e8;          // fraction -> percent without float noise
-const unscale = n => Number((n / 100).toFixed(10));          // percent -> fraction
 const rangeError = (d) => `${d.label}: ${d.type === 'int' ? 'intero' : 'valore'} da ${inputNumber(d.min)} a ${inputNumber(d.max)}`;
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
@@ -42,15 +40,15 @@ export function strategyToFields(cfg) {
   const t = { ...TREND_DEFAULTS };
   if (cfg?.trend) for (const [k, v] of Object.entries(cfg.trend)) if (v !== null && v !== undefined && Object.hasOwn(TREND_DEFAULTS, k)) t[k] = v;
   const trend = {};
-  for (const d of TREND_FIELDS) trend[d.key] = inputNumber(d.type === 'pct' ? scale(t[d.key]) : t[d.key]);
+  for (const d of TREND_FIELDS) trend[d.key] = inputNumber(d.type === 'pct' ? toPercent(t[d.key]) : t[d.key]);
   trend.takeProfitR = (Array.isArray(t.takeProfitR) && t.takeProfitR.length ? t.takeProfitR : TREND_DEFAULTS.takeProfitR).map(x => inputNumber(x)).join('; ');
   trend.takeProfitFraction = (FRACTIONS.find(([, v]) => near(v, Number(t.takeProfitFraction))) ?? FRACTIONS[1])[0];
   const pac = { amountEur: inputNumber(cfg?.pac?.amountEur ?? 100, 2), everyDays: inputNumber(cfg?.pac?.everyDays ?? 30, 0) };
   const rb = cfg?.rebalance;
   const rebalance = {
-    weights: Object.entries(rb?.targetWeights ?? {}).map(([symbol, w]) => ({ symbol, weight: inputNumber(scale(w)) })),
-    absoluteBand: inputNumber(scale(rb?.absoluteBand ?? 0.05)),
-    relativeBand: inputNumber(scale(rb?.relativeBand ?? 0.25)),
+    weights: Object.entries(rb?.targetWeights ?? {}).map(([symbol, w]) => ({ symbol, weight: inputNumber(toPercent(w)) })),
+    absoluteBand: inputNumber(toPercent(rb?.absoluteBand ?? 0.05)),
+    relativeBand: inputNumber(toPercent(rb?.relativeBand ?? 0.25)),
   };
   return { trend, pac, rebalance };
 }
@@ -69,7 +67,7 @@ function trendFromFields(f) {
   for (const d of TREND_FIELDS) {
     const n = parseNumber(f?.[d.key]);
     const ok = n !== null && n >= d.min && n <= d.max && (d.type !== 'int' || Number.isInteger(n));
-    if (ok) out[d.key] = d.type === 'pct' ? unscale(n) : n; else errors.push(rangeError(d));
+    if (ok) out[d.key] = d.type === 'pct' ? toFraction(n) : n; else errors.push(rangeError(d));
   }
   const tp = parseTakeProfit(f?.takeProfitR);
   if (!tp) errors.push(TP_R_ERROR);
@@ -102,13 +100,13 @@ function rebalanceFromFields(f, market) {
       if (p.errors.length || p.symbols.length !== 1) { errors.push(`Riga ${i + 1}: ${p.errors[0] ?? 'simbolo non valido'}`); rowErrors = true; return; }
     }
     if (Object.hasOwn(target, symbol)) { errors.push(`Riga ${i + 1}: simbolo ripetuto`); rowErrors = true; return; }
-    target[symbol] = unscale(w); sum += w;
+    target[symbol] = toFraction(w); sum += w;
   });
   if (!rowErrors && Math.abs(sum - 100) > 0.01) errors.push(`I pesi devono sommare 100% (ora ${inputNumber(sum)}%)`);
   const bands = [[f?.absoluteBand, ABS_BAND_LABEL, 0.01, 50], [f?.relativeBand, REL_BAND_LABEL, 0.01, 100]].map(([text, lbl, min, max]) => {
     const n = parseNumber(text);
     if (n === null || n < min || n > max) { errors.push(`${lbl}: valore da ${inputNumber(min)} a ${inputNumber(max)}`); return null; }
-    return unscale(n);
+    return toFraction(n);
   });
   if (errors.length) return { value: null, errors };
   return { value: { targetWeights: target, absoluteBand: bands[0], relativeBand: bands[1] }, errors: [] };
@@ -132,11 +130,14 @@ export function fieldsToStrategy(kind, fields, market) {
 // ---------------- symbols ----------------
 const CRYPTO_RE = /^[A-Z0-9]{2,10}\/EUR$/;
 const STOCK_RE = /^[A-Z0-9][A-Z0-9.-]{0,14}$/;
+/** The symbols typed in a free-text field: split on blanks, commas and semicolons, upper-cased, empty tokens dropped. */
+export function symbolTokens(text) {
+  return String(text ?? '').split(/[\s,;]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+}
 export function parseSymbols(text, market) {
   const symbols = []; const errors = [];
-  for (const raw of String(text ?? '').split(/[\s,;]+/)) {
-    const s = raw.trim().toUpperCase();
-    if (!s || symbols.includes(s) || errors.some(e => e.startsWith(s + ':'))) continue;
+  for (const s of symbolTokens(text)) {
+    if (symbols.includes(s) || errors.some(e => e.startsWith(s + ':'))) continue;
     if (market === 'crypto') {
       if (CRYPTO_RE.test(s)) symbols.push(s); else errors.push(`${s}: solo coppie in EUR, es. BTC/EUR`);
     } else if (STOCK_RE.test(s)) symbols.push(s); else errors.push(`${s}: simbolo non valido, es. ENI.MI o AAPL`);
@@ -185,6 +186,7 @@ export function symbolChips({ market, initial = [], placeholder = '' } = {}) {
 }
 
 // ---------------- editor ----------------
+/** `market`: 'crypto' | 'stock', or a function returning it at read time (a form whose symbols decide the market). */
 export function strategyEditor(cfg, { market } = {}) {
   const f = strategyToFields(cfg);
   let kind = KINDS.includes(cfg?.kind) ? cfg.kind : 'trend';
@@ -228,6 +230,6 @@ export function strategyEditor(cfg, { market } = {}) {
     trend: Object.fromEntries(Object.entries(trendIn).map(([k, i]) => [k, i.value])),
     pac: { amountEur: pacIn.amountEur.value, everyDays: pacIn.everyDays.value },
     rebalance: { weights: rows.map(r => ({ symbol: r.symbol.value, weight: r.weight.value })), absoluteBand: rbIn.absoluteBand.value, relativeBand: rbIn.relativeBand.value },
-  }, market);
+  }, typeof market === 'function' ? market() : market);
   return { el, read };
 }

@@ -17,3 +17,9 @@ test('rangeLayout places the 95% and 68% bands and the last price', () => {
   assert.deepEqual(rangeLayout(r, 120, 300), { x95a: 0, x68a: 50, x68b: 150, x95b: 200, xLast: 300 });
   assert.equal(rangeLayout({ ...r, low68: null }, 100, 200), null);
 });
+test('linear on a zero-span domain maps to the middle; rangeLayout with low95 == high95 == last is centred (M10)', () => {
+  assert.equal(linear([5, 5], [0, 100])(5), 50); assert.equal(linear([5, 5], [0, 100])(7), 50);
+  const flat = { low95: 100, low68: 100, high68: 100, high95: 100 };
+  const mid = { x95a: 100, x68a: 100, x68b: 100, x95b: 100, xLast: 100 };
+  assert.deepEqual(rangeLayout(flat, 100, 200), mid); assert.deepEqual(rangeLayout(flat, 100, 200, 4), mid);
+});

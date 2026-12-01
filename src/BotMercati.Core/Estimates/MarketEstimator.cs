@@ -1,6 +1,7 @@
 using System.Globalization;
 using BotMercati.Core.Model;
 using BotMercati.Core.Strategies;
+using BotMercati.Core.Text;
 using Ind = BotMercati.Core.Indicators.Indicators;
 
 namespace BotMercati.Core.Estimates;
@@ -9,7 +10,8 @@ public enum TrafficLight { Green, Yellow, Red }
 
 public sealed record PriceRange(double Low68, double High68, double Low95, double High95);
 
-public sealed record Estimate(string Symbol, double Last, bool AboveSma200, double Sma200Slope20d, double Mom1m, double Mom3m, double Mom6m, double Mom12m, double Rsi14, double AtrPct, double AnnualVol, PriceRange Week, PriceRange Month, double DrawdownFromMax, double High52w, double Low52w, TrafficLight Light, IReadOnlyList<string> Explanations);
+/// <summary><c>AboveSma200</c> is null while SMA200 is NaN (fewer than 200 candles, UI polish E2).</summary>
+public sealed record Estimate(string Symbol, double Last, bool? AboveSma200, double Sma200Slope20d, double Mom1m, double Mom3m, double Mom6m, double Mom12m, double Rsi14, double AtrPct, double AnnualVol, PriceRange Week, PriceRange Month, double DrawdownFromMax, double High52w, double Low52w, TrafficLight Light, IReadOnlyList<string> Explanations);
 
 public sealed record CryptoContext(int? FearGreed, string? FearGreedLabel, int MonthsSinceHalving, int MonthsToNextHalving, double? FundingRate);
 
@@ -35,7 +37,8 @@ public static class MarketEstimator
         var last = closes[^1];
         var sma = Ind.Sma(closes, 200);
         var smaNow = sma[^1];
-        var above = !double.IsNaN(smaNow) && last > smaNow;
+        bool? above = double.IsNaN(smaNow) ? null : last > smaNow;
+        var aboveNow = above == true;
         var slope = closes.Length < 21 ? double.NaN : sma[^1] / sma[^21] - 1;
 
         double Mom(int tradingDays) => Ind.Momentum(closes, TrendAtrStrategy.MomentumLookbackFor(instrument.Market, tradingDays));
@@ -50,19 +53,19 @@ public static class MarketEstimator
         var dd = Ind.DrawdownFromMax(closes);
         var (hi, lo) = Ind.HighLow(closes, ppy);
 
-        var light = above && mom6 > 0 && rsi < 70 ? TrafficLight.Green
-                  : !above && mom6 < 0 ? TrafficLight.Red
+        var light = aboveNow && mom6 > 0 && rsi < 70 ? TrafficLight.Green
+                  : !aboveNow && mom6 < 0 ? TrafficLight.Red
                   : TrafficLight.Yellow;
 
         static string Pct(double x) => (Math.Abs(x) * 100).ToString("0.0", It) + "%";
         var ex = new List<string>();
-        if (double.IsNaN(smaNow)) ex.Add("Dati insufficienti per la media a 200 giorni.");
-        else if (above) ex.Add("Il prezzo è sopra la media degli ultimi 200 giorni: tendenza di fondo positiva.");
+        if (above is null) ex.Add("Dati insufficienti per la media a 200 giorni.");
+        else if (aboveNow) ex.Add("Il prezzo è sopra la media degli ultimi 200 giorni: tendenza di fondo positiva.");
         else ex.Add("Il prezzo è sotto la media degli ultimi 200 giorni: tendenza di fondo debole.");
-        if (!double.IsNaN(mom6)) ex.Add($"Negli ultimi 6 mesi il prezzo è {(mom6 >= 0 ? "salito" : "sceso")} del {Pct(mom6)}.");
+        if (!double.IsNaN(mom6)) ex.Add($"Negli ultimi 6 mesi il prezzo è {(mom6 >= 0 ? "salito" : "sceso")} {ItalianNumber.WithDel(Pct(mom6))}.");
         if (rsi >= 70) ex.Add("RSI sopra 70: il prezzo è salito molto in poco tempo (ipercomprato).");
         else if (rsi <= 30) ex.Add("RSI sotto 30: il prezzo è sceso molto in poco tempo (ipervenduto).");
-        if (!double.IsNaN(vol)) ex.Add($"Volatilità annua del {Pct(vol)}: più è alta, più la forbice di prezzo è ampia.");
+        if (!double.IsNaN(vol)) ex.Add($"Volatilità annua {ItalianNumber.WithDel(Pct(vol))}: più è alta, più la forbice di prezzo è ampia.");
         ex.Add(light switch
         {
             TrafficLight.Green => "Semaforo verde: tendenza e momentum positivi.",

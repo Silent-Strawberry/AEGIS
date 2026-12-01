@@ -117,9 +117,18 @@ public sealed class ApiViews
     readonly Repositories _repo;
     readonly IClock _clock;
     readonly IFxRates _fx;
+    readonly int _port;
+    readonly string _dataFolder;
 
-    public ApiViews(Func<AppConfig> config, BotState state, MarketDataHub hub, Repositories repo, IClock clock, IFxRates fx)
-    { _config = config; _state = state; _hub = hub; _repo = repo; _clock = clock; _fx = fx; }
+    /// <param name="options">UI polish E4: the loopback listen port shown by Impostazioni (default 8790).</param>
+    /// <param name="paths">UI polish E4: the data folder shown by Impostazioni (default <see cref="AppPaths.Current"/>).</param>
+    public ApiViews(Func<AppConfig> config, BotState state, MarketDataHub hub, Repositories repo, IClock clock, IFxRates fx,
+        EngineOptions? options = null, EnginePaths? paths = null)
+    {
+        _config = config; _state = state; _hub = hub; _repo = repo; _clock = clock; _fx = fx;
+        _port = (options ?? new EngineOptions()).Port;
+        _dataFolder = (paths ?? AppPaths.Current).Data;
+    }
 
     /// <summary>The <c>/api/status</c> payload (also the SSE <c>status</c> event).</summary>
     public StatusDto Status()
@@ -130,7 +139,7 @@ public sealed class ApiViews
             if (_hub.GetQuote(s).AsOf is { } t && (last is null || t > last)) last = t;
         return new StatusDto(_state.Mode, _state.Running, _state.Halted, _state.HaltReason, _state.AnomalyPauseUntil, _state.StartedAt,
             new MarketsDto(MarketCalendar.GetPhase(Venue.BorsaItaliana, now), MarketCalendar.GetPhase(Venue.Nyse, now), MarketCalendar.GetPhase(Venue.Crypto, now)),
-            last, EngineHost.Version);
+            last, EngineHost.Version, _port, _dataFolder);
     }
 
     /// <summary>

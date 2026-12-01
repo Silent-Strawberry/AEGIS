@@ -22,8 +22,9 @@ public sealed record PasswordBody(string? Password);
 
 // ---- status and HUD ----
 public sealed record MarketsDto(SessionPhase BorsaItaliana, SessionPhase Nyse, SessionPhase Crypto);
+/// <summary><c>Port</c> (loopback listen port) and <c>DataFolder</c> are additive (UI polish E4): Impostazioni shows them instead of fixed text.</summary>
 public sealed record StatusDto(BotMode Mode, bool Running, bool Halted, string? HaltReason, DateTimeOffset? AnomalyPauseUntil, DateTimeOffset StartedAt,
-    MarketsDto Markets, DateTimeOffset? LastDataAt, string Version);
+    MarketsDto Markets, DateTimeOffset? LastDataAt, string Version, int Port, string DataFolder);
 public sealed record PortfolioDto(decimal? TotalEur, decimal CryptoEur, decimal? StocksEur, decimal CashEur, decimal PnlTodayEur, decimal? PnlTotalEur);
 /// <summary>HUD and SSE quote item (ruling P46): <c>Spark</c> only on the HUD, omitted on SSE.</summary>
 public sealed record QuoteDto(string Symbol, string DisplayName, MarketKind Market, decimal? Last, double? ChangePct24h, DateTimeOffset? AsOf, bool Stale,
@@ -31,7 +32,8 @@ public sealed record QuoteDto(string Symbol, string DisplayName, MarketKind Mark
 public sealed record FearGreedDto(int? Value, string? Label, DateTimeOffset? AsOf, bool Stale);
 /// <summary>Level: "info" | "warn" | "danger". Id is never null (ruling P46).</summary>
 public sealed record AlertDto(string Id, string Level, string Text, string? Link);
-public sealed record TaxYearDto(decimal TaxEur, decimal SetAsideEur);
+/// <summary><c>Year</c> = the Rome year the figures are for (UI polish E3): the Pannello KPI label uses it.</summary>
+public sealed record TaxYearDto(int Year, decimal TaxEur, decimal SetAsideEur);
 public sealed record HudDto(PortfolioDto Portfolio, IReadOnlyList<QuoteDto> Quotes, FearGreedDto FearGreed, IReadOnlyList<AlertDto> Alerts, TaxYearDto TaxYear);
 public sealed record CancelledDto(int Cancelled);
 

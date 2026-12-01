@@ -18,6 +18,11 @@ for (const [name, title, ic] of NAV) {
   $('nav').append(h('a', { attrs: { href: `#/${name}`, title, 'aria-label': title }, dataset: { view: name } }, icon(ic, 22)));
 }
 let viewAbort = null; let navToken = 0;
+// Riprova after a failed dynamic import: the browser keeps the failed module under its URL, so the retry (and every later visit
+// of that view) asks for a fresh URL ./views/x.js?r=<n>.
+const viewUrls = new Map(); let importRetry = 0;
+const viewUrl = name => viewUrls.get(name) ?? `./views/${name}.js`;
+function retryView(name) { viewUrls.set(name, `./views/${name}.js?r=${++importRetry}`); route(); }
 async function route() {
   const name = location.hash.replace(/^#\/?/, '').split('/')[0];
   if (!NAV.some(n => n[0] === name)) { location.replace('#/pannello'); return; }
@@ -35,7 +40,7 @@ async function route() {
   titleEl.textContent = navTitle;
   document.title = `${navTitle} · Bot Mercati`;
   try {
-    const mod = await import(`./views/${name}.js`);
+    const mod = await import(viewUrl(name));
     if (mine !== navToken) return;
     titleEl.textContent = mod.title;
     document.title = `${mod.title} · Bot Mercati`;
@@ -44,7 +49,7 @@ async function route() {
     if (mine !== navToken) return;
     console.error(e);
     view.replaceChildren(h('div', { class: 'error-box' }, 'Impossibile caricare la vista. Riprova.',
-      h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Riprova', on: { click: () => route() } })));
+      h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Riprova', on: { click: () => retryView(name) } })));
   }
 }
 window.addEventListener('hashchange', route);

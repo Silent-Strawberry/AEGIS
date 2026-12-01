@@ -109,7 +109,7 @@ internal static class EndpointsBot
         var alerts = Alerts(store, secrets, state, repo, hub, symbols, now, year, cryptoLedger, stockLedger);
 
         var tax = TaxSummaryBuilder.Build(year, [cryptoLedger, stockLedger], 0m, 0m);
-        return Results.Ok(new HudDto(portfolio, quotes, fearGreed, alerts, new TaxYearDto(tax.TaxEur, tax.SetAsideEur)));
+        return Results.Ok(new HudDto(portfolio, quotes, fearGreed, alerts, new TaxYearDto(year, tax.TaxEur, tax.SetAsideEur)));
     }
 
     static List<AlertDto> Alerts(ConfigStore store, SecretStore secrets, BotState state, Repositories repo, MarketDataHub hub, IReadOnlyList<string> shown,

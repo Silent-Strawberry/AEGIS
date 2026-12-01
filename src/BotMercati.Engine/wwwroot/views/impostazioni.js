@@ -1,7 +1,7 @@
 // Impostazioni: risk limits, tax settings and summary, security, autostart (read-only), backup, about.
 import { get, post, put, secured, currentStatus } from '../api.js';
-import { h, card, loadInto, table, field, textInput, select, checkbox, confirmModal, toast, errorList } from '../ui.js';
-import { eur, date, dateTime, label, inputNumber, parseNumber, todayRome, TAX_NOTE } from '../format.js';
+import { h, btn, card, loadInto, table, field, textInput, select, checkbox, confirmModal, toast, errorList } from '../ui.js';
+import { eur, date, dateTime, label, inputNumber, parseNumber, todayRome, toPercent, toFraction, DASH, TAX_NOTE } from '../format.js';
 
 export const title = 'Impostazioni';
 
@@ -26,14 +26,11 @@ export const RISK_FIELDS = [
   { key: 'maxDataAgeSeconds', label: 'Età massima dei dati crypto (secondi)', type: 'int', min: 10, max: 3600 },
   { key: 'maxClockSkewMs', label: "Sfasamento massimo dell'orologio (ms)", type: 'int', min: 100, max: 60000 },
 ];
-const scale = v => Math.round(v * 100 * 1e8) / 1e8;          // fraction -> percent without float noise
-const unscale = n => Number((n / 100).toFixed(10));          // percent -> fraction
-
 export function riskToForm(limits) {
   const out = {};
   for (const f of RISK_FIELDS) {
     const v = limits?.[f.key];
-    out[f.key] = inputNumber(f.type === 'pct' && typeof v === 'number' ? scale(v) : v, 4);
+    out[f.key] = inputNumber(f.type === 'pct' && typeof v === 'number' ? toPercent(v) : v, 4);
   }
   return out;
 }
@@ -47,13 +44,20 @@ export function formToRisk(fields) {
       errors.push(`${f.label}: ${f.type === 'int' ? 'intero' : 'valore'} da ${inputNumber(f.min)} a ${inputNumber(f.max)}`);
       continue;
     }
-    value[f.key] = f.type === 'pct' ? unscale(n) : n;
+    value[f.key] = f.type === 'pct' ? toFraction(n) : n;
   }
   return { value: errors.length ? null : value, errors };
 }
 
 // ---------------- opening losses ----------------
 export const FIRST_CRYPTO_LOSS_YEAR = 2023;
+export const EXPIRED_LOSS = 'scaduta (non più utilizzabile)';
+/** U8: stored losses past their last usable year (realized + 4) are shown read-only and left out of the save. */
+export function splitExpiredLosses(losses, currentYear) {
+  const active = []; const expired = [];
+  for (const l of losses ?? []) (Number.isInteger(l?.yearRealized) && l.yearRealized + 4 < currentYear ? expired : active).push(l);
+  return { active, expired };
+}
 export function lossesFromForm(rows, currentYear) {
   const value = []; const errors = [];
   (rows ?? []).forEach((r, i) => {
@@ -84,7 +88,8 @@ const LAN_MODAL = {
   text: "La pagina sarà raggiungibile dagli altri dispositivi della rete con la password dell'app. Senza HTTPS la password viaggia in chiaro: senza HTTPS usa una VPN per collegarti da fuori casa.",
 };
 const mark = ok => (ok ? '✔' : '✖');
-const btn = (text, onClick, cls = '') => h('button', { class: `btn ${cls}`.trim(), attrs: { type: 'button' }, text, on: { click: onClick } });
+/** E4: the backup folder inside the engine's data folder (EnginePaths.Backups). */
+export const backupFolderOf = dataFolder => (dataFolder ? `${dataFolder.replace(/[\\/]+$/, '')}\\backups` : DASH);
 
 export async function mount(root, { signal } = {}) {
   const opts = { quiet: true, signal };
@@ -146,7 +151,15 @@ export async function mount(root, { signal } = {}) {
         h('td', null, h('button', { class: 'btn btn-ghost', attrs: { type: 'button', 'aria-label': 'Rimuovi riga' }, text: '×', on: { click: () => { rows.splice(rows.indexOf(r), 1); r.el.remove(); } } })));
       rows.push(r); body.append(r.el);
     }
-    for (const l of t.openingLosses ?? []) addRow(l);
+    const { active, expired } = splitExpiredLosses(t.openingLosses, currentYear());
+    for (const l of active) addRow(l);
+    // U8: expired rows are read-only, never validated or sent: the next save removes them
+    const expiredRows = expired.map(l => h('tr', { class: 'muted' },
+      h('td', { text: label('basket', l.basket) }), h('td', { class: 'num', text: String(l.yearRealized) }), h('td', { class: 'num', text: eur(l.remainingEur) }),
+      h('td', { class: 'warn', text: EXPIRED_LOSS }), h('td')));
+    const expiredNote = expired.length
+      ? h('div', { class: 'warn', text: `Le minusvalenze scadute (${expired.length}) non vengono salvate: al prossimo salvataggio saranno rimosse.` })
+      : null;
     const errBox = h('div');
     async function save() {
       errBox.replaceChildren();
@@ -173,7 +186,9 @@ export async function mount(root, { signal } = {}) {
         field('Patrimonio totale dichiarato (€)', wealth, "Serve per l'avviso del tetto crypto (20%).")),
       h('h4', { class: 'sub-title', text: 'Minusvalenze iniziali (zainetto)' }),
       h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
-        h('thead', null, h('tr', null, ['Cesto', 'Anno', 'Importo residuo (€)', '', ''].map(x => h('th', { text: x })))), body)),
+        h('thead', null, h('tr', null, ['Cesto', 'Anno', 'Importo residuo (€)', '', ''].map(x => h('th', { text: x })))), body,
+        expiredRows.length ? h('tbody', null, expiredRows) : null)),
+      expiredNote,
       h('div', { class: 'form-actions' }, btn('Aggiungi riga', () => addRow())),
       errBox, h('div', { class: 'hint', text: TAX_NOTE }),
       h('div', { class: 'form-actions' }, btn('Salva', save, 'btn-primary')),
@@ -281,14 +296,19 @@ export async function mount(root, { signal } = {}) {
       toast(`Backup creato: ${r?.file ?? '—'}`, 'success');
     } catch (e) { if (e.code !== 'aborted') toast(e.message, 'error'); }
   }
-  backupCard.body.append(h('div', { class: 'form-actions' }, btn('Crea backup ora', backupNow)),
-    h('div', { class: 'hint', text: 'Cartella: %LOCALAPPDATA%\\BotMercati\\data\\backups (ultimi 14 giornalieri).' }));
+  const backupHint = h('div', { class: 'hint', text: `Cartella: ${DASH} (ultimi 14 giornalieri).` });
+  backupCard.body.append(h('div', { class: 'form-actions' }, btn('Crea backup ora', backupNow)), backupHint);
 
   // ---------------- informazioni ----------------
-  const loadAbout = () => loadInto(aboutCard.body, async () => currentStatus() ?? await get('/api/status', opts), s => [
-    h('div', { class: 'kpi-value', text: `Bot Mercati ${s.version ?? '—'}` }),
-    h('div', { class: 'hint', text: "Interfaccia solo locale su 127.0.0.1:8790 finché non attivi l'accesso da rete." }),
-  ], { signal });
+  // E4: the engine's real loopback port and data folder (from /api/status), also used by the Backup hint
+  const loadAbout = () => loadInto(aboutCard.body, async () => currentStatus() ?? await get('/api/status', opts), s => {
+    backupHint.textContent = `Cartella: ${backupFolderOf(s.dataFolder)} (ultimi 14 giornalieri).`;
+    return [
+      h('div', { class: 'kpi-value', text: `Bot Mercati ${s.version ?? DASH}` }),
+      h('div', { class: 'hint', text: `Interfaccia solo locale su 127.0.0.1:${Number.isInteger(s.port) ? s.port : DASH} finché non attivi l'accesso da rete.` }),
+      h('div', { class: 'hint', text: `Cartella dei dati: ${s.dataFolder || DASH}` }),
+    ];
+  }, { signal });
 
   await Promise.all([loadRisk(), loadTax(), loadSummary(), loadSecurity(), loadAutostart(), loadAbout()]);
 }

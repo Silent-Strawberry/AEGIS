@@ -908,3 +908,59 @@ Done: `secured(..., { passwordField })` (default `password`, unchanged for every
 ## Task 26 — extra tested exports
 Plan: only `RISK_DEFAULTS`, `riskToForm`, `formToRisk`, `lossesFromForm`, `journalQuery`.
 Done: also `splitIndexOf` (simulazioni.js), `AUTOSTART_STATES` and `securityError` (impostazioni.js) so the P47/P48 behaviours and the security messages are unit tested. No behaviour change.
+
+## UI polish — crypto candles while the bot is stopped (controller ruling)
+Plan: the crypto daily-candle cache was filled only by the crypto cycle or a backtest (Pannello and the live column showed `—` and no sparks with the bot stopped, live check V1).
+Reality: the HUD reads the cache whatever the bot state.
+Done: `MarketRefresher` refreshes the crypto watchlist's daily candles once per UTC day per symbol through the current mode's exchange (source = exchange id, `now − 400 d`, as P31), retrying a failed symbol at most every 15 minutes. A fetch without a completed, sane candle counts as a failure ("candele giornaliere mancanti per {symbol}"). Failures raise the source's alert once per streak. Only the watchlist is refreshed, as ruled (a held position outside the watchlist gets its candles from the bot's cycle).
+
+## UI polish — `aboveSma200` with insufficient history (controller ruling)
+Plan: `Estimate.AboveSma200` was `bool`, false with fewer than 200 candles, so Stime said "Sotto la media…".
+Done: `bool?`, null when SMA200 is NaN (JSON null); the traffic light is unchanged (null counts as not above). Stime shows `Media a 200 giorni: dati insufficienti` without the slope. Core test: `Assert.Null(e.AboveSma200)`.
+
+## UI polish — tax year from the server (controller ruling)
+Plan: the Pannello KPI label used the browser's Rome year.
+Done: `TaxYearDto.Year` (the engine's Rome year); the label is `Tasse stimate {taxYear.year}` (the browser year only if the field is missing).
+
+## UI polish — real port and data folder (controller ruling)
+Plan: Impostazioni → Informazioni and Backup hardcoded `127.0.0.1:8790` and `%LOCALAPPDATA%\BotMercati\data\backups` (live check V3).
+Done: `/api/status` (and SSE `status`) carry the additive `port` (loopback listen port) and `dataFolder`; Informazioni shows `127.0.0.1:{port}` and `Cartella dei dati: {dataFolder}`, Backup shows `{dataFolder}\backups` (`—` until the status arrives).
+
+## UI polish — Pannello recovery and dimming (controller ruling)
+Plan: a failed first `/api/hud` load left the refetch painting detached nodes (Task 24 M1); tiles also dimmed on SSE loss through `data-live` (M2).
+Done: the 30 s and `reconnect` refetch re-run the first load while the KPI row is not attached, and SSE `quote`/`alert`/`journal` handlers do nothing until it is. Tiles dim only on the server's `stale` flag; `data-live` moved from each KPI to the KPI row (`.grid-kpi`), the only Pannello part that dims on SSE loss.
+
+## UI polish — stable alert order (controller ruling)
+Plan: the Pannello alerts reshuffled on each refetch (Task 24 M9).
+Reality: HUD alerts carry no time.
+Done: `sortAlerts(list, seen, now)`: each alert is dated when the page first sees it (ties keep the order of first arrival); newest first. A refetch keeps known HUD alerts and SSE journal alerts in place; ids that disappear are forgotten.
+
+## UI polish — opaque sticky banner and quiet estimates (controller ruling)
+Done: the sticky Stime banner has `background-color: var(--bg-1)` with the indigo tint as a `background-image` (Task 24 M3). The estimates GET is `quiet`, so a failure shows once, in the error box (M6).
+
+## UI polish — chart fixes (controller ruling)
+Done: `lineChart` (re)appends its tooltip to `canvas.parentElement` whenever it is not connected there (Task 24 M7); the default `yFormat` is format.js `num` (M8). New tests: `linear` on a zero-span domain, `rangeLayout` with `low95 == high95 == last` (M10).
+
+## UI polish — Simulazioni (controller ruling)
+Plan: the backtest form checked only from < to; a 422 showed C# names; the strategy editor validated rebalance targets for no market; a late backtest or Storico load could overwrite a newer result; the paper card ignored SSE status (Task 26 M1–M3, M5).
+Done: both date pickers have `max` = today (Rome); `backtestDateErrors` mirrors the server (`La data finale non può essere nel futuro.`, `Il periodo può essere al massimo di 15 anni.`, 29 February → 28 February as .NET `AddYears`). Backtest errors go through `italianizeServerMessage`. The editor gets `{ market: () => marketOf(symbols) }`. A generation counter guards `showResult` for both the backtest and Storico. The paper card keeps its reset form and reloads its info on `reconnect` and when SSE `status` changes the mode, the running flag or the engine start (the 20 s status beat alone does not reload it). The default start date uses the same `addYears(today, -3)`.
+
+## UI polish — "Patrimonio simulato" (controller ruling)
+Plan: the paper card showed `Patrimonio simulato {cryptoEur}` (0,00 € with the default budget 0 while the paper EUR balance was 10.000, live check V2).
+Done: `Patrimonio del bot (budget): {hud.portfolio.cryptoEur}` and, in SIMULAZIONE, `Saldo virtuale dell'exchange simulato: {EUR total from /api/crypto/balances}` (`—` when the call fails or has no EUR row).
+
+## UI polish — expired opening losses (controller ruling)
+Plan: an expired stored opening loss failed the client validation, so nothing on the Fisco card could be saved (Task 26 M4).
+Done: `splitExpiredLosses` puts stored losses with `yearRealized + 4 < current year` in read-only rows marked `scaduta (non più utilizzabile)`, outside the validation and the PUT, with the note `Le minusvalenze scadute (n) non vengono salvate: al prossimo salvataggio saranno rimosse.`
+
+## UI polish — Diario (controller ruling)
+Plan: "Carica altri" used `entries.length` (SSE rows counted, Task 26 M6); `data` showed as raw JSON in an expandable row (live check V4).
+Done: "Carica altri" uses the count the server returned for the last page request (`hasMore`). `data` sits under the message in a closed `<details>` "Dettagli" as `chiave: valore` lines (nested values as JSON); the open state survives repaints. The clickable row and its detail row are gone.
+
+## UI polish — del/dell'/dello before percentages (controller ruling)
+Plan: "dello" before numbers pronounced with a vowel sound or z/s+consonant (0, 8, 11, 18, 80–89…).
+Reality: Italian elides the article before a vowel: "dell'8%", "dell'11%", "dell'80%" ("dello 8%" is wrong), and 18 is "diciotto", so "del 18%". Only zero takes "dello"; no Italian number word starts with s+consonant.
+Done: `ItalianNumber.WithDel` (Core) gives `dello 0,3%`, `dell'1,0%`, `dell'8,2%`, `dell'11,4%`, `dell'80,1%`, `dell'800,0%`, `del 18,0%`, `del 100,0%`, `del 1000,0%`; MarketEstimator uses it for "Negli ultimi 6 mesi il prezzo è salito/sceso …" and "Volatilità annua …". No UI text builds "del X%".
+
+## UI polish — small cleanups (controller ruling)
+Done: one `btn` (ui.js) and one `toPercent`/`toFraction` pair (format.js) replace the copies in strategy.js, simulazioni.js and impostazioni.js; `marketOf` uses strategy.js `symbolTokens`, the tokenizer of `parseSymbols`. `loadInto` checks the generation right before and after `render` and removes what an outdated async render left in the target. Router Riprova re-imports the view as `./views/{name}.js?r={n}` (kept for later visits), so a failed module is not reused from the browser's module cache. New node tests cover the async render cases.
