@@ -49,11 +49,17 @@ public sealed class StockSettings
     /// <summary>Per-symbol tax category (ruling P39): upper-case symbol → Financial | GovBond | Fund. Missing = Financial.</summary>
     public Dictionary<string, TaxCategory> TaxCategories { get; set; } = new();
 
-    public TaxCategory TaxCategoryFor(string symbol)
+    /// <summary>Only Financial, GovBond and Fund are valid for stocks; anything else falls back to Financial.</summary>
+    public TaxCategory TaxCategoryFor(string symbol) =>
+        ConfiguredTaxCategory(symbol) is TaxCategory.GovBond or TaxCategory.Fund
+            ? ConfiguredTaxCategory(symbol)!.Value : TaxCategory.Financial;
+
+    /// <summary>The raw configured value (null when none), so callers can report an invalid one.</summary>
+    public TaxCategory? ConfiguredTaxCategory(string symbol)
     {
         var key = symbol.ToUpperInvariant();
         foreach (var (k, v) in TaxCategories) if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase)) return v;
-        return TaxCategory.Financial;
+        return null;
     }
 }
 

@@ -63,6 +63,8 @@ public sealed class StockAdvisor
         foreach (var symbol in symbols)
         {
             ct.ThrowIfCancellationRequested();
+            try
+            {
             var inst = InstrumentResolver.For(symbol);
             var venue = inst.Venue;
             if (MarketCalendar.GetPhase(venue, now) != SessionPhase.Continuous) continue;
@@ -86,10 +88,11 @@ public sealed class StockAdvisor
 
             var pos = _repo.StockPositions.GetBySymbol(symbol.ToUpperInvariant());
             if (pos is not null) ReviewAlert(pos, quote, fx);
-            if (!suggestionsEnabled) continue;
 
+            // the candle cache feeds the HUD sparklines and /api/estimates, so it is refreshed even while suggestions are paused
             var completed = await CompletedCandlesAsync(symbol, today, romeDay, ct).ConfigureAwait(false);
-            if (pos is { ManagedByBot: false }) continue;                                          // ruling P40: monitored only
+            if (!suggestionsEnabled) continue;
+            if (pos is { ManagedByBot: false }) continue;                                         // ruling P40: monitored only
 
             PositionState? state = null;
             if (pos is not null)
@@ -119,6 +122,11 @@ public sealed class StockAdvisor
                 MarketKind.Stock, symbol, new { id, side, quantity = saved.Quantity, limit = saved.LimitPrice, reason = saved.Reason });
             created.Add(saved);
             try { SuggestionCreated?.Invoke(saved); } catch (Exception) { /* a failing subscriber never breaks the cycle */ }
+            }
+            catch (Exception e) when (e is not OperationCanceledException)                          // one symbol never aborts the cycle
+            {
+                OncePerDay(symbol, "error", RomeDate(now), "decision", $"errore nel ciclo per {symbol}: {e.Message}");
+            }
         }
         return created;
     }
@@ -139,7 +147,12 @@ public sealed class StockAdvisor
         if (side == OrderSide.Buy) qty = Math.Floor(Math.Min(signal.BuyAmountEur, cfg.Risk.MaxOrderEur) / unitEur);   // ruling P29
         else
         {
-            qty = signal.SellFraction >= 1m ? pos!.Quantity : Math.Floor(pos!.Quantity * signal.SellFraction);
+            qty = Math.Floor(signal.SellFraction >= 1m ? pos!.Quantity : pos!.Quantity * signal.SellFraction);   // whole shares only
+            if (qty <= 0 && pos.Quantity < 1m)
+            {
+                OncePerDay(symbol, "fraction", romeDay, "decision", $"quantità frazionaria: vendi manualmente {symbol}");
+                return null;
+            }
             if (!protective)                                                                                            // ruling C01
             {
                 var cap = Math.Floor(cfg.Risk.MaxOrderEur / unitEur);
@@ -171,7 +184,7 @@ public sealed class StockAdvisor
         if (side == OrderSide.Sell)
         {
             var preview = new TaxLedger(cfg.Stocks.Regime, StocksLedger().Losses);
-            tax = preview.Record(new Realization(symbol, cfg.Stocks.TaxCategoryFor(symbol), today, qty * unitEur, qty * pos!.AverageCostEur, fee)).TaxEur;
+            tax = preview.Record(new Realization(symbol, CategoryFor(cfg, symbol, romeDay), today, qty * unitEur, qty * pos!.AverageCostEur, fee)).TaxEur;
         }
 
         var reason = signal.Reason;
@@ -272,7 +285,7 @@ public sealed class StockAdvisor
     DateTimeOffset? LastPacBuy(string symbol)
     {
         DateTimeOffset? best = null;
-        foreach (var s in _repo.Suggestions.List(limit: 1000).Where(s => s.Symbol == symbol && s.Side == OrderSide.Buy && s.Purpose == OrderPurpose.Pac))
+        foreach (var s in _repo.Suggestions.ListBySymbol(symbol, 1000).Where(s => s.Side == OrderSide.Buy && s.Purpose == OrderPurpose.Pac))
         {
             DateTimeOffset? t = s.State switch { SuggestionState.Executed => s.ExecutedAt ?? s.CreatedAt, SuggestionState.Pending => s.CreatedAt, _ => null };
             if (t is { } v && (best is null || v > best)) best = v;
@@ -298,7 +311,7 @@ public sealed class StockAdvisor
         var pos = _repo.StockPositions.GetBySymbol(symbol);
         if (s.State != SuggestionState.Pending) throw new InvalidOperationException("ordine suggerito non in attesa");
         if (s.Side == OrderSide.Sell && (pos is null || quantity > pos.Quantity))
-            throw new InvalidOperationException("la quantità venduta supera la posizione");
+            throw new ArgumentException("la quantità venduta supera la posizione");
 
         var date = MarketCalendar.LocalDate(inst.Venue, at);
         decimal fx;
@@ -323,12 +336,13 @@ public sealed class StockAdvisor
                     AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + quantity * price) / total,
                     HighestPriceSinceEntry = Math.Max(pos.HighestPriceSinceEntry, price),
                 });
+                _repo.Kv.Delete($"stock.review:{pos.Id}");                                          // the −20 %/−35 % levels apply to the new average
             }
         }
         else
         {
             _repo.Tax.AddRealization(MarketKind.Stock, false,
-                new Realization(symbol, _config().Stocks.TaxCategoryFor(symbol), date, quantity * price * fx, quantity * pos!.AverageCostEur, feesEur));
+                new Realization(symbol, CategoryFor(_config(), symbol, RomeDate(_clock.UtcNow)), date, quantity * price * fx, quantity * pos!.AverageCostEur, feesEur));
             if (pos.Quantity - quantity == 0m)                                                      // ruling P42
             {
                 _repo.StockPositions.Delete(pos.Id);
@@ -393,15 +407,19 @@ public sealed class StockAdvisor
                     entry, 0m, 0, _config().Stocks.Strategy.Kind.ToLowerInvariant());
             else
             {
+                if (pos.ManagedByBot != managedByBot)                                               // spec 17.1: the user's shares never become bot-managed (or the reverse)
+                    throw new ArgumentException(pos.ManagedByBot
+                        ? $"{symbol} è gestita dal bot: disattiva «Gestita dal bot» prima di aggiungere azioni tue"
+                        : $"{symbol} è solo monitorata: attiva «Gestita dal bot» sulla posizione prima di aggiungere azioni gestite dal bot");
                 var total = pos.Quantity + quantity;
                 saved = pos with
                 {
                     Quantity = total,
                     AverageCostEur = (pos.Quantity * pos.AverageCostEur + quantity * unitCostEur + feesEur) / total,
                     AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + quantity * entry) / total,
-                    ManagedByBot = pos.ManagedByBot || managedByBot,
                     OpenedOn = date is { } d && d < pos.OpenedOn ? d : pos.OpenedOn,
                 };
+                _repo.Kv.Delete($"stock.review:{pos.Id}");
             }
             var id = _repo.StockPositions.Upsert(saved);
             _journal.Write("manual", $"Posizione aggiunta: {BotText.Num(quantity)} {symbol} a {BotText.Num(unitCostEur)} € ({source})", MarketKind.Stock, symbol,
@@ -420,6 +438,14 @@ public sealed class StockAdvisor
         var close = venue == Venue.BorsaItaliana ? new TimeOnly(17, 30) : HolidayTables.EarlyClose(venue, day) ?? new TimeOnly(16, 0);
         var local = DateTime.SpecifyKind(day.ToDateTime(close), DateTimeKind.Unspecified);
         return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(local, MarketCalendar.TimeZoneFor(venue)), TimeSpan.Zero);
+    }
+
+    // Only Financial, GovBond and Fund are valid for stocks; an invalid configured value falls back to Financial (one decision per symbol and day).
+    TaxCategory CategoryFor(AppConfig cfg, string symbol, DateOnly romeDay)
+    {
+        if (cfg.Stocks.ConfiguredTaxCategory(symbol) is { } c && c is not (TaxCategory.Financial or TaxCategory.GovBond or TaxCategory.Fund))
+            OncePerDay(symbol, "taxcat", romeDay, "decision", $"categoria fiscale non valida per {symbol} ({c}): uso Financial");
+        return cfg.Stocks.TaxCategoryFor(symbol);
     }
 
     void OncePerDay(string symbol, string category, DateOnly romeDay, string kind, string message)

@@ -306,6 +306,10 @@ public sealed class SuggestionRepository
     /// <summary>Lookup by the UNIQUE key; null when absent (ruling P21).</summary>
     public StockSuggestion? GetByKey(string key) => Sql.One(_db, Map, $"SELECT {Cols} FROM suggestions WHERE key = @key", ("@key", key));
 
+    /// <summary>Newest first, for one symbol (case-insensitive).</summary>
+    public IReadOnlyList<StockSuggestion> ListBySymbol(string symbol, int limit = 200)
+        => Sql.List(_db, Map, $"SELECT {Cols} FROM suggestions WHERE symbol = @sym COLLATE NOCASE ORDER BY id DESC LIMIT @limit", ("@sym", symbol), ("@limit", limit));
+
     public IReadOnlyList<StockSuggestion> List(SuggestionState? state = null, int limit = 200)
         => Sql.List(_db, Map, $"SELECT {Cols} FROM suggestions WHERE (@state IS NULL OR state = @state) ORDER BY id DESC LIMIT @limit", ("@state", state), ("@limit", limit));
 

@@ -43,6 +43,7 @@ public static class CsvImport
             if (lines[i].Trim().Length == 0) continue;
             var n = i + 1;
             var f = Split(lines[i], sep);
+            if (f.All(x => x.Length == 0)) continue;                      // ";;;;" from Excel is a blank line
             string? problem = null;
             string symbol = ""; decimal qty = 0, cost = 0, fees = 0; DateOnly? date = null;
 

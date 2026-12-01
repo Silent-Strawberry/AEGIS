@@ -488,4 +488,19 @@ Done: after the realization, a sale of the whole quantity deletes the row and kv
 ## Task 19 — suggestionsEnabled, candle cache and CSV line endings (controller carry-overs)
 Plan: `RunAsync(ct)`; candles per cycle; CSV split on `\r\n|\n`.
 Reality: Task 22 needs to pause suggestions while keeping the review alerts; the Stooq fallback downloads a full CSV; git autocrlf changes fixture line endings and `ItalianNumber` does not trim CR/LF.
-Done: `RunAsync(ct, bool suggestionsEnabled = true)` (false: review alerts only, no expiry, no candle fetch); daily candles fetched at most once per Rome day per symbol (in memory, kv `stock.candles:{symbol}` after a restart, retry after 15 min when empty) and stored under source "stocks"; CSV lines split on CRLF, LF or CR and every field trimmed.
+Done: `RunAsync(ct, bool suggestionsEnabled = true)` (false: review alerts and the candle refresh still run, no expiry and no suggestions); daily candles fetched at most once per Rome day per symbol (in memory, kv `stock.candles:{symbol}` after a restart, retry after 15 min when empty) and stored under source "stocks"; CSV lines split on CRLF, LF or CR and every field trimmed.
+
+## Task 19 — the user's shares never become bot-managed (fix round 1, controller ruling, spec 17.1)
+Plan: an `AddHoldingAsync` merge set `ManagedByBot = existing || argument`.
+Reality: adding 1.200 CSV shares to 34 bot-managed ones made all 1.234 managed, so the bot sized sells on the user's own shares.
+Done: a merge whose `managedByBot` differs from the row's flag throws `ArgumentException` (Italian message, both directions); Task 21 maps it to 422 or a per-row CSV error. Tests `AddHolding_MergeAcrossManagedFlag_Refused_BothDirections`.
+
+## Task 19 — over-sell is an argument error (fix round 1, controller ruling)
+Plan: `MarkExecutedAsync` threw `InvalidOperationException` for a sell above the position or with no position.
+Reality: Task 21 maps that to 409 not_pending, but it is an argument error raised before any write.
+Done: `ArgumentException` (422 invalid_request). Only the "not pending" case stays `InvalidOperationException`.
+
+## Task 19 — per-symbol isolation, whole shares, PAC lookup, tax category, review reset (fix round 1, controller rulings)
+Plan: one exception aborted the cycle; a full sell used the exact quantity; `LastPacBuy` scanned the newest 1.000 suggestions with an exact-case match; any `TaxCategories` value was used; a merge kept the old review state.
+Reality: a bad symbol hid later review alerts; fractional shares cannot be sold at a broker; a lower-case watchlist entry repeated the PAC; Crypto/EmtEuro are invalid for stocks; the -20 %/-35 % levels referred to the old average.
+Done: the per-symbol body is in try/catch (one `decision` "errore nel ciclo per {symbol}" per Rome day); sells are floored to whole shares and a holding under 1 share gives one decision "quantità frazionaria: vendi manualmente"; `SuggestionRepository.ListBySymbol` (case-insensitive) feeds `LastPacBuy`; only Financial, GovBond and Fund are accepted, anything else falls back to Financial with one decision per symbol and day; both merges (AddHolding, MarkExecuted buy) delete kv `stock.review:{id}`; CSV rows whose fields are all empty are blank lines.

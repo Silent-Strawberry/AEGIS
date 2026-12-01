@@ -33,4 +33,9 @@ public class CsvImportTests
         Assert.Equal(new[] { ("ENI.MI", 1200m, 13.5m), ("ISP.MI", 3m, 2.1m) }, r.Rows.Select(x => (x.Symbol, x.Quantity, x.AverageCostEur)));
         Assert.Equal(new[] { 2, 4 }, r.Rows.Select(x => x.Row));
     }
+    [Fact] public void ImportCsv_AllEmptyRow_IsBlankNotAnError()
+    {
+        var r = CsvImport.Parse("Simbolo;Quantità;Prezzo medio;Data\nENI.MI;1;2;\n;;;\n  ;  ;;\nISP.MI;3;4;\n");
+        Assert.Empty(r.Errors); Assert.Equal(2, r.Rows.Count);
+    }
 }
