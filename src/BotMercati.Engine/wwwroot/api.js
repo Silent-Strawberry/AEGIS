@@ -120,7 +120,7 @@ export async function secured(method, path, body, opts = {}) {
     if (password === null) return null;
   }
   for (;;) {
-    try { return await request(method, path, { ...(body ?? {}), password }, { quiet: true }); }
+    try { return await request(method, path, { ...(body ?? {}), [opts.passwordField ?? 'password']: password }, { quiet: true }); }
     catch (e) {
       if (e.code === 'wrong_password') {
         password = await askPassword(opts, 'Password errata.');

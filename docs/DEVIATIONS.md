@@ -864,3 +864,47 @@ Done: a `Rimuovi password` button next to the SMTP password, and fully blank row
 Plan: `loadInto` and `secured` as in Task 23.
 Reality: a slow older load could overwrite a newer one (tab switches, REALE card), and `secured()` skipped the confirmation text when no app password was set yet.
 Done: `loadInto` keeps a per-target generation counter and drops results of older loads; `secured` passes `title`/`text` into the first-password modal and, with `quiet`, toasts neither the security GET nor the first-password PUT failure. `fieldsToStrategy(kind, fields, market?)` and `strategyEditor(cfg, { market })` validate rebalance targets per market.
+
+## Task 26 — crypto year-end deadline (P43)
+Plan: `crypto 31/12 (attenzione: l'exchange usa l'ora UTC).`
+Reality: the ledger dates crypto by Rome time; Rome is UTC+1 on 31/12.
+Done: the Riepilogo fiscale line reads `crypto 31/12 entro le 23:00 UTC (mezzanotte a Roma).`
+
+## Task 26 — Diario `data` is an object or null (P46)
+Plan: the row click shows the data.
+Reality: `data` is a JSON object or null.
+Done: `JSON.stringify(data, null, 2)` is set via `textContent`; a row with `data == null` has no `<pre>` and no toggle.
+
+## Task 26 — autostart tokens in Italian (P47)
+Plan: raw `taskState`.
+Reality: the server sends `notRegistered|disabled|ready|running|unknown`.
+Done: shown as `non registrata`, `disattivata`, `pronta`, `in esecuzione`, `sconosciuto` (any other token: `sconosciuto`); `lastRunAt` through `dateTime()`.
+
+## Task 26 — Verifica marker from the result (P48)
+Plan: the split fraction came from the form.
+Reality: results carry `inSampleFraction`.
+Done: `splitIndexOf(result)` = `floor(equity.length × inSampleFraction)` only with `outOfSample` and a fraction < 1; the same for the POST response and for a Storico load.
+
+## Task 26 — GET takes options, never a body (P63)
+Plan: `get(path, body, opts)`.
+Reality: `get(path, opts)`; the backtest POST is `post(path, body, { timeoutMs: 180000 })`.
+Done: all calls follow the real signatures (plus `quiet: true` so views show server messages inline).
+
+## Task 26 — overfitting warning shows once (P66)
+Plan: a fixed `Risultati passati non garantiscono…` line plus `warnings[]`.
+Reality: the Backtester always adds `Ottimizzare sul passato non garantisce risultati futuri.`
+Done: Risultati renders only `warnings[]` (each as `.banner-warn`); no fixed line.
+
+## Task 26 — paper card has no running-since claim (P67)
+Plan: `Bot {in funzione|fermo} dal {startedAt}`.
+Reality: `StartedAt` is the engine start, not the bot start.
+Done: `Bot {in funzione|fermo} · motore avviato il {dateTime(startedAt)}`.
+
+## Task 26 — LAN switch needs the current password (Task 21 R5)
+Plan: the brief PUTs `{ lanEnabled }` after the confirm modal.
+Reality: with an app password set, turning LAN on needs `currentPassword` (401 `wrong_password` otherwise), but `secured()` always sends the field `password`.
+Done: `secured(..., { passwordField })` (default `password`, unchanged for every other caller); the LAN switch calls `secured('PUT', '/api/settings/security', { lanEnabled: true }, { passwordField: 'currentPassword' })` after the VPN confirm modal. 401 and 409 show the server text, the switch is reverted on failure, and the answer "Riavvia il motore per applicare" is toasted. Turning LAN off sends a plain PUT.
+
+## Task 26 — extra tested exports
+Plan: only `RISK_DEFAULTS`, `riskToForm`, `formToRisk`, `lossesFromForm`, `journalQuery`.
+Done: also `splitIndexOf` (simulazioni.js), `AUTOSTART_STATES` and `securityError` (impostazioni.js) so the P47/P48 behaviours and the security messages are unit tested. No behaviour change.

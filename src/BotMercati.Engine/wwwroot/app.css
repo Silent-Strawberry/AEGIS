@@ -202,3 +202,17 @@ input:focus, select:focus { border-color: var(--accent); }
 .venue { display: flex; flex-direction: column; gap: 4px; }
 .venue-head { display: flex; align-items: center; gap: 10px; }
 .card .banner { border-radius: var(--r-md); border: 1px solid var(--border); margin-bottom: 8px; }
+
+/* Simulazioni, Diario, Impostazioni */
+.chart-legend { display: flex; gap: 16px; margin: 6px 0 12px; }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.legend-swatch { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--accent); }
+.legend-bh { border-top: 2px dashed var(--text-3); }
+.card .banner-warn { margin-top: 8px; }
+.table tr.clickable { cursor: pointer; }
+.table tr.clickable:focus-visible { outline: 2px solid var(--accent-light); outline-offset: -2px; }
+.table tr.warn td { color: var(--warn); }
+.journal-detail td { background: var(--bg-1); }
+.journal-data { margin: 0; padding: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-num); font-size: 12px; color: var(--text-2); }
+.note-list { margin: 8px 0 0; padding-left: 18px; }
+a.btn { text-decoration: none; }
