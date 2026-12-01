@@ -1,0 +1,314 @@
+using BotMercati.Core.Model;
+using BotMercati.Core.Strategies;
+using BotMercati.Core.Time;
+using BotMercati.Engine.Bot;
+using BotMercati.Engine.Data;
+using BotMercati.Engine.Exchange;
+using BotMercati.Engine.Market;
+using BotMercati.Engine.Notify;
+using BotMercati.Tests.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace BotMercati.Tests.Engine;
+
+public class BotRunnerTests
+{
+    static readonly DateTimeOffset T0 = new(2026, 12, 1, 9, 0, 0, TimeSpan.Zero);                       // 10:00 Rome
+    static (BotRunner Runner, ListNotifier Sent, NotificationHub Hub) Build(EngineFixture f)
+    {
+        var bot = f.NewBot(_ => new ScriptedStrategy((s, p) => new Signal(SignalAction.None, s.Instrument.Symbol, 0m, 0m, OrderPurpose.Entry, "x")));
+        var sent = new ListNotifier(); var hub = new NotificationHub([sent], f.Clock);
+        var deps = new BotRunnerDeps(f.Repo, f.Journal, f.State, f.Reconciler!, bot, f.Advisor(), new LiveGate(f.Repo, f.Journal, f.State, () => f.Config, f.Clock),
+            hub, f.Clock, _ => Task.CompletedTask, _ => Task.CompletedTask, () => null, (_, _) => { }, () => new { }, []);
+        return (new BotRunner(deps, NullLogger<BotRunner>.Instance), sent, hub);
+    }
+    [Fact] public async Task Startup_AfterUncleanShutdown_ReconcilesJournalsAndNotifies()
+    {
+        using var f = new EngineFixture(T0);
+        f.Repo.Kv.Set("clean_shutdown", "0");                                                            // previous run crashed
+        var (runner, sent, hub) = Build(f);
+        await runner.StartupAsync(default);
+        Assert.True(f.Reconciler!.Reconciled);
+        var e = Assert.Single(f.Repo.Journal.Query(kind: "restart"));
+        Assert.Contains("arresto imprevisto", e.Message); Assert.Contains("\"previousClean\":false", e.DataJson);
+        Assert.Equal("0", f.Repo.Kv.Get("clean_shutdown"));
+        await hub.FlushAsync(default);
+        Assert.StartsWith("Bot riavviato alle 10:00", Assert.Single(sent.Texts));
+        Assert.Contains("Riepilogo del giorno 01/12/2026", runner.BuildDailySummary());
+    }
+    [Fact] public async Task CleanShutdown_ReportedAtNextStartup()
+    {
+        using var f = new EngineFixture(T0);
+        var (r1, _, _) = Build(f); await r1.StartupAsync(default); r1.MarkCleanShutdown();
+        Assert.Equal("1", f.Repo.Kv.Get("clean_shutdown"));
+        var (r2, _, _) = Build(f); await r2.StartupAsync(default);
+        Assert.Contains("\"previousClean\":true", f.Repo.Journal.Query(kind: "restart")[0].DataJson);   // newest first
+    }
+    [Fact] public async Task FailingCycle_OneAlertPerStreak_LoopContinues()
+    {
+        using var f = new EngineFixture(T0); var (runner, _, _) = Build(f);
+        Task Boom(CancellationToken _) => throw new HttpRequestException("timeout");
+        for (var i = 0; i < 3; i++) Assert.False(await runner.RunGuardedAsync("crypto", Boom, default));
+        Assert.True(await runner.RunGuardedAsync("crypto", _ => Task.CompletedTask, default));
+        Assert.False(await runner.RunGuardedAsync("crypto", Boom, default));
+        var alerts = f.Repo.Journal.Query(kind: "alert");
+        Assert.Equal(2, alerts.Count); Assert.All(alerts, a => Assert.Contains("Errore nel ciclo crypto: timeout", a.Message));
+        Assert.Equal(TimeSpan.FromSeconds(20), BotRunner.NextDelay(TimeSpan.FromSeconds(20), 0));
+        Assert.Equal(TimeSpan.FromSeconds(80), BotRunner.NextDelay(TimeSpan.FromSeconds(20), 2));
+        Assert.Equal(TimeSpan.FromMinutes(5), BotRunner.NextDelay(TimeSpan.FromSeconds(20), 10));
+    }
+    [Fact] public void DailyJobs_DueOncePerRomeDay()
+    {
+        var at = new TimeOnly(21, 0);
+        Assert.False(BotRunner.IsDailyDue(new DateTimeOffset(2026, 12, 1, 19, 59, 0, TimeSpan.Zero), at, null));          // 20:59 Rome (CET)
+        Assert.True(BotRunner.IsDailyDue(new DateTimeOffset(2026, 12, 1, 20, 0, 0, TimeSpan.Zero), at, null));
+        Assert.False(BotRunner.IsDailyDue(new DateTimeOffset(2026, 12, 1, 22, 0, 0, TimeSpan.Zero), at, "2026-12-01"));
+        Assert.True(BotRunner.IsDailyDue(new DateTimeOffset(2026, 7, 1, 19, 0, 0, TimeSpan.Zero), at, "2026-06-30"));    // 21:00 CEST
+    }
+    [Fact] public async Task MarketRefresher_FeedsHub_StocksOnlyInSessionEvery60s_FearGreedHourly()
+    {
+        using var f = new EngineFixture(T0);                                                             // Tue 10:00 Rome: Milan open
+        f.Quote("BTC/EUR", 100m); f.StockData.SetQuote(new Quote("ENI.MI", 14m, 14.02m, 14.01m, T0));
+        var fng = 0;
+        var r = new MarketRefresher(_ => f.Ex, f.State, f.StockData, _ => { fng++; return Task.FromResult<FearGreedReading?>(new FearGreedReading(30, "Paura", T0)); },
+            _ => Task.FromResult(true), f.Hub, () => f.Config, f.Clock);
+        await r.RefreshAsync(default); f.Clock.Advance(TimeSpan.FromSeconds(20)); await r.RefreshAsync(default);
+        Assert.Equal(100m, f.Hub.GetQuote("BTC/EUR").Value!.Last); Assert.Equal(14.01m, f.Hub.GetQuote("ENI.MI").Value!.Last);
+        Assert.Equal(1, fng); Assert.Equal(30, f.Hub.FearGreed.Value);
+        f.Clock.Set(new DateTimeOffset(2026, 12, 1, 20, 0, 0, TimeSpan.Zero)); f.StockData.SetQuote(new Quote("ENI.MI", 1m, 1m, 1m, f.Clock.UtcNow));
+        await r.RefreshAsync(default);                                                                   // 21:00 Rome: Milan closed → no stock fetch
+        Assert.Equal(14.01m, f.Hub.GetQuote("ENI.MI").Value!.Last); Assert.Equal(2, fng);
+    }
+
+    // ---- Task 22 rulings and carry-overs ----
+
+    static Signal NoSignal(MarketSnapshot s) => new(SignalAction.None, s.Instrument.Symbol, 0m, 0m, OrderPurpose.Entry, "nessun segnale");
+    static IStrategy EntryOnce(string _) => new ScriptedStrategy((s, p) => p is null
+        ? new Signal(SignalAction.Buy, s.Instrument.Symbol, 0m, 200m, OrderPurpose.Entry, "ingresso", s.Quote.Last - 9m)
+        : NoSignal(s));
+
+    sealed record Rig(BotRunner Runner, CryptoBot Bot, ListNotifier Sent, NotificationHub Hub, List<(string Event, object Data)> Published);
+
+    /// <summary>Like <see cref="Build"/>, with the pieces a test needs to replace. Each call is an engine restart on the same database.</summary>
+    static Rig Make(EngineFixture f, Func<string, IStrategy>? crypto = null, StockAdvisor? advisor = null, Func<string?>? backup = null,
+        Func<CancellationToken, Task>? refresh = null, Func<CancellationToken, Task>? poll = null, IReadOnlyList<string>? warnings = null)
+    {
+        var bot = f.NewBot(crypto ?? (_ => new ScriptedStrategy((s, p) => NoSignal(s))));
+        var sent = new ListNotifier(); var hub = new NotificationHub([sent], f.Clock);
+        var published = new List<(string Event, object Data)>();
+        var deps = new BotRunnerDeps(f.Repo, f.Journal, f.State, f.Reconciler!, bot, advisor ?? f.Advisor(), new LiveGate(f.Repo, f.Journal, f.State, () => f.Config, f.Clock),
+            hub, f.Clock, refresh ?? (_ => Task.CompletedTask), poll ?? (_ => Task.CompletedTask), backup ?? (() => null),
+            (e, d) => { lock (published) published.Add((e, d)); }, () => "stato", warnings ?? []);
+        return new Rig(new BotRunner(deps, NullLogger<BotRunner>.Instance), bot, sent, hub, published);
+    }
+
+    [Fact] public async Task Startup_ReconcilesInsideTheCycleGate()                                       // carry-over 1
+    {
+        using var f = new EngineFixture(T0);
+        var rig = Make(f);
+        using var entered = new SemaphoreSlim(0); using var release = new ManualResetEventSlim();
+        var edit = Task.Run(() => rig.Bot.EditBetweenCyclesAsync(() => { entered.Release(); release.Wait(); return 0; }, default));
+        Assert.True(await entered.WaitAsync(TimeSpan.FromSeconds(10)));
+        var startup = rig.Runner.StartupAsync(default);
+        await Task.Delay(200);
+        Assert.False(startup.IsCompleted); Assert.False(f.Reconciler!.Reconciled);                      // waits for the API edit: never interleaved
+        release.Set();
+        await startup.WaitAsync(TimeSpan.FromSeconds(10)); await edit;
+        Assert.True(f.Reconciler.Reconciled);
+    }
+    [Fact] public async Task Startup_ReconcileFails_AlertsAndWarnings_NextCycleRetriesBeforeTrading()
+    {
+        using var f = new EngineFixture(T0);
+        var rig = Make(f, warnings: ["Configurazione danneggiata: caricata la copia di riserva (config.json.bak)."]);
+        f.Ex.FailAlways = new ExchangeException("exchange non raggiungibile", transient: true);
+        await rig.Runner.StartupAsync(default);
+        Assert.False(f.Reconciler!.Reconciled);
+        var alerts = f.Repo.Journal.Query(kind: "alert").Select(a => a.Message).ToList();
+        Assert.Contains("Configurazione danneggiata: caricata la copia di riserva (config.json.bak).", alerts);
+        Assert.Contains("Riconciliazione non riuscita: exchange non raggiungibile. Nessun nuovo ordine finché non riesce.", alerts);
+        var restart = Assert.Single(f.Repo.Journal.Query(kind: "restart"));
+        Assert.Equal(("Primo avvio del motore", "{\"previousClean\":null}"), (restart.Message, restart.DataJson));
+        await rig.Hub.FlushAsync(default);
+        Assert.Equal("Bot avviato alle 10:00", Assert.Single(rig.Sent.Texts));
+        Assert.Equal(("status", (object)"stato"), Assert.Single(rig.Published));
+        Assert.False(await rig.Runner.RunGuardedAsync("crypto", rig.Runner.CryptoOnceAsync, default));  // still failing: no order, no paper clock
+        Assert.Null(f.Repo.Kv.Get("paper.since"));
+        f.Ex.FailAlways = null; f.Quote("BTC/EUR", 100m);
+        Assert.True(await rig.Runner.RunGuardedAsync("crypto", rig.Runner.CryptoOnceAsync, default));
+        Assert.True(f.Reconciler.Reconciled);
+        Assert.NotNull(f.Repo.Kv.Get("paper.since"));                                                     // carry-over 2: a successful paper cycle counts
+    }
+    [Fact] public async Task RestartMidTrading_StartupAppliesFillsBeforeAnyOrder_NoDuplicate()            // Review Focus 1, end to end
+    {
+        using var f = new EngineFixture(T0);
+        f.Quote("BTC/EUR", 100m);
+        var r1 = Make(f, EntryOnce);
+        await r1.Runner.StartupAsync(default);
+        Assert.True(await r1.Runner.RunGuardedAsync("crypto", r1.Runner.CryptoOnceAsync, default));
+        var entry = Assert.Single(f.Ex.Placed);
+        // crash (no clean shutdown); while the engine is down the exchange fills the entry
+        f.Clock.Set(T0.AddMinutes(5)); f.Ex.Fill(entry.ClientOrderId, price: 100.1m);
+        f.Clock.Set(T0.AddDays(1)); f.Quote("BTC/EUR", 101m);                                             // the next daily candle: the strategy runs again
+        var r2 = Make(f, EntryOnce);
+        await r2.Runner.StartupAsync(default);
+        Assert.Equal(entry.Quantity, f.Repo.Positions.Get("BTC/EUR", isPaper: true)!.Quantity);          // applied at startup, before any cycle
+        Assert.Single(f.Repo.Journal.Query(kind: "fill"));
+        Assert.Contains("\"previousClean\":false", f.Repo.Journal.Query(kind: "restart")[0].DataJson);
+        await r2.Hub.FlushAsync(default);
+        Assert.Equal("Bot riavviato alle 10:00, causa: arresto imprevisto (crash, blackout o riavvio forzato)", Assert.Single(r2.Sent.Texts));
+        Assert.True(await r2.Runner.RunGuardedAsync("crypto", r2.Runner.CryptoOnceAsync, default));
+        Assert.Single(f.Ex.Placed);                                                                       // no second entry
+    }
+    [Fact] public async Task StocksLoop_WhileStopped_ReviewAlertStillRaised_NoSuggestion()                // ruling P60
+    {
+        using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 8, 30, 0, TimeSpan.Zero));        // Tue 09:30 Rome: Milan open
+        f.Repo.StockPositions.Upsert(StockSamples.Pos("ENI.MI", 100m, 10m, managed: true));
+        f.StockQuote("ENI.MI", 8.00m, 8.00m, 8.00m);                                                      // −20 %
+        var advisor = f.Advisor(_ => new ScriptedStrategy((s, p) => new Signal(SignalAction.Sell, "ENI.MI", 1m, 0m, OrderPurpose.StopExit, "uscita")));
+        var rig = Make(f, advisor: advisor);
+        f.State.Running = false; f.State.Save(f.Repo);                                                    // STOP
+        await rig.Runner.StocksOnceAsync(default);
+        f.Clock.Advance(TimeSpan.FromMinutes(1)); f.StockQuote("ENI.MI", 7.90m, 7.90m, 7.90m);
+        await rig.Runner.StocksOnceAsync(default);
+        Assert.Single(f.Repo.Journal.Query(kind: "alert"), a => a.Message.Contains("-20%"));
+        Assert.Empty(f.Repo.Suggestions.List());
+        f.State.Running = true; f.State.Save(f.Repo);                                                     // Avvia: suggestions again
+        await rig.Runner.StocksOnceAsync(default);
+        Assert.Equal(OrderSide.Sell, Assert.Single(f.Repo.Suggestions.List()).Side);
+    }
+    [Fact] public async Task StocksLoop_OnlyWhileAVenueIsInContinuousTrading()
+    {
+        using var f = new EngineFixture(new DateTimeOffset(2026, 12, 5, 10, 0, 0, TimeSpan.Zero));        // Saturday
+        f.StockQuote("ENI.MI", 14m, 14m, 14m);
+        var rig = Make(f, advisor: f.Advisor(_ => new ScriptedStrategy((s, p) => new Signal(SignalAction.Buy, "ENI.MI", 0m, 300m, OrderPurpose.Entry, "x"))));
+        await rig.Runner.StocksOnceAsync(default);
+        Assert.Equal(0, f.StockData.DailyCalls);
+        Assert.Empty(f.Repo.Suggestions.List());
+    }
+    [Fact] public async Task DailyLoop_BackupAfter0330_SummaryOnceAt2100Rome()
+    {
+        using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 2, 0, 0, TimeSpan.Zero));         // 03:00 Rome
+        var calls = 0;
+        var rig = Make(f, backup: () => ++calls == 1 ? @"C:\bm\data\backups\botmercati-20261201.db" : null);
+        await rig.Runner.DailyOnceAsync(default);
+        Assert.Equal(0, calls);                                                                           // before 03:30
+        f.Clock.Set(new DateTimeOffset(2026, 12, 1, 2, 31, 0, TimeSpan.Zero));
+        await rig.Runner.DailyOnceAsync(default); await rig.Runner.DailyOnceAsync(default);
+        Assert.Equal(2, calls);                                                                           // RunIfDue decides; null = already done
+        var config = Assert.Single(f.Repo.Journal.Query(kind: "config"));
+        Assert.Contains("botmercati-20261201.db", config.Message); Assert.DoesNotContain(@"C:\bm", config.Message);
+        f.Clock.Set(new DateTimeOffset(2026, 12, 1, 19, 59, 0, TimeSpan.Zero));
+        await rig.Runner.DailyOnceAsync(default); await rig.Hub.FlushAsync(default);
+        Assert.Empty(rig.Sent.Texts);
+        f.Clock.Set(new DateTimeOffset(2026, 12, 1, 20, 0, 0, TimeSpan.Zero));
+        await rig.Runner.DailyOnceAsync(default); await rig.Hub.FlushAsync(default);
+        f.Clock.Advance(TimeSpan.FromMinutes(11));                                                        // past the hub's 10-minute dedupe
+        await rig.Runner.DailyOnceAsync(default); await rig.Hub.FlushAsync(default);
+        var summary = Assert.Single(rig.Sent.Texts);
+        Assert.Equal("2026-12-01", f.Repo.Kv.Get("job.summary.last"));
+        Assert.Equal(
+            "Riepilogo del giorno 01/12/2026\nModalità: SIMULAZIONE · Bot: attivo · Blocco: no\nCrypto: patrimonio 10.000,00 € (oggi +0,00 €)\n" +
+            "Ordini azioni in attesa: 0\nTasse stimate 2026: 0,00 € (Stima, da verificare con un commercialista.)", summary);
+    }
+    [Fact] public async Task DailyLoop_FailingBackup_DoesNotBlockTheSummary()
+    {
+        using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 20, 0, 0, TimeSpan.Zero));        // 21:00 Rome
+        var rig = Make(f, backup: () => throw new IOException("disco pieno"));
+        Assert.False(await rig.Runner.RunGuardedAsync("daily", rig.Runner.DailyOnceAsync, default));
+        Assert.Contains("Errore nel ciclo daily: disco pieno", Assert.Single(f.Repo.Journal.Query(kind: "alert")).Message);
+        await rig.Hub.FlushAsync(default);
+        Assert.StartsWith("Riepilogo del giorno 01/12/2026", Assert.Single(rig.Sent.Texts));
+    }
+    [Fact] public async Task QuotesLoop_RefreshesThenPublishesStatus()
+    {
+        using var f = new EngineFixture(T0);
+        var refreshed = 0;
+        var rig = Make(f, refresh: _ => { refreshed++; return Task.CompletedTask; });
+        await rig.Runner.QuotesOnceAsync(default);
+        Assert.Equal(1, refreshed);
+        Assert.Equal(("status", (object)"stato"), Assert.Single(rig.Published));
+    }
+    [Fact] public async Task HostedRunner_LoopsEndOnShutdown_MarksCleanShutdown()                         // carry-over 7
+    {
+        using var f = new EngineFixture(T0);
+        var polls = 0;
+        var rig = Make(f, poll: async ct => { Interlocked.Increment(ref polls); await Task.Delay(Timeout.Infinite, ct); });   // a long poll ended only by the host
+        await rig.Runner.StartAsync(default);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (Volatile.Read(ref polls) == 0 && sw.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
+        Assert.Equal(1, Volatile.Read(ref polls));                                                        // one Telegram poll loop
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await rig.Runner.StopAsync(timeout.Token);
+        Assert.True(rig.Runner.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.Equal("1", f.Repo.Kv.Get("clean_shutdown"));
+        var last = f.Repo.Journal.Query(kind: "restart")[0];
+        Assert.Equal(("Motore arrestato regolarmente", "{\"clean\":true}"), (last.Message, last.DataJson));
+        Assert.Contains("Bot avviato alle 10:00", rig.Sent.Texts);                                         // the hub ran inside the runner
+    }
+    [Fact] public async Task MarketRefresher_MissingStockFetchedOutsideSession_PositionsFed_ErrorText()   // ruling P59, carry-over 4
+    {
+        using var f = new EngineFixture(new DateTimeOffset(2026, 12, 5, 10, 0, 0, TimeSpan.Zero));        // Saturday: every stock venue closed
+        f.Quote("BTC/EUR", 100m); f.Quote("ETH/EUR", 50m);
+        f.SeedPosition(new PositionState("ETH/EUR", 1m, 40m, 50m, 0m, 0, "manual", true));
+        f.Repo.StockPositions.Upsert(StockSamples.Pos("AAPL", 3m, 150m, managed: false));
+        f.StockData.SetQuote(new Quote("ENI.MI", 14m, 14.02m, 14.01m, f.Clock.UtcNow));
+        var r = new MarketRefresher(_ => f.Ex, f.State, f.StockData, _ => Task.FromResult<FearGreedReading?>(null), _ => Task.FromResult(true), f.Hub, () => f.Config, f.Clock,
+            f.Repo, s => s == "AAPL" ? "HTTP 429" : null);
+        await r.RefreshAsync(default);
+        Assert.Equal(14.01m, f.Hub.GetQuote("ENI.MI").Value!.Last);                                       // no "—" until Monday
+        Assert.Equal(50m, f.Hub.GetQuote("ETH/EUR").Value!.Last);                                         // crypto positions too
+        var aapl = f.Hub.GetQuote("AAPL");
+        Assert.Null(aapl.Value); Assert.Equal("HTTP 429", aapl.Error);                                    // the monitored holding is fed, with a real reason
+        f.StockData.SetQuote(new Quote("ENI.MI", 1m, 1m, 1m, f.Clock.UtcNow)); f.StockData.SetQuote(new Quote("AAPL", 151m, 151m, 151m, f.Clock.UtcNow));
+        f.Clock.Advance(TimeSpan.FromSeconds(20)); await r.RefreshAsync(default);
+        Assert.Null(f.Hub.GetQuote("AAPL").Value);                                                        // at most once per 60 s
+        f.Clock.Advance(TimeSpan.FromSeconds(40)); await r.RefreshAsync(default);
+        Assert.Equal(151m, f.Hub.GetQuote("AAPL").Value!.Last);
+        Assert.Equal(14.01m, f.Hub.GetQuote("ENI.MI").Value!.Last);                                       // has a value and the market is closed
+    }
+    [Fact] public async Task ServiceSetup_BuildsRunnerFromContainer_WithoutHostingIt()
+    {
+        await using var h = await EngineTestHost.StartAsync();
+        var sp = h.App.Services;
+        Assert.DoesNotContain(sp.GetServices<IHostedService>(), s => s is BotRunner);                    // only Program.Main hosts the loops
+        var deps = sp.GetRequiredService<BotRunnerDeps>();
+        Assert.Same(sp.GetRequiredService<CryptoBot>(), deps.Crypto);
+        Assert.Same(sp.GetRequiredService<NotificationHub>(), deps.Notify);
+        Assert.Same(sp.GetRequiredService<LiveGate>(), deps.Gate);
+        Assert.Empty(deps.StartupWarnings);
+        Assert.NotNull(sp.GetRequiredService<MarketRefresher>());
+        Assert.NotNull(ActivatorUtilities.CreateInstance<BotRunner>(sp));
+    }
+    [Fact] public async Task EngineHost_HostsTheRunnerLikeProgram_StartupLoopsAndGracefulStop()            // carry-overs 6 and 7; every source faked
+    {
+        var clock = new FakeClock(T0);
+        var ex = new FakeExchange(clock, isPaper: true); ex.SetQuote("BTC/EUR", 99.9m, 100.1m, 100m);
+        var fng = new FakeHttpHandler(_ => FakeHttpHandler.Text("{\"data\":[{\"value\":\"30\",\"value_classification\":\"Fear\",\"timestamp\":\"1764579600\"}]}"));
+        await using var h = await EngineTestHost.StartAsync(c => { c.Crypto.Watchlist = ["BTC/EUR"]; c.Stocks.Watchlist = []; }, b =>
+        {
+            b.Services.AddSingleton<IClock>(clock);
+            b.Services.AddSingleton<Func<BotMode, ICryptoExchange>>(_ => _ => ex);
+            b.Services.AddSingleton<IStockData>(new ScriptedStockData());
+            b.Services.AddSingleton<IFxRates>(new FixedFxRates());
+            b.Services.AddSingleton(new FearGreedClient(new HttpClient(fng)));
+            b.Services.AddHostedService<BotRunner>();                                                      // as Program.Main does
+            b.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(15));
+        });
+        var sp = h.App.Services;
+        var repo = sp.GetRequiredService<Repositories>(); var hub = sp.GetRequiredService<MarketDataHub>();
+        Assert.Single(sp.GetServices<IHostedService>(), s => s is BotRunner);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while ((hub.GetQuote("BTC/EUR").Value is null || hub.FearGreed.AsOf is null) && sw.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
+        Assert.Equal(100m, hub.GetQuote("BTC/EUR").Value!.Last);                                         // the quotes loop runs
+        Assert.Equal(30, hub.FearGreed.Value);
+        Assert.True(sp.GetRequiredService<Reconciler>().Reconciled);                                     // startup reconciled before the loops
+        Assert.Equal(("Primo avvio del motore", "0"), (repo.Journal.Query(kind: "restart")[0].Message, repo.Kv.Get("clean_shutdown")));
+        Assert.All(fng.Requests, r => Assert.Equal("api.alternative.me", r.RequestUri!.Host));
+
+        await h.App.StopAsync();                                                                           // graceful: Ctrl+C, StopApplication
+        Assert.Equal("1", repo.Kv.Get("clean_shutdown"));
+        Assert.Equal("Motore arrestato regolarmente", repo.Journal.Query(kind: "restart")[0].Message);
+    }
+}

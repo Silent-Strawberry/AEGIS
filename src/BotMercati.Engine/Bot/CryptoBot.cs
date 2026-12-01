@@ -619,6 +619,17 @@ public sealed class CryptoBot
         finally { _gate.Release(); }
     }
 
+    /// <summary>
+    /// The startup reconcile (Task 22, carry-over 1) under the cycle gate: it never interleaves with a cycle or an API edit.
+    /// A failure propagates; the next cycle reconciles again before it places anything.
+    /// </summary>
+    public async Task<ReconcileReport> ReconcileAsync(CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try { return await _reconciler.ReconcileAsync(ct).ConfigureAwait(false); }
+        finally { _gate.Release(); }
+    }
+
     public void Start(string source)
     {
         _state.Running = true;

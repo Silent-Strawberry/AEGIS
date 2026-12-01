@@ -689,8 +689,7 @@ public partial class ApiRulingsTests
 
         await Expect(c.Send(Post, "/api/bot/start"), 200);
         c.S<Journal>().Write("alert", "Prova di avviso");
-        c.S<MarketDataHub>().UpdateQuote(MarketKind.Crypto, "BTC/EUR", new Quote("BTC/EUR", 99m, 101m, 100m, T0), null);
-        sse.Publish("quote", c.S<ApiViews>().BuildQuoteDto("BTC/EUR", c.S<MarketDataHub>().GetQuote("BTC/EUR"), withSpark: false));
+        c.S<MarketDataHub>().UpdateQuote(MarketKind.Crypto, "BTC/EUR", new Quote("BTC/EUR", 99m, 101m, 100m, T0), null);   // Task 22 (P46): the hub's QuoteChanged publishes it
 
         var frames = new List<(string Event, string Data)>();
         var pinged = false;

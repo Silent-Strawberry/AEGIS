@@ -704,3 +704,46 @@ Done: the API's `JsonStringEnumConverter` has `allowIntegerValues: false` (plus 
 Plan: `FakeExchange` (Task 16) and `ScriptedStockData` (Task 19) returned at once.
 Reality: the I1/I3 race tests need a cycle paused inside its candle fetch.
 Done: `FakeExchange.BeforeAsync` (awaited at the start of `GetDailyCandlesAsync` and `GetBalancesAsync` with the method name) and `ScriptedStockData.BeforeDaily`; both null by default, so existing tests are unchanged.
+
+## Task 22 — the stocks loop pauses only suggestions on STOP (ruling P60)
+Plan: the `stocks` loop ran `StockAdvisor.RunAsync` whenever Borsa Italiana or NYSE was in continuous trading, whatever STOP said.
+Reality: spec 9.5: after STOP every surface says "fermo", so new stock suggestions must stop too; spec 4 forbids silent failures, so the −20 %/−35 % review alerts of monitored holdings must not.
+Done: the loop calls `Stocks.RunAsync(ct, suggestionsEnabled: State.Running)`. While stopped there are no new suggestions and no expiries; review alerts and the candle cache keep running. Pinned by `StocksLoop_WhileStopped_ReviewAlertStillRaised_NoSuggestion`.
+
+## Task 22 — stock quotes fetched once even outside the session (ruling P59)
+Plan: `MarketRefresher` fetched a stock quote only while its venue was not `Closed`.
+Reality: with a fresh data folder, or after an evening or weekend restart, ENI.MI showed `—` until the next open.
+Done: a symbol without a hub value is fetched whatever the phase; a symbol with a value keeps the in-session-only rule. Both stay at most once per 60 s per symbol. Pinned by `MarketRefresher_MissingStockFetchedOutsideSession_PositionsFed_ErrorText`.
+
+## Task 22 — the SSE quote payload is the HUD QuoteDto (ruling P46)
+Plan: "`hub.QuoteChanged` → SSE `quote`" with the raw `DataPoint<Quote>`.
+Reality: the UI reads `symbol` and `last` from the payload, which `DataPoint` does not have.
+Done: `MapBotMercatiApi` wires `hub.QuoteChanged` once: `sse.Publish("quote", views.BuildQuoteDto(symbol, point, withSpark: false))`. The handler is skipped while no UI is connected and swallows (and logs) its own errors, because the hub rethrows a subscriber's exception to the caller and a crypto cycle must never fail over the UI. Task 21's `Stream_FramesUseHttpJson_PingsAndEndsOnShutdown` used to publish the quote by hand. It now relies on the wiring, and its `Single` quote frame also proves there is no double-wiring.
+
+## Task 22 — the startup reconcile runs under the crypto cycle gate (carry-over 1)
+Plan: `StartupAsync` called `Reconciler.ReconcileAsync` directly.
+Reality: Kestrel serves the API while the runner starts, so an API edit (`EditBetweenCyclesAsync`) could interleave with the reconcile.
+Done: new `CryptoBot.ReconcileAsync(CancellationToken)` runs the reconcile under the cycle gate, and `StartupAsync` calls it. On failure it journals the alert `"Riconciliazione non riuscita: {msg}. Nessun nuovo ordine finché non riesce."`; every cycle then reconciles before it places anything. Pinned by `Startup_ReconcilesInsideTheCycleGate`.
+
+## Task 22 — MarketRefresher feeds positions and keeps the stock error (carry-over 4)
+Plan: the contract constructor has no repository and no error source, so only watchlists were fed. `FallbackStockData` drops Yahoo's reason.
+Reality: the advisor's review alerts and the HUD read `hub.GetQuote(symbol)` for every holding, so a monitored holding outside the watchlist got no quote and no alert. A failed stock fetch had no meaningful error.
+Done: two optional trailing constructor parameters. With `Repositories? repo`, the refresher feeds the current account's crypto positions and every stock position, using the same spellings as the CryptoBot (Ordinal) and as the advisor and HUD (trimmed, first spelling wins). With `Func<string, string?>? stockError`, `ServiceSetup` passes `YahooStockData.LastError`, and the fallback text is `"quotazione non disponibile"`. The brief's eight-argument call is unchanged.
+
+## Task 22 — details the brief left open
+Plan: the brief left some details open, or stated them less precisely than the code needed.
+Reality and Done:
+- ECB: a failed refresh after 16:30 is retried hourly, not every 20 s.
+- Fear & Greed: a failure records `"indice Fear & Greed non disponibile"` and is retried the next hour.
+- Daily loop: the backup and the 21:00 summary run independently, so a failing backup never holds back the summary. The first failure is rethrown, which gives one alert per streak.
+- The kv key `job.summary.last` is written before the summary is queued, so a summary is never sent twice.
+- The backup's journal `config` entry names only the file (`Backup giornaliero del database: botmercati-yyyyMMdd.db`).
+- Daily summary: invalid opening losses show `—` in the tax line (the HUD names the problem) instead of failing the summary every day.
+- `BotRunner.StopAsync` marks the clean shutdown unless the runner itself crashed (`ExecuteTask.IsFaulted`), so a crash is never reported as regular.
+- `ExecuteAsync` yields first, so the host and Kestrel start without waiting for the reconcile.
+- The ECB refresh runs only when the registered `IFxRates` is `EcbFx`, so test overrides never reach the network.
+- SelfTest: `Program` passes `options.Port`, so `--port` is honoured.
+- SelfTest clock check: the exchange time is compared with the middle of the call, which removes the network latency bias.
+- SelfTest exchange-time check: it has the same 10 s timeout as the sources.
+- SelfTest requests carry the engine's User-Agent.
+- SelfTest: a failed exchange-time check prints its reason in brackets.

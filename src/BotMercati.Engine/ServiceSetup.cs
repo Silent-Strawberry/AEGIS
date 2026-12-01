@@ -160,6 +160,31 @@ public static class ServiceSetup
         services.AddSingleton(sp => new ApiViews(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<MarketDataHub>(),
             sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetRequiredService<IFxRates>()));
         services.AddSingleton<IAutostartProbe>(_ => new WindowsAutostartProbe());
+
+        // Task 22: the 24/7 runner's pieces. Program.Main alone hosts BotRunner, so EngineTestHost never starts the loops.
+        services.AddSingleton(sp =>
+        {
+            var fx = sp.GetRequiredService<IFxRates>();
+            var fearGreed = sp.GetRequiredService<FearGreedClient>();
+            var yahoo = sp.GetService<YahooStockData>();
+            return new MarketRefresher(sp.GetRequiredService<Func<BotMode, ICryptoExchange>>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<IStockData>(),
+                fearGreed.GetAsync, ct => fx is EcbFx ecb ? ecb.RefreshAsync(ct) : Task.FromResult(true),   // only the ECB client has rates to refresh
+                sp.GetRequiredService<MarketDataHub>(), sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<IClock>(),
+                sp.GetRequiredService<Repositories>(), symbol => yahoo?.LastError(symbol));
+        });
+        services.AddSingleton(sp =>
+        {
+            var refresher = sp.GetRequiredService<MarketRefresher>();
+            var telegram = sp.GetRequiredService<TelegramNotifier>();                 // ruling P52: the one notifier and its 40 s client
+            var backup = sp.GetRequiredService<Backup>();
+            var sse = sp.GetRequiredService<SseHub>();
+            var views = sp.GetRequiredService<ApiViews>();
+            var warnings = new[] { sp.GetRequiredService<ConfigStore>().LoadWarning, sp.GetRequiredService<SecretStore>().LoadWarning }.OfType<string>().ToList();
+            return new BotRunnerDeps(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<Journal>(), sp.GetRequiredService<BotState>(),
+                sp.GetRequiredService<Reconciler>(), sp.GetRequiredService<CryptoBot>(), sp.GetRequiredService<StockAdvisor>(), sp.GetRequiredService<LiveGate>(),
+                sp.GetRequiredService<NotificationHub>(), sp.GetRequiredService<IClock>(), refresher.RefreshAsync, telegram.PollOnceAsync, backup.RunIfDue,
+                sse.Publish, () => views.Status(), warnings);
+        });
         return services;
     }
 
@@ -212,7 +237,18 @@ public static class ServiceSetup
             notify.NotifySuggestion(s);
         };
         notify.AttachJournal(journal, () => state.Mode);
-        journal.AttachMarketAlerts(sp.GetRequiredService<MarketDataHub>());
+        var hub = sp.GetRequiredService<MarketDataHub>();
+        journal.AttachMarketAlerts(hub);
+        // ruling P46: the SSE quote is the HUD QuoteDto without spark, never the raw DataPoint. Guarded: the hub rethrows a
+        // subscriber's exception to the caller, and a crypto cycle must never fail because the UI could not be told.
+        var views = sp.GetRequiredService<ApiViews>();
+        var sseLog = sp.GetRequiredService<ILoggerFactory>().CreateLogger("BotMercati.Engine.Api.Sse");
+        hub.QuoteChanged += (symbol, point) =>
+        {
+            if (sse.ClientCount == 0) return;                                 // no UI open: skip the candle read
+            try { sse.Publish("quote", views.BuildQuoteDto(symbol, point, withSpark: false)); }
+            catch (Exception e) { sseLog.LogWarning("Quotazione {Symbol} non inviata all'interfaccia: {Message}", symbol, e.Message); }
+        };
 
         app.MapGet("/api/stream", (HttpContext ctx) => sse.HandleAsync(ctx));   // a raw RequestDelegate: no filter around the long-lived stream
 
