@@ -1,0 +1,8 @@
+{"ok":true,"result":[
+ {"update_id":100,"message":{"message_id":1,"chat":{"id":42,"type":"private"},"date":1764579600,"text":"/stato"}},
+ {"update_id":101,"message":{"message_id":2,"chat":{"id":999,"type":"private"},"date":1764579601,"text":"/stop"}},
+ {"update_id":102,"message":{"message_id":3,"chat":{"id":42,"type":"private"},"date":1764579602,"text":"/stop"}},
+ {"update_id":103,"message":{"message_id":4,"chat":{"id":42,"type":"private"},"date":1764579603,"text":"/attiva"}},
+ {"update_id":104,"callback_query":{"id":"cb1","from":{"id":42},"message":{"message_id":5,"chat":{"id":42,"type":"private"}},"data":"exec:7"}},
+ {"update_id":105,"callback_query":{"id":"cb2","from":{"id":42},"message":{"message_id":6,"chat":{"id":42,"type":"private"}},"data":"ign:8"}}
+]}
