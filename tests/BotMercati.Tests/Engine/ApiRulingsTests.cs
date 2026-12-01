@@ -356,7 +356,7 @@ public partial class ApiRulingsTests
         Assert.Equal((JsonValueKind.Null, JsonValueKind.Null, true), (fg.GetProperty("value").ValueKind, fg.GetProperty("label").ValueKind, fg.GetProperty("stale").GetBoolean()));
 
         var alerts = hud.GetProperty("alerts").EnumerateArray().ToDictionary(a => a.GetProperty("id").GetString()!);
-        Assert.Equal("1 ordini azioni da confermare", alerts["pending-suggestions"].GetProperty("text").GetString());
+        Assert.Equal("1 ordine azioni da confermare", alerts["pending-suggestions"].GetProperty("text").GetString());   // final review M24 (controller ruling)
         Assert.Equal(("warn", "minusvalenze 2022 scadono il 31/12"), (alerts["losses-expiring"].GetProperty("level").GetString(), alerts["losses-expiring"].GetProperty("text").GetString()));
         Assert.Equal("info", alerts["year-end"].GetProperty("level").GetString());
         Assert.Contains("crypto 31/12 entro le 23:00 UTC (mezzanotte a Roma)", alerts["year-end"].GetProperty("text").GetString());

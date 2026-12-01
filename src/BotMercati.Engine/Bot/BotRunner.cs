@@ -428,7 +428,12 @@ public sealed class BotRunner : BackgroundService
                 _d.Notify.Enqueue(text);
             }
         }
-        catch (Exception e) { first ??= e; }
+        catch (Exception e)
+        {
+            // final review: the backup's failure is the one thrown (and alerted); a summary failing in the same cycle is logged, not lost
+            if (first is null) first = e;
+            else _log.LogWarning(e, "Riepilogo giornaliero non inviato");
+        }
         if (first is not null) ExceptionDispatchInfo.Capture(first).Throw();
         return Task.CompletedTask;
     }

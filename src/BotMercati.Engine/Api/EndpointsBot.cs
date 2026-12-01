@@ -137,7 +137,7 @@ internal static class EndpointsBot
     {
         var alerts = new List<AlertDto>();
         var pending = repo.Suggestions.List(SuggestionState.Pending, 1000).Count;
-        if (pending > 0) alerts.Add(new AlertDto("pending-suggestions", "warn", $"{pending} ordini azioni da confermare", "#/azioni"));
+        if (pending > 0) alerts.Add(new AlertDto("pending-suggestions", "warn", pending == 1 ? "1 ordine azioni da confermare" : $"{pending} ordini azioni da confermare", "#/azioni"));   // final review M24
 
         if (state.Halted)
             alerts.Add(new AlertDto("halted", "danger",

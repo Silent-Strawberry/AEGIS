@@ -1319,7 +1319,7 @@ Reality and Done:
 - M21: a STOP that times out reads the status; with the bot stopped the toast says "Bot fermato; annullamento degli ordini in corso" instead of "STOP non inviato".
 - M22: positions carry `stale` and `asOf` from the quote and stale rows are dimmed; in Azioni only pending suggestions are dimmed when their data is old.
 - M23: prices below 1 show 4 significant digits, up to 8 decimals (0,00001234 €).
-- M24: not done. The singular "1 ordine azioni da confermare" would change the pinned assertion in `ApiRulingsTests` ("1 ordini azioni da confermare"), which is not on the fix list's list of pinned tests that may change. The one-line change is ready once that test may be updated.
+- M24: done separately, see "Final review — M24 wording".
 - M25: the SSE reconnect also refreshes the status.
 Tests: `tests/ui/format.test.mjs` (M23), `tests/ui/api.test.mjs` (M21 `stopFailureText`), `ApiFinalReviewTests.Positions_StaleAndAsOf_FromTheQuote` (M22).
 
@@ -1333,3 +1333,15 @@ Reality and Done:
 - M30: uninstall.ps1's "Scrivi SI" text warns that in REALE the open positions and emergency stops stay on the exchange unwatched. The BOM is kept; both scripts still print exactly 7 `WhatIf:` lines (run with `-WhatIf` only).
 - M31: DeliveryFilesTests pins the repetition, the 30 s delay, priority 5, the read/execute ACE, the task path, and the order Stop-Process → Disable-ScheduledTask → /api/engine/shutdown inside Stop-BotMercati in both scripts.
 Tests: `ShutdownRetryTests` (3), `WindowFallbackTests`, `DeliveryFilesTests.Scripts_FinalReviewPins`.
+
+## Final review — M24 wording (pinned assertion updated by controller ruling)
+Plan: the HUD alert read "{n} ordini azioni da confermare" for every n.
+Reality: with one pending order it read "1 ordini azioni da confermare".
+Done: `EndpointsBot` writes "1 ordine azioni da confermare" for one and keeps "{n} ordini azioni da confermare" otherwise. The pinned assertion in `ApiRulingsTests.Hud_SparkChangeAlertsFearGreed_AndStockTotalsNullWithoutAValue` now expects the singular; this pinned-test change was approved by the controller.
+Test: `ApiRulingsTests.Hud_SparkChangeAlertsFearGreed_AndStockTotalsNullWithoutAValue`.
+
+## Final review — daily loop: a summary failure behind a failing backup is logged
+Plan: `DailyOnceAsync` runs the backup and the summary independently and rethrows the first failure, which RunGuardedAsync alerts.
+Reality: when both failed in the same cycle, the summary's exception was dropped without a trace (`first ??= e`). This came up while investigating `BotRunnerTests.DailyLoop_FailingBackup_DoesNotBlockTheSummary`, which failed once in a full run and never again in 30 runs alone and 16 full runs. That test is single-threaded on a fake clock, with no delays or waits. The only things that could fail without a message are the two errors the runner keeps running past: the alert's journal write and a summary failure behind the failing backup.
+Done: the second failure is logged as a warning, "Riepilogo giornaliero non inviato", with its exception; the backup's failure is still the one thrown and alerted. The test now captures the runner's log and first asserts that the only line is the expected backup warning, so a recurrence names its cause. No retry and no longer wait were added.
+Tests: `BotRunnerTests.DailyLoop_BackupAndSummaryBothFail_SummaryFailureLogged` (red before the change); `DailyLoop_FailingBackup_DoesNotBlockTheSummary` gained the log assertion, and its existing assertions are unchanged.

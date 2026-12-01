@@ -10,6 +10,7 @@ using BotMercati.Engine.Notify;
 using BotMercati.Tests.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -96,7 +97,7 @@ public class BotRunnerTests
     /// <summary>Like <see cref="Build"/>, with the pieces a test needs to replace. Each call is an engine restart on the same database.</summary>
     static Rig Make(EngineFixture f, Func<string, IStrategy>? crypto = null, StockAdvisor? advisor = null, Func<string?>? backup = null,
         Func<CancellationToken, Task>? refresh = null, Func<CancellationToken, Task>? poll = null, IReadOnlyList<string>? warnings = null,
-        Action<string, object>? publish = null, IHostApplicationLifetime? lifetime = null)
+        Action<string, object>? publish = null, IHostApplicationLifetime? lifetime = null, ILogger<BotRunner>? log = null)
     {
         var bot = f.NewBot(crypto ?? (_ => new ScriptedStrategy((s, p) => NoSignal(s))));
         var sent = new ListNotifier(); var hub = new NotificationHub([sent], f.Clock);
@@ -104,7 +105,21 @@ public class BotRunnerTests
         var deps = new BotRunnerDeps(f.Repo, f.Journal, f.State, f.Reconciler!, bot, advisor ?? f.Advisor(), new LiveGate(f.Repo, f.Journal, f.State, () => f.Config, f.Clock),
             hub, f.Clock, refresh ?? (_ => Task.CompletedTask), poll ?? (_ => Task.CompletedTask), backup ?? (() => null),
             publish ?? ((e, d) => { lock (published) published.Add((e, d)); }), () => "stato", warnings ?? []);
-        return new Rig(new BotRunner(deps, NullLogger<BotRunner>.Instance, lifetime), bot, sent, hub, published);
+        return new Rig(new BotRunner(deps, log ?? NullLogger<BotRunner>.Instance, lifetime), bot, sent, hub, published);
+    }
+
+    /// <summary>The runner's log lines, "Level: message (ExceptionType: message)": the failures its catch blocks keep running past.</summary>
+    sealed class ListLogger : ILogger<BotRunner>
+    {
+        readonly List<string> _lines = new();
+        public IReadOnlyList<string> Lines { get { lock (_lines) return _lines.ToList(); } }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            var line = $"{logLevel}: {formatter(state, exception)}" + (exception is null ? "" : $" ({exception.GetType().Name}: {exception.Message})");
+            lock (_lines) _lines.Add(line);
+        }
     }
 
     /// <summary>A host lifetime the test drives: <c>ApplicationStarted</c> fires only on <see cref="SignalStarted"/>.</summary>
@@ -424,11 +439,28 @@ public class BotRunnerTests
     [Fact] public async Task DailyLoop_FailingBackup_DoesNotBlockTheSummary()
     {
         using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 20, 0, 0, TimeSpan.Zero));        // 21:00 Rome
-        var rig = Make(f, backup: () => throw new IOException("disco pieno"));
+        var log = new ListLogger();
+        var rig = Make(f, backup: () => throw new IOException("disco pieno"), log: log);
         Assert.False(await rig.Runner.RunGuardedAsync("daily", rig.Runner.DailyOnceAsync, default));
+        // final review: this test failed once in a full run with no message kept. The runner keeps running past a failed alert write
+        // and past a summary failure behind the failing backup; those are logged, so a recurrence names its cause here.
+        Assert.Equal(["Warning: Errore nel ciclo daily (IOException: disco pieno)"], log.Lines);
         Assert.Contains("Errore nel ciclo attività giornaliere: disco pieno", Assert.Single(f.Repo.Journal.Query(kind: "alert")).Message);
         await rig.Hub.FlushAsync(default);
         Assert.StartsWith("Riepilogo del giorno 01/12/2026", Assert.Single(rig.Sent.Texts));
+    }
+    [Fact] public async Task DailyLoop_BackupAndSummaryBothFail_SummaryFailureLogged()                  // final review: no silent second failure
+    {
+        using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 20, 0, 0, TimeSpan.Zero));        // 21:00 Rome
+        var log = new ListLogger();
+        var rig = Make(f, backup: () => throw new IOException("disco pieno"), log: log);
+        using (f.FailWrites("kv"))
+            Assert.False(await rig.Runner.RunGuardedAsync("daily", rig.Runner.DailyOnceAsync, default));
+        Assert.Contains("Errore nel ciclo attività giornaliere: disco pieno", Assert.Single(f.Repo.Journal.Query(kind: "alert")).Message);   // the backup is the alert
+        Assert.Contains(log.Lines, l => l.StartsWith("Warning: Riepilogo giornaliero non inviato (SqliteException:", StringComparison.Ordinal));
+        await rig.Hub.FlushAsync(default);
+        Assert.Empty(rig.Sent.Texts);                                                                     // not marked as sent: the next cycle tries again
+        Assert.Null(f.Repo.Kv.Get("job.summary.last"));
     }
     [Fact] public async Task QuotesLoop_RefreshesThenPublishesStatus()
     {
