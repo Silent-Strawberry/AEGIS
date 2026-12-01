@@ -77,6 +77,13 @@ export function lossesFromForm(rows, currentYear) {
 // ---------------- security and autostart texts ----------------
 const AUTOSTART = { notRegistered: 'non registrata', disabled: 'disattivata', ready: 'pronta', running: 'in esecuzione', unknown: 'sconosciuto' };
 export const AUTOSTART_STATES = token => (Object.hasOwn(AUTOSTART, token) ? AUTOSTART[token] : AUTOSTART.unknown);
+// final review F27: success, running, queued, stopped by the user: not a failure
+const RUN_OK = new Set(['0x0', '0x41301', '0x41325', '0x41306']);
+/** The failed last run of the scheduled task, or '' (0x8007052E: the stored Windows password no longer works). */
+export function lastRunFailure(result) {
+  if (!result || RUN_OK.has(result)) return '';
+  return `Ultimo avvio dell'attività non riuscito (codice ${result})${result === '0x8007052E' ? ': password di Windows cambiata? Riesegui install.ps1.' : '.'}`;
+}
 export function securityError(e) {
   if (e?.code === 'wrong_password') return 'Password attuale errata.';
   if (e?.code === 'password_too_short') return 'Almeno 8 caratteri.';
@@ -297,6 +304,7 @@ export async function mount(root, { signal } = {}) {
     h('div', null, `Attività pianificata "BotMercati Engine": ${a.taskRegistered ? 'registrata' : 'non registrata'} `,
       h('span', { class: a.taskRegistered ? 'gain' : 'loss', text: mark(a.taskRegistered) }),
       ` · stato ${AUTOSTART_STATES(a.taskState)} · ultimo avvio ${dateTime(a.lastRunAt)}`),
+    lastRunFailure(a.lastResult) ? h('div', { class: 'loss', text: lastRunFailure(a.lastResult) }) : null,
     h('div', null, `Finestra all'accesso: ${a.desktopAtLogon ? 'sì' : 'no'}`),
     h('div', { class: 'hint', text: 'Si configura con install.ps1.' }),
   ], { signal });

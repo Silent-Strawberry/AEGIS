@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RISK_DEFAULTS, riskToForm, formToRisk, lossesFromForm, AUTOSTART_STATES, securityError, splitExpiredLosses, EXPIRED_LOSS, backupFolderOf, addressText }
+import { RISK_DEFAULTS, riskToForm, formToRisk, lossesFromForm, AUTOSTART_STATES, securityError, splitExpiredLosses, EXPIRED_LOSS, backupFolderOf, addressText, lastRunFailure }
   from '../../src/BotMercati.Engine/wwwroot/views/impostazioni.js';
 import { journalQuery, hasMore, dataLines } from '../../src/BotMercati.Engine/wwwroot/views/diario.js';
 import { splitIndexOf, marketOf, addYears, backtestDateErrors, paperEurBalance } from '../../src/BotMercati.Engine/wwwroot/views/simulazioni.js';
 import { sortAlerts } from '../../src/BotMercati.Engine/wwwroot/views/pannello.js';
 import { trendText } from '../../src/BotMercati.Engine/wwwroot/views/stime.js';
+test('final review F27: a failed last run of the scheduled task is shown', () => {
+  for (const ok of [null, undefined, '', '0x0', '0x41301', '0x41325', '0x41306']) assert.equal(lastRunFailure(ok), '', String(ok));
+  assert.equal(lastRunFailure('0x8007052E'), 'Ultimo avvio dell\'attività non riuscito (codice 0x8007052E): password di Windows cambiata? Riesegui install.ps1.');
+  assert.equal(lastRunFailure('0x1'), 'Ultimo avvio dell\'attività non riuscito (codice 0x1).');
+});
 test('risk limits convert between fractions and the percent form', () => {
   assert.deepEqual(RISK_DEFAULTS, { maxPositionWeight: 0.10, maxCryptoShareOfWealth: 0.20, maxOrderEur: 500, maxOrdersPerDay: 10, dailyLossLimit: 0.03, maxDrawdown: 0.15,
     maxLimitOffset: 0.005, maxSpread: 0.01, anomalyMovePct: 0.08, anomalyWindowMinutes: 5, anomalyPauseMinutes: 30, maxDataAgeSeconds: 120, maxClockSkewMs: 5000 });

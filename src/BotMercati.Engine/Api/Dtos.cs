@@ -121,7 +121,8 @@ public sealed record SecurityDto(bool PasswordSet, bool LanEnabled, int LanPort,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Message = null);
 public sealed record SecurityRequest(string? NewPassword, string? CurrentPassword, bool? LanEnabled);
 /// <summary>TaskState: "notRegistered" | "disabled" | "ready" | "running" | "unknown" (ruling P47).</summary>
-public sealed record AutostartDto(bool TaskRegistered, string TaskState, DateTimeOffset? LastRunAt, bool DesktopAtLogon);
+/// <summary><c>LastResult</c> (final review F27): the task's last run result in hex ("0x0" = success), null when it never ran.</summary>
+public sealed record AutostartDto(bool TaskRegistered, string TaskState, DateTimeOffset? LastRunAt, bool DesktopAtLogon, string? LastResult = null);
 public sealed record BackupDto(string File);
 
 /// <summary>JSON conventions: NaN and ±∞ doubles (Estimates, Indicators, stats) are written as null.</summary>

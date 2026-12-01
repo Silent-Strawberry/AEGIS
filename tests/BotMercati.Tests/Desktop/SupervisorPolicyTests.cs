@@ -52,6 +52,40 @@ public class SupervisorPolicyTests
         Assert.Empty(Tick(p, c, 20, () => (false, NoTask, true), SupervisorAction.StartProcess));    // t=2..21 alive, not yet healthy
         Assert.Equal(new[] { 22 }, Tick(p, c, 1, () => (false, NoTask, false), SupervisorAction.StartProcess));
     }
+    [Fact] public void TaskBackAtReady_AfterTwoRuns_ThirdActionStartsTheProcess_OneProblem()               // final review F27
+    {
+        var c = new FakeClock(T0); var p = new SupervisorPolicy(c);
+        p.OnCheck(false, EngineTaskState.Ready, false);
+        var actions = new List<SupervisorAction>();
+        for (var i = 0; i < 40 && actions.Count < 4; i++)
+        {
+            c.Advance(TimeSpan.FromSeconds(1));
+            if (p.OnCheck(false, EngineTaskState.Ready, actions.Count >= 3) is not SupervisorAction.None and var a) actions.Add(a);   // the task never starts it
+            if (actions.Count == 3) break;
+        }
+        Assert.Equal(new[] { SupervisorAction.StartTask, SupervisorAction.StartTask, SupervisorAction.StartProcess }, actions);
+        Assert.Equal(SupervisorPolicy.TaskCannotStartMessage, p.TakeProblem());
+        Assert.Null(p.TakeProblem());                                                                       // once
+        Assert.Equal("L'attività pianificata non riesce ad avviare il motore (password di Windows cambiata?): riesegui install.ps1. Il motore è stato avviato dall'app.",
+            SupervisorPolicy.TaskCannotStartMessage);
+        Assert.Equal(new[] { 38 }, Tick(p, c, 60, () => (false, EngineTaskState.Ready, false), SupervisorAction.StartProcess));   // the rest of the outage: the process
+        Assert.Null(p.TakeProblem());
+    }
+    [Fact] public void TaskRunning_EngineSilentForThreeMinutes_OneProblem()                                  // final review F27
+    {
+        var c = new FakeClock(T0); var p = new SupervisorPolicy(c);
+        p.OnCheck(false, EngineTaskState.Running, false);
+        Tick(p, c, 179, () => (false, EngineTaskState.Running, false), SupervisorAction.StartProcess);
+        Assert.Null(p.TakeProblem());
+        Tick(p, c, 2, () => (false, EngineTaskState.Running, false), SupervisorAction.StartProcess);
+        Assert.Equal("Il motore non risponde da 3 minuti", p.TakeProblem());
+        Tick(p, c, 120, () => (false, EngineTaskState.Running, false), SupervisorAction.StartProcess);
+        Assert.Null(p.TakeProblem());                                                                       // once per outage
+        Tick(p, c, 1, () => (true, EngineTaskState.Unknown, false), SupervisorAction.StartProcess);
+        p.OnCheck(false, EngineTaskState.Running, false);
+        Tick(p, c, 181, () => (false, EngineTaskState.Running, false), SupervisorAction.StartProcess);
+        Assert.NotNull(p.TakeProblem());                                                                    // a new outage, a new problem
+    }
     [Fact] public void Backoff_ResetsOnlyAfterFiveHealthyMinutes()
     {
         var c = new FakeClock(T0); var p = new SupervisorPolicy(c);

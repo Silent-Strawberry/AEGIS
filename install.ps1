@@ -32,7 +32,8 @@ function Stop-BotMercati {
     # Disabled before the engine stops: the task's 5-minute repetition and restart-on-failure must not start it again mid-way.
     $disabled = $false
     $task = Get-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue
-    if ($task -and $task.State -ne 'Disabled') { $task | Disable-ScheduledTask | Out-Null; $disabled = $true }
+    # $script:oldTaskDisabled is set at once (final review F29): a Ctrl+C or an error during the 20 s wait still re-enables it
+    if ($task -and $task.State -ne 'Disabled') { $task | Disable-ScheduledTask | Out-Null; $disabled = $true; $script:oldTaskDisabled = $true }
     try {
         $html = (Invoke-WebRequest 'http://127.0.0.1:8790/' -UseBasicParsing -TimeoutSec 3).Content
         if ($html -match '<meta name="bm-token" content="([0-9a-f]{64})">') {
@@ -86,14 +87,18 @@ I dati in $Root\data non vengono toccati.
 
 $oldTaskDisabled = $false
 $registered = $false
+$copyStarted = $false
+$copyDone = $false
 try {
     # 4. Upgrade: stop the desktop (its watchdog would restart the engine during the copy), disable the task, stop the engine.
     if ($PSCmdlet.ShouldProcess('Bot Mercati (app e motore)', 'Arresta')) { $oldTaskDisabled = Stop-BotMercati }
 
     # 5. Copy the program.
     if ($PSCmdlet.ShouldProcess($App, "Copia il programma da $Source")) {
+        $copyStarted = $true
         robocopy $Source $App /MIR /R:3 /W:2 /NFL /NDL /NJH /NJS
         if ($LASTEXITCODE -ge 8) { throw "Copia non riuscita (robocopy $LASTEXITCODE)." }
+        $copyDone = $true
     }
 
     # 6. Shortcuts on the Desktop and in the Start Menu.
@@ -148,10 +153,19 @@ try {
         if (-not $sddl.Contains($ace)) { $t.SetSecurityDescriptor($sddl + $ace, 0) }
     }
 } finally {
-    # A failed upgrade must not leave autostart off: the old task, disabled above, is enabled again.
+    # A failed upgrade must not leave autostart off: the old task, disabled above, is enabled again and the old engine restarted.
+    # A copy that stopped half-way keeps it disabled: its 5-minute repetition would boot a half-copied program (final review F29).
     if ($oldTaskDisabled -and -not $registered) {
-        try { Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Enable-ScheduledTask | Out-Null }
-        catch { Write-Warning "Attività ""$TaskName"" non riattivata: $($_.Exception.Message)" }
+        if ($copyStarted -and -not $copyDone) {
+            Write-Warning "Copia non completata: l'avvio automatico resta disattivato per non avviare un programma copiato a metà. Chiudi i programmi che usano i file in $App e riesegui install.ps1."
+        } else {
+            try {
+                Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Enable-ScheduledTask | Out-Null
+                Start-ScheduledTask -TaskName $TaskName
+                Write-Host "Il motore precedente è stato riavviato; riapri Bot Mercati."
+            }
+            catch { Write-Warning "Attività ""$TaskName"" non riattivata: $($_.Exception.Message)" }
+        }
     }
 }
 

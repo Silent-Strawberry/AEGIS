@@ -1,5 +1,6 @@
 using System.Globalization;
 using BotMercati.Core.Model;
+using BotMercati.Engine.Api;
 using BotMercati.Engine.Bot;
 using BotMercati.Engine.Config;
 using BotMercati.Engine.Data;
@@ -189,6 +190,17 @@ public partial class ApiRulingsTests
         c.Stocks.SetDaily("ENI.MI", days.Select(d => new Candle(d, 14m, 14.2m, 13.8m, 14m, 1000m)).ToList());
         var j = await Expect(c.Send(Post, "/api/sim/backtest", Backtest("ENI.MI", "2025-11-03", "2026-11-27")), 200);
         Assert.DoesNotContain(j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()), w => w!.StartsWith("Mancano candele"));
+    }
+
+    // ---- F27: the autostart view shows the task's last result ----
+
+    [Fact] public void AutostartMapping_LastResultInHex()
+    {
+        var local = new DateTime(2026, 11, 30, 8, 0, 0);
+        Assert.Equal("0x8007052E", AutostartMapping.ResultHex(local, unchecked((int)0x8007052E)));
+        Assert.Equal("0x0", AutostartMapping.ResultHex(local, 0));
+        Assert.Null(AutostartMapping.ResultHex(local, AutostartMapping.NeverRun));
+        Assert.Null(AutostartMapping.ResultHex(new DateTime(1999, 11, 30), 0));
     }
 
     // ---- F8: budget and assigned-holding edits are deposits or withdrawals ----

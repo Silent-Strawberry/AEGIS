@@ -12,6 +12,19 @@ public static class TrayText
 
     static readonly NumberFormatInfo It = new() { NumberDecimalSeparator = ",", NumberGroupSeparator = ".", NumberGroupSizes = [3], NegativeSign = "-" };
 
+    public const string StatusUnknown = "Stato del motore non disponibile, riprova";
+    public const string LiveStartQuestion = "Avviare il bot in modalità REALE? Invierà ordini veri sull'exchange.";
+
+    /// <summary>Final review F28: what "Avvia bot" must do first.</summary>
+    public enum StartDecision { StatusUnknown, ConfirmLive, Start }
+
+    /// <summary>Final review F28: never start without knowing the mode; REALE asks first (as the app does).</summary>
+    public static StartDecision StartDecisionFor(EngineStatus? status) =>
+        status is null ? StartDecision.StatusUnknown : status.Mode == "live" ? StartDecision.ConfirmLive : StartDecision.Start;
+
+    /// <summary>Final review F28: the menu item says when it starts REALE trading.</summary>
+    public static string StartLabel(EngineStatus? status) => status?.Mode == "live" ? "Avvia bot (REALE)" : "Avvia bot";
+
     public static string Tooltip(EngineStatus? status)
     {
         var text = status is null

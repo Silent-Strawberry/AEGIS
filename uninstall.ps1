@@ -36,7 +36,8 @@ function Stop-BotMercati {
     # Disabled before the engine stops: the task's 5-minute repetition and restart-on-failure must not start it again mid-way.
     $disabled = $false
     $task = Get-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue
-    if ($task -and $task.State -ne 'Disabled') { $task | Disable-ScheduledTask | Out-Null; $disabled = $true }
+    # $script:oldTaskDisabled is set at once (final review F29): a Ctrl+C or an error during the 20 s wait still re-enables it
+    if ($task -and $task.State -ne 'Disabled') { $task | Disable-ScheduledTask | Out-Null; $disabled = $true; $script:oldTaskDisabled = $true }
     try {
         $html = (Invoke-WebRequest 'http://127.0.0.1:8790/' -UseBasicParsing -TimeoutSec 3).Content
         if ($html -match '<meta name="bm-token" content="([0-9a-f]{64})">') {

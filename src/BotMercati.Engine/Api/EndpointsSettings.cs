@@ -341,6 +341,10 @@ public static class AutostartMapping
         return (true, token, last);
     }
 
+    /// <summary>Final review F27: the last run result in hex ("0x8007052E" = logon failure, e.g. a changed Windows password); null when never run.</summary>
+    public static string? ResultHex(DateTime lastRunTime, int lastTaskResult) =>
+        lastRunTime.Year < 2000 || lastTaskResult == NeverRun ? null : "0x" + unchecked((uint)lastTaskResult).ToString("X", CultureInfo.InvariantCulture);
+
     public static (bool Registered, string State, DateTimeOffset? LastRunAt) FromError(Exception e) =>
         e is FileNotFoundException || (e is COMException com && com.HResult == FileNotFound)
             ? (false, "notRegistered", null)
@@ -355,14 +359,14 @@ public sealed class WindowsAutostartProbe : IAutostartProbe
 
     public async Task<AutostartDto> ReadAsync(CancellationToken ct)
     {
-        (bool Registered, string State, DateTimeOffset? LastRunAt) task;
+        (bool Registered, string State, DateTimeOffset? LastRunAt, string? LastResult) task;
         try { task = await Task.Run(ReadTask).WaitAsync(TimeSpan.FromSeconds(5), ct); }
-        catch (TimeoutException) { task = (false, "unknown", null); }
-        catch (Exception e) when (e is not OperationCanceledException) { task = AutostartMapping.FromError(e); }
-        return new AutostartDto(task.Registered, task.State, task.LastRunAt, DesktopAtLogon());
+        catch (TimeoutException) { task = (false, "unknown", null, null); }
+        catch (Exception e) when (e is not OperationCanceledException) { var (r, s, l) = AutostartMapping.FromError(e); task = (r, s, l, null); }
+        return new AutostartDto(task.Registered, task.State, task.LastRunAt, DesktopAtLogon(), task.LastResult);
     }
 
-    static (bool, string, DateTimeOffset?) ReadTask()
+    static (bool, string, DateTimeOffset?, string?) ReadTask()
     {
         object? service = null, folder = null, registered = null;
         try
@@ -379,7 +383,8 @@ public sealed class WindowsAutostartProbe : IAutostartProbe
             int state = t.State;
             DateTime last = t.LastRunTime;
             int result = t.LastTaskResult;
-            return AutostartMapping.Map(enabled, state, last, result);
+            var (registeredOk, token, lastRun) = AutostartMapping.Map(enabled, state, last, result);
+            return (registeredOk, token, lastRun, AutostartMapping.ResultHex(last, result));
         }
         finally
         {

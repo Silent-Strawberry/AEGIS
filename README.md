@@ -39,6 +39,8 @@ Lo script elenca cosa cambia e procede solo se scrivi `SI`:
 
 Per l'attività pianificata ti chiede una volta la **password di Windows, non il PIN** (con un account Microsoft è la password dell'account Microsoft). Con `-WhatIf` lo script mostra solo cosa farebbe, senza modificare nulla.
 
+Se cambi la password di Windows, riesegui install.ps1: l'attività pianificata conserva la vecchia password e non riesce più ad avviare il motore. Nel frattempo l'app avvia il motore da sola e lo segnala; Impostazioni → Avvio automatico mostra l'ultimo avvio non riuscito.
+
 ## Primo avvio
 
 - Apri Bot Mercati dal collegamento "Bot Mercati" sul Desktop o nel menu Start.

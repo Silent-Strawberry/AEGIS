@@ -141,6 +141,7 @@ internal sealed class TrayApp : ApplicationContext
             if (_exiting) return;
             _tray.Text = TrayText.Tooltip(status);
             _start.Enabled = status is { Running: false };
+            _start.Text = TrayText.StartLabel(status ?? _lastStatus);                // final review F28
             _stop.Enabled = status is { Running: true };
             if (status is not null)
             {
@@ -164,6 +165,19 @@ internal sealed class TrayApp : ApplicationContext
     {
         try
         {
+            if (start)                                                          // final review F28: the same guard as the app's Avvia
+            {
+                switch (TrayText.StartDecisionFor(_lastStatus))
+                {
+                    case TrayText.StartDecision.StatusUnknown:
+                        Balloon(AppTitle, TrayText.StatusUnknown, ToolTipIcon.Warning);
+                        return;
+                    case TrayText.StartDecision.ConfirmLive:
+                        if (MessageBox.Show(TrayText.LiveStartQuestion, AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                            return;
+                        break;
+                }
+            }
             var ok = start ? await _client.StartBotAsync(_life.Token) : await _client.StopBotAsync(_life.Token);
             if (!ok) Balloon(AppTitle, CommandFailed, ToolTipIcon.Warning);
         }

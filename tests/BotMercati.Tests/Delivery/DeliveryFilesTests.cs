@@ -57,6 +57,29 @@ public class DeliveryFilesTests
             Assert.Contains(needle, s);
         Assert.DoesNotContain("Highest", s);
     }
+    [Fact] public void FailedUpgrade_TaskStateAndEngineAreRestored()                                         // final review F29
+    {
+        foreach (var name in new[] { "install.ps1", "uninstall.ps1" })
+        {
+            var code = Code(Read(name));
+            var disable = code.IndexOf("Disable-ScheduledTask", StringComparison.Ordinal);
+            var flag = code.IndexOf("$script:oldTaskDisabled = $true", StringComparison.Ordinal);
+            Assert.True(disable > 0 && flag > disable && flag < code.IndexOf("Invoke-WebRequest", StringComparison.Ordinal), name);   // set at once, before the 20 s wait
+        }
+        var install = Code(Read("install.ps1"));
+        var started = install.IndexOf("$copyStarted = $true", StringComparison.Ordinal);
+        var robocopy = install.IndexOf("robocopy $Source", StringComparison.Ordinal);
+        var done = install.IndexOf("$copyDone = $true", StringComparison.Ordinal);
+        Assert.True(started > 0 && started < robocopy && robocopy < done);
+        var fin = install.IndexOf("} finally {", StringComparison.Ordinal);
+        Assert.True(fin > done);
+        var end = install.IndexOf("ShouldProcess(\"$RunKey", fin, StringComparison.Ordinal);
+        var tail = install.Substring(fin, (end > 0 ? end : install.Length) - fin);
+        Assert.Contains("$copyStarted -and -not $copyDone", tail);
+        Assert.Contains("Copia non completata: l'avvio automatico resta disattivato per non avviare un programma copiato a metà.", tail);
+        Assert.True(tail.IndexOf("Enable-ScheduledTask", StringComparison.Ordinal) < tail.IndexOf("Start-ScheduledTask", StringComparison.Ordinal));
+        Assert.Contains("Il motore precedente è stato riavviato; riapri Bot Mercati.", tail);
+    }
     [Fact] public void Uninstall_KeepsDataUnlessAsked()
     {
         var s = Read("uninstall.ps1");

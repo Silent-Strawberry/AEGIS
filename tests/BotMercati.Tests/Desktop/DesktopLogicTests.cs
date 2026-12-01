@@ -36,6 +36,15 @@ public class TrayTextTests
 {
     static EngineStatus S(string mode = "paper", bool running = true, bool halted = false, string? reason = null) => new(mode, running, halted, reason);
     static PendingSuggestion P(long id) => new(id, "ENI.MI", "buy", 10m, 14.025m);
+    [Fact] public void StartFromTheTray_UnknownStatusRefused_RealeAsksFirst_LabelSaysReale()        // final review F28
+    {
+        Assert.Equal(TrayText.StartDecision.StatusUnknown, TrayText.StartDecisionFor(null));
+        Assert.Equal(TrayText.StartDecision.ConfirmLive, TrayText.StartDecisionFor(S("live", running: false)));
+        Assert.Equal(TrayText.StartDecision.Start, TrayText.StartDecisionFor(S("paper", running: false)));
+        Assert.Equal(("Avvia bot (REALE)", "Avvia bot", "Avvia bot"), (TrayText.StartLabel(S("live")), TrayText.StartLabel(S()), TrayText.StartLabel(null)));
+        Assert.Equal("Avviare il bot in modalità REALE? Invierà ordini veri sull'exchange.", TrayText.LiveStartQuestion);
+        Assert.Equal("Stato del motore non disponibile, riprova", TrayText.StatusUnknown);
+    }
     [Fact] public void Tooltip_ItalianStates()
     {
         Assert.Equal("Bot Mercati — motore non raggiungibile", TrayText.Tooltip(null));

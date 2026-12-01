@@ -29,14 +29,27 @@ public sealed class SupervisorPolicy
 {
     public static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(5), StableAfter = TimeSpan.FromMinutes(5);
     static readonly TimeSpan MinCheck = TimeSpan.FromSeconds(1);
+    // final review F27: a queued task run is not a started engine
+    static readonly TimeSpan TaskGiveUpAfter = TimeSpan.FromSeconds(60), SilentRunningAfter = TimeSpan.FromMinutes(3);
+    const int MaxTaskStarts = 2;
+    public const string TaskCannotStartMessage =
+        "L'attività pianificata non riesce ad avviare il motore (password di Windows cambiata?): riesegui install.ps1. Il motore è stato avviato dall'app.";
 
     readonly IClock _clock;
     DateTimeOffset? _nextAttemptAt;                                             // null = no outage in progress
     DateTimeOffset? _healthySince;
+    DateTimeOffset? _outageSince;
+    int _taskStarts;                                                            // StartTask decisions not followed by health
+    DateTimeOffset? _firstTaskStartAt;
+    bool _taskGivenUp, _silentReported;
+    string? _problem;
 
     public SupervisorPolicy(IClock clock) => _clock = clock;
 
     public int Attempts { get; private set; }
+
+    /// <summary>Final review F27: a problem the user must see (raised once per outage), or null; reading it clears it.</summary>
+    public string? TakeProblem() { var p = _problem; _problem = null; return p; }
 
     public SupervisorAction OnCheck(bool healthy, EngineTaskState task, bool ownProcessAlive)
     {
@@ -46,22 +59,42 @@ public sealed class SupervisorPolicy
             _nextAttemptAt = null;
             _healthySince ??= now;
             if (now - _healthySince.Value >= StableAfter) Attempts = 0;
+            (_outageSince, _taskStarts, _firstTaskStartAt, _taskGivenUp, _silentReported) = (null, 0, null, false, false);
             return SupervisorAction.None;
         }
 
         _healthySince = null;
+        _outageSince ??= now;
         if (_nextAttemptAt is null)
         {
             _nextAttemptAt = now + RestartBackoff.Delay(Attempts);              // outage first seen: wait for the first attempt
             return SupervisorAction.None;
         }
-        if (task == EngineTaskState.Running) return SupervisorAction.None;      // the scheduled task owns the engine
+        if (task == EngineTaskState.Running)                                     // the scheduled task owns the engine
+        {
+            if (!_silentReported && now - _outageSince.Value >= SilentRunningAfter)
+            {
+                _silentReported = true;
+                _problem = $"Il motore non risponde da {(int)(now - _outageSince.Value).TotalMinutes} minuti";
+            }
+            return SupervisorAction.None;
+        }
         if (ownProcessAlive) return SupervisorAction.None;                      // our engine is still booting
         if (now < _nextAttemptAt.Value) return SupervisorAction.None;
 
         Attempts++;
         _nextAttemptAt = now + RestartBackoff.Delay(Attempts);
-        return task == EngineTaskState.Ready ? SupervisorAction.StartTask : SupervisorAction.StartProcess;
+        if (task != EngineTaskState.Ready || _taskGivenUp) return SupervisorAction.StartProcess;
+        // final review F27: after 2 task runs, or 60 s with the task back at Ready, the app starts the engine for the rest of the outage
+        if (_taskStarts >= MaxTaskStarts || (_firstTaskStartAt is { } first && now - first >= TaskGiveUpAfter))
+        {
+            _taskGivenUp = true;
+            _problem = TaskCannotStartMessage;
+            return SupervisorAction.StartProcess;
+        }
+        _taskStarts++;
+        _firstTaskStartAt ??= now;
+        return SupervisorAction.StartTask;
     }
 
     public TimeSpan NextCheckIn()
@@ -87,6 +120,7 @@ public sealed class EngineSupervisor : IDisposable
     volatile Process? _own;
     bool? _healthy;
     bool _problemShown;                                                         // the missing-exe problem, once per outage
+    bool _startFailedShown;                                                     // final review F27: Process.Start threw, once per outage
 
     public EngineSupervisor(EngineClient client, IScheduledTaskProbe task, SupervisorPolicy policy)
     {
@@ -124,10 +158,16 @@ public sealed class EngineSupervisor : IDisposable
                     DesktopLog.Write(healthy ? "Motore raggiungibile" : "Motore non raggiungibile");
                     HealthChanged?.Invoke(healthy);
                 }
-                if (healthy) _problemShown = false;
+                if (healthy) { _problemShown = false; _startFailedShown = false; }
 
                 var state = healthy ? EngineTaskState.Unknown : _task.GetState();   // COM only while the engine is down
-                switch (_policy.OnCheck(healthy, state, StartedByDesktop))
+                var action = _policy.OnCheck(healthy, state, StartedByDesktop);
+                if (_policy.TakeProblem() is { } problem)                          // final review F27
+                {
+                    DesktopLog.Write(problem);
+                    Problem?.Invoke(problem);
+                }
+                switch (action)
                 {
                     case SupervisorAction.StartTask:
                         if (_task.TryRun()) DesktopLog.Write("Motore avviato con l'attività pianificata");
@@ -157,12 +197,22 @@ public sealed class EngineSupervisor : IDisposable
             Problem?.Invoke(MissingEngineMessage);
             return;
         }
-        var p = Process.Start(new ProcessStartInfo(exe, "--headless")
+        Process? p;
+        try
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory,
-        });
+            p = Process.Start(new ProcessStartInfo(exe, "--headless")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory,
+            });
+        }
+        catch (Exception e) when (e is Win32Exception or InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            DesktopLog.Write($"Avvio del motore non riuscito: {e.Message}");
+            if (!_startFailedShown) { _startFailedShown = true; Problem?.Invoke($"Avvio del motore non riuscito: {e.Message}"); }   // final review F27
+            return;
+        }
         if (p is null) return;
         var old = _own;
         _own = p;
