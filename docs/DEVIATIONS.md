@@ -1387,3 +1387,23 @@ Plan: F25 retries a failed text on the channel that failed.
 Reality: every due retry was sent one after another, on the loop that drains the queue. A stalled channel cost its full timeout per retry, so a halt alert queued meanwhile waited for the whole pass (minutes) before reaching the working channel.
 Done: the due retries are grouped by channel and the channels run side by side. After a channel's first failure in a pass, its other due retries move to their next backoff without being sent. A pass therefore lasts at most one channel timeout.
 Test: `NotificationHubTests.HangingChannelWithManyDueRetries_NewTextReachesTheGoodChannelWithinAboutOneTimeout` (2,47 s before, under 1,5 s after).
+
+## Final review residual 2 — the R1 anchor only for a position that already has its stop
+Plan: R1 keeps the pre-blend anchor when assigned coins are added to a position.
+Reality: an assigned-only holding increased before its first REALE cycle (distance 0, no ExitReference yet) got its first tax cost as the anchor. GiveStop then kept it: with cost 0 the take-profits fired at once, with cost 90 000 a StopExit sold everything, and the halt base valued the coins at that cost.
+Done: `PlanHoldingChanges` sets `ExitReference = pos.ExitReference ?? pos.AverageEntryPrice` only when `InitialStopDistance > 0`. Otherwise ExitReference stays null, so GiveStop anchors at Last and the halt base uses the hand-over value.
+Test: `CryptoBotTests.AssignedOnlyHolding_IncreasedBeforeItsFirstStop_AnchoredAtLast_NoExits_HaltBaseAtHandOver` (cost 0 and 90 000).
+
+## Final review residual 2 — a stock holding without a price is valued at its cost for the halt references
+Plan: R6 shifted the stock halt references by the holding's value, and forgot them when it could not be valued.
+Reality: a missing quote or FX rate erased the drawdown peak and today's day start without a journal line. The reference shift also used the request's token, so a client abort during an FX download could skip it after the change was committed.
+Done: a holding that cannot be valued counts at its unit cost (contribution 0, like crypto F8's HandOverPrice fallback). This is journaled once per change as `config` "Azioni: {symbol} senza prezzo aggiornato o cambio: valutata al costo per i limiti di perdita", and the references are kept. The shift runs with `CancellationToken.None`. The R6 entry's "references restart" sentence is superseded by this one.
+Test: `StockAdvisorTests.ManagedAdd_WithoutAQuote_ValuedAtCost_ReferencesKept_OneLine`.
+
+## Final review residual 2 — sale records from before R5 cannot be corrected
+Plan: R5 restores the lots kept in the sale record.
+Reality: a `stock.sale:{id}` record written before R5 has no `LotsBefore`/`LotsAfter`, so its correction is refused with the "posizione è cambiata" message even when nothing changed. None exist: the app was never installed on NERV.
+Done: no code change; such a sale is fixed with Modifica and Registra vendita.
+
+## Final review residual 2 — parked: halt base of a merged crypto position
+The halt base values the assigned coins of a merged position (bot-bought plus assigned, R1) at the bot's pre-blend entry price rather than at the hand-over price, so the limits can be somewhat tighter or looser than intended. Parked by the reviewer as minor.

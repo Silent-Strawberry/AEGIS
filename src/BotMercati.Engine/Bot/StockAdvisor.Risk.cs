@@ -49,17 +49,22 @@ public sealed partial class StockAdvisor
 
     /// <summary>
     /// Final review residual R6 (the F8 rule): a managed holding handed over, edited or removed by hand is a deposit or a withdrawal, not
-    /// a trading result. The halt references move by the change of its contribution at the current fresh quote and FX; when that is not
-    /// known they restart from the next complete reading. Caller holds the gate.
+    /// a trading result. The halt references move by the change of its contribution at the current fresh quote and FX. Residual 2: a
+    /// holding that cannot be valued counts at its unit cost (contribution 0, as crypto's HandOverPrice fallback), said in one journal
+    /// line; and the shift ignores the request's cancellation, since the portfolio change is already committed. Caller holds the gate.
     /// </summary>
-    async Task ShiftHaltReferencesAsync(StockPositionRecord? before, StockPositionRecord? after, CancellationToken ct)
+    async Task ShiftHaltReferencesAsync(StockPositionRecord? before, StockPositionRecord? after)
     {
         var now = _clock.UtcNow;
         var day = RomeDate(now);
-        var b = await ContributionAsync(before, now, ct).ConfigureAwait(false);
-        var a = await ContributionAsync(after, now, ct).ConfigureAwait(false);
-        if (b is null || a is null) { HaltReferences.Forget(_repo.Kv, StocksAcct, day); return; }
-        var delta = a.Value - b.Value;
+        var b = await ContributionAsync(before, now, CancellationToken.None).ConfigureAwait(false);
+        var a = await ContributionAsync(after, now, CancellationToken.None).ConfigureAwait(false);
+        if (b is null || a is null)
+        {
+            var symbol = after?.Symbol ?? before?.Symbol;
+            _journal.Write("config", $"Azioni: {symbol} senza prezzo aggiornato o cambio: valutata al costo per i limiti di perdita", MarketKind.Stock, symbol);
+        }
+        var delta = (a ?? 0m) - (b ?? 0m);
         if (HaltReferences.Shift(_repo.Kv, StocksAcct, day, delta))
             _journal.Write("config", $"Azioni: riferimenti dei limiti di perdita spostati come un versamento o un prelievo: {ItalianNumber.FormatEur(delta)}",
                 MarketKind.Stock, after?.Symbol ?? before?.Symbol, new { deltaEur = delta });

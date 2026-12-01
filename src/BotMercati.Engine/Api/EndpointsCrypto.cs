@@ -341,11 +341,12 @@ internal static class EndpointsCrypto
                 else
                 {
                     var q = pos.Quantity + delta;
-                    // final review residual R1: the blended tax cost never becomes the exit anchor; the stops stay where they were
+                    // final review residual R1: the blended tax cost never becomes the exit anchor; the stops stay where they were.
+                    // Residual 2: only a position that already has its stop; without one, GiveStop anchors it at Last on the first REALE cycle.
                     next = pos with
                     {
                         Quantity = q, AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + delta * cost) / q,
-                        ExitReference = pos.ExitReference ?? pos.AverageEntryPrice,
+                        ExitReference = pos.InitialStopDistance > 0 ? pos.ExitReference ?? pos.AverageEntryPrice : pos.ExitReference,
                     };
                 }
             }

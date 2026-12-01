@@ -375,4 +375,20 @@ public partial class StockAdvisorTests
         Assert.False(adv.StocksHalted);
         Assert.Empty(f.Repo.Journal.Query(kind: "halt"));
     }
+
+    // ---- final review residual 2: a managed holding without a price is valued at its cost; the references stay ----
+
+    [Fact] public async Task ManagedAdd_WithoutAQuote_ValuedAtCost_ReferencesKept_OneLine()
+    {
+        using var f = new EngineFixture(At0910.AddMinutes(20));
+        var adv = f.Advisor(_ => S(new Signal(SignalAction.None, "ENI.MI", 0m, 0m, OrderPurpose.Entry, "x")));
+        f.StockQuote("ENI.MI", 12.98m, 13.00m, 13.00m);
+        await adv.RunAsync(default);                                                                    // references at 10 000
+        static decimal? Ref(EngineFixture f, string key) => decimal.TryParse(f.Repo.Kv.Get(key), System.Globalization.NumberStyles.Number,
+            System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : null;
+        await adv.AddHoldingAsync("ISP.MI", 100m, 3m, null, 0m, true, "manual", default);               // never quoted yet
+        Assert.Equal(10_000m, Ref(f, "bot.peak:stocks"));
+        Assert.Equal(10_000m, Ref(f, "bot.daystart:stocks:2026-12-01"));
+        Assert.Single(f.Repo.Journal.Query(kind: "config"), e => e.Message.Contains("ISP.MI") && e.Message.Contains("al costo"));
+    }
 }

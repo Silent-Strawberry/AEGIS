@@ -428,7 +428,7 @@ public sealed partial class StockAdvisor
             var updated = pos with { ManagedByBot = managed };
             _repo.StockPositions.Upsert(updated);
             _journal.Write("manual", $"{pos.Symbol}: {(managed ? "gestita dal bot" : "solo monitorata")}", MarketKind.Stock, pos.Symbol, new { id, managedByBot = managed });
-            if (pos.ManagedByBot != managed) await ShiftHaltReferencesAsync(pos, updated, ct).ConfigureAwait(false);   // final review residual R6
+            if (pos.ManagedByBot != managed) await ShiftHaltReferencesAsync(pos, updated).ConfigureAwait(false);   // final review residual R6
             return updated;
         }
         finally { _gate.Release(); }
@@ -507,7 +507,7 @@ public sealed partial class StockAdvisor
             _journal.Write("manual", replaced ? $"Posizione aggiornata dal CSV: {BotText.Num(quantity)} {symbol} a {BotText.Num(unitCostEur)} €"
                 : $"Posizione aggiunta: {BotText.Num(quantity)} {symbol} a {BotText.Num(unitCostEur)} € ({source})", MarketKind.Stock, symbol,
                 new { quantity, unitCostEur, feesEur, managedByBot, source });
-            await ShiftHaltReferencesAsync(pos, saved with { Id = id }, ct).ConfigureAwait(false);   // final review residual R6: a managed add is a deposit
+            await ShiftHaltReferencesAsync(pos, saved with { Id = id }).ConfigureAwait(false);   // final review residual R6: a managed add is a deposit
             return saved with { Id = id };
         }
         finally { _gate.Release(); }

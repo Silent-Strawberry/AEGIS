@@ -598,4 +598,32 @@ public partial class CryptoBotTests
         var pos = f.Repo.Positions.Get("BTC/EUR", isPaper: false)!;
         Assert.Equal((1.01m, (decimal?)60_000m), (pos.Quantity, pos.ExitReference));                          // the pre-blend anchor
     }
+
+    // ---- final review residual 2: an assigned-only holding increased before its first stop is still anchored at Last ----
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(90_000)]
+    public async Task AssignedOnlyHolding_IncreasedBeforeItsFirstStop_AnchoredAtLast_NoExits_HaltBaseAtHandOver(int unitCost)
+    {
+        using var f = new EngineFixture(T0, live: true);
+        f.Ex.Candles["BTC/EUR"] = Flat(60_000m, 2_000m);
+        List<AssignedHolding> before = [];
+        foreach (var qty in new[] { 0.5m, 1m })                                                                 // saved, then corrected to 1 BTC
+        {
+            var after = new List<AssignedHolding> { new("BTC", qty, unitCost) };
+            foreach (var c in BotMercati.Engine.Api.EndpointsCrypto.PlanHoldingChanges(f.Repo, before, after, "trend")) BotMercati.Engine.Api.EndpointsCrypto.Apply(f.Repo, c);
+            before = after;
+        }
+        f.Config.Crypto.AssignedHoldings = before;
+        f.Ex.Balances["BTC"] = 1m;
+        Assert.Null(f.Repo.Positions.Get("BTC/EUR", isPaper: false)!.ExitReference);
+        var bot = f.NewBot(_ => S((s, p) => None(s)));
+        f.Quote("BTC/EUR", 60_000m); await bot.RunCycleAsync(default);                                        // first REALE cycle: GiveStop
+        f.Clock.Advance(TimeSpan.FromSeconds(60)); f.Quote("BTC/EUR", 59_400m); await bot.RunCycleAsync(default);   // −600 €: 6 % of the budget, 1 % of the holding
+        Assert.DoesNotContain(f.Ex.Placed, o => o.Purpose is OrderPurpose.StopExit or OrderPurpose.TakeProfit);
+        Assert.Equal(60_000m, f.Repo.Positions.Get("BTC/EUR", isPaper: false)!.ExitReference);
+        Assert.False(f.State.Halted);
+        Assert.Empty(f.Repo.Journal.Query(kind: "halt"));
+    }
 }

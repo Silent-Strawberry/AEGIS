@@ -258,7 +258,7 @@ public sealed partial class StockAdvisor
                 _repo.Kv.Delete($"stock.review:{pos.Id}");
             });
             _journal.Write("manual", $"Posizione rimossa: {BotText.Num(pos.Quantity)} {pos.Symbol}", MarketKind.Stock, pos.Symbol, new { id, quantity = pos.Quantity });
-            await ShiftHaltReferencesAsync(pos, null, ct).ConfigureAwait(false);                       // final review residual R6
+            await ShiftHaltReferencesAsync(pos, null).ConfigureAwait(false);                       // final review residual R6
             return true;
         }
         finally { _gate.Release(); }
@@ -293,7 +293,7 @@ public sealed partial class StockAdvisor
             });
             _journal.Write("manual", $"Posizione modificata: {pos.Symbol} {BotText.Num(q)} a {BotText.Num(c)} € (prima {BotText.Num(pos.Quantity)} a {BotText.Num(pos.AverageCostEur)} €)",
                 MarketKind.Stock, pos.Symbol, new { id, quantity = q, averageCostEur = c, openedOn = d });
-            await ShiftHaltReferencesAsync(pos, updated, ct).ConfigureAwait(false);                    // final review residual R6
+            await ShiftHaltReferencesAsync(pos, updated).ConfigureAwait(false);                    // final review residual R6
             return updated;
         }
         finally { _gate.Release(); }
