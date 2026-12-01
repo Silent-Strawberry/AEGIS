@@ -58,6 +58,31 @@ public class NotificationHubTests
         var withButtons = EmailNotifier.BuildMessage("a@x.it", "b@x.it", "Ordine", [("Eseguito", "exec:1")]);
         Assert.Contains("Conferma (Eseguito)", withButtons.Body);
     }
+    [Fact] public async Task StalledChannel_DoesNotBlockOthers_AndFailedTextIsNotSuppressed()
+    {
+        var good = new ListNotifier(); var clock = new FakeClock(T0);
+        var hub = new NotificationHub([new HangingNotifier(), good], clock, null, TimeSpan.FromMilliseconds(100));
+        await hub.NotifyAsync("allarme", null, default);
+        Assert.Equal(new[] { "allarme" }, good.Texts);
+        var flaky = new FlakyNotifier(); var hub2 = new NotificationHub([flaky], clock);
+        await hub2.NotifyAsync("x", null, default); await hub2.NotifyAsync("x", null, default); await hub2.NotifyAsync("x", null, default);
+        Assert.Equal(new[] { "x", "x" }, flaky.Texts);                 // first failed (not suppressed), second delivered, third suppressed
+    }
+    [Fact] public async Task Email_StalledServer_FailsWithinTimeout_Scrubbed()
+    {
+        var settings = new EmailSettings { Enabled = true, Host = "smtp.test", To = "b@x.it", User = "a@x.it" };
+        var mail = new EmailNotifier(() => settings, () => "PW-SEGRETA", (_, _, _, ct) => Task.Delay(Timeout.Infinite, ct), TimeSpan.FromMilliseconds(100));
+        var (ok, message) = await mail.TestAsync(default);
+        Assert.False(ok); Assert.Contains("timeout", message); Assert.DoesNotContain("PW-SEGRETA", message);
+    }
+    sealed class HangingNotifier : INotifier
+    { public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct) => Task.Delay(Timeout.Infinite); }
+    sealed class FlakyNotifier : INotifier
+    {
+        public List<string> Texts { get; } = new(); int _n;
+        public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
+        { Texts.Add(text); return ++_n == 1 ? throw new IOException("giù") : Task.CompletedTask; }
+    }
     sealed class ThrowingNotifier : INotifier
     { public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct) => throw new IOException("giù"); }
 }

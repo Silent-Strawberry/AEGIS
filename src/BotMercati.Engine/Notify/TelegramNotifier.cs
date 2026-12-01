@@ -6,6 +6,7 @@ using BotMercati.Core.Time;
 using BotMercati.Engine.Bot;
 using BotMercati.Engine.Data;
 using BotMercati.Engine.Logging;
+using Microsoft.Extensions.Logging;
 
 namespace BotMercati.Engine.Notify;
 
@@ -21,10 +22,12 @@ public sealed class TelegramNotifier : INotifier
     readonly Func<string?> _token;
     readonly Func<string?> _chatId;
     readonly ITelegramCommands _commands;
+    readonly ILogger<TelegramNotifier>? _log;
     long _offset;
 
-    public TelegramNotifier(HttpClient http, Func<string?> token, Func<string?> chatId, ITelegramCommands commands)
-    { _http = http; _token = token; _chatId = chatId; _commands = commands; }
+    public TelegramNotifier(HttpClient http, Func<string?> token, Func<string?> chatId, ITelegramCommands commands,
+        ILogger<TelegramNotifier>? log = null)
+    { _http = http; _token = token; _chatId = chatId; _commands = commands; _log = log; }
 
     bool Configured(out string chat)
     {
@@ -32,7 +35,7 @@ public sealed class TelegramNotifier : INotifier
         return (_token() ?? "").Length > 0 && chat.Length > 0;
     }
 
-    string Scrub(string text) => LogScrubber.Scrub(text, [_token() ?? ""]);
+    string Scrub(string text, string? token = null) => LogScrubber.Scrub(text, [token ?? _token() ?? ""]);
 
     public async Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
     {
@@ -62,18 +65,28 @@ public sealed class TelegramNotifier : INotifier
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return 0; }
         }
 
-        using var doc = JsonDocument.Parse(body);
-        if (!doc.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array) return 0;
-        var updates = result.EnumerateArray().ToList();
-        if (updates.Count == 0) return 0;
-        _offset = Math.Max(_offset, updates.Max(u => u.GetProperty("update_id").GetInt64()) + 1);   // confirmed before handling: a command never runs twice
+        List<JsonElement> updates;
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array) { doc.Dispose(); return 0; }
+            updates = result.EnumerateArray().ToList();
+            if (updates.Count == 0) { doc.Dispose(); return 0; }
+            _offset = updates.Max(u => u.GetProperty("update_id").GetInt64()) + 1;   // confirmed before handling: within one process a command never runs twice
+        }
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            throw new InvalidOperationException("Risposta di Telegram non valida: " + Scrub(e.Message));
+        }
 
         foreach (var u in updates)
         {
             try { await HandleAsync(u, chat, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception) { /* one failed reply never blocks the rest */ }
+            catch (Exception e) { _log?.LogWarning("Aggiornamento Telegram non gestito: {Message}", Scrub(e.Message)); }   // one failed reply never blocks the rest
         }
+        doc.Dispose();
         return updates.Count;
     }
 
@@ -83,16 +96,20 @@ public sealed class TelegramNotifier : INotifier
         {
             if (!cb.TryGetProperty("message", out var cm) || ChatOf(cm) != chat) return;
             var data = cb.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
-            var reply = await RunAsync(() => ByCallbackAsync(data, ct)).ConfigureAwait(false);
+            var reply = await RunAsync(() => ByCallbackAsync(data, ct), ct).ConfigureAwait(false);
             if (cb.TryGetProperty("id", out var cid) && cid.GetString() is { } callbackId)
-                await CallAsync("answerCallbackQuery", new { callback_query_id = callbackId, text = "Ricevuto" }, ct).ConfigureAwait(false);
+            {
+                try { await CallAsync("answerCallbackQuery", new { callback_query_id = callbackId, text = "Ricevuto" }, ct).ConfigureAwait(false); }
+                catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
+                { _log?.LogWarning("answerCallbackQuery non riuscito: {Message}", Scrub(e.Message)); }   // best effort: the reply below is always sent
+            }
             await SendAsync(reply, null, ct).ConfigureAwait(false);
         }
         else if (u.TryGetProperty("message", out var m))
         {
             if (ChatOf(m) != chat) return;
             if (!m.TryGetProperty("text", out var t) || t.ValueKind != JsonValueKind.String) return;
-            var reply = await RunAsync(() => ByTextAsync(t.GetString()!, ct)).ConfigureAwait(false);
+            var reply = await RunAsync(() => ByTextAsync(t.GetString()!, ct), ct).ConfigureAwait(false);
             await SendAsync(reply, null, ct).ConfigureAwait(false);
         }
     }
@@ -100,10 +117,10 @@ public sealed class TelegramNotifier : INotifier
     static string? ChatOf(JsonElement message) =>
         message.TryGetProperty("chat", out var c) && c.TryGetProperty("id", out var id) ? id.GetRawText().Trim('"') : null;
 
-    async Task<string> RunAsync(Func<Task<string>> action)
+    async Task<string> RunAsync(Func<Task<string>> action, CancellationToken ct)
     {
         try { return await action().ConfigureAwait(false); }
-        catch (Exception e) when (e is not OperationCanceledException) { return $"Errore: {Scrub(e.Message)}"; }
+        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { return $"Errore: {Scrub(e.Message)}"; }
     }
 
     Task<string> ByTextAsync(string text, CancellationToken ct)
@@ -141,7 +158,7 @@ public sealed class TelegramNotifier : INotifier
             await SendAsync("Test Bot Mercati: notifiche Telegram attive.", null, ct).ConfigureAwait(false);
             return (true, "Messaggio di prova inviato");
         }
-        catch (Exception e) when (e is not OperationCanceledException) { return (false, Scrub(e.Message)); }
+        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { return (false, Scrub(e.Message)); }
     }
 
     /// <summary>POSTs one Bot API method. A failure is rethrown as a new exception with a scrubbed message and no inner exception.</summary>
@@ -152,11 +169,22 @@ public sealed class TelegramNotifier : INotifier
         {
             using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
             using var resp = await _http.PostAsync($"https://api.telegram.org/bot{token}/{method}", content, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) throw new HttpRequestException($"Telegram ha risposto {(int)resp.StatusCode} a {method}");
+            if (!resp.IsSuccessStatusCode)
+            {
+                var detail = "";
+                try
+                {
+                    using var err = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                    if (err.RootElement.TryGetProperty("description", out var dsc) && dsc.ValueKind == JsonValueKind.String) detail = ": " + dsc.GetString();
+                }
+                catch (Exception) { /* no readable description */ }
+                throw new HttpRequestException($"Telegram ha risposto {(int)resp.StatusCode} a {method}{detail}");
+            }
             return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception e) { throw new InvalidOperationException(Scrub(e.Message)); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) { throw new InvalidOperationException("Telegram non risponde (timeout)"); }
+        catch (Exception e) { throw new InvalidOperationException(Scrub(e.Message, token)); }
     }
 }
 

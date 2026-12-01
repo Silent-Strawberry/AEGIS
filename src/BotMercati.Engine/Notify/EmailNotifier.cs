@@ -11,11 +11,12 @@ public sealed class EmailNotifier : INotifier
     readonly Func<EmailSettings> _settings;
     readonly Func<string?> _password;
     readonly Func<EmailSettings, string?, MailMessage, CancellationToken, Task> _send;
+    readonly TimeSpan _timeout;
 
     /// <param name="send">Test seam; the default talks SMTP through <see cref="SmtpClient"/>.</param>
     public EmailNotifier(Func<EmailSettings> settings, Func<string?> password,
-        Func<EmailSettings, string?, MailMessage, CancellationToken, Task>? send = null)
-    { _settings = settings; _password = password; _send = send ?? SmtpSendAsync; }
+        Func<EmailSettings, string?, MailMessage, CancellationToken, Task>? send = null, TimeSpan? timeout = null)
+    { _settings = settings; _password = password; _send = send ?? SmtpSendAsync; _timeout = timeout ?? TimeSpan.FromSeconds(60); }
 
     static bool Ready(EmailSettings s) => s.Enabled && !string.IsNullOrWhiteSpace(s.Host) && !string.IsNullOrWhiteSpace(s.To);
 
@@ -35,7 +36,7 @@ public sealed class EmailNotifier : INotifier
             await DeliverAsync(s, "Test Bot Mercati: notifiche email attive.", null, ct).ConfigureAwait(false);
             return (true, "Messaggio di prova inviato");
         }
-        catch (Exception e) when (e is not OperationCanceledException) { return (false, Scrub(e.Message)); }
+        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { return (false, Scrub(e.Message)); }
     }
 
     async Task DeliverAsync(EmailSettings s, string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
@@ -43,9 +44,15 @@ public sealed class EmailNotifier : INotifier
         try
         {
             using var msg = BuildMessage(string.IsNullOrWhiteSpace(s.User) ? s.To! : s.User!, s.To!, text, buttons);
-            await _send(s, _password(), msg, ct).ConfigureAwait(false);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            linked.CancelAfter(_timeout);
+            await _send(s, _password(), msg, linked.Token).WaitAsync(_timeout, ct).ConfigureAwait(false);   // SendMailAsync has no timeout of its own
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+        {
+            throw new InvalidOperationException("Email: il server non risponde (timeout). La porta 465 (TLS implicito) non è supportata: usa 587 con STARTTLS");
+        }
         catch (Exception e) { throw new InvalidOperationException(Scrub(e.Message)); }   // no inner exception: it could carry the password
     }
 
@@ -53,7 +60,8 @@ public sealed class EmailNotifier : INotifier
 
     static async Task SmtpSendAsync(EmailSettings s, string? password, MailMessage msg, CancellationToken ct)
     {
-        using var client = new SmtpClient(s.Host, s.Port) { EnableSsl = true, Credentials = new NetworkCredential(s.User, password) };
+        using var client = new SmtpClient(s.Host, s.Port) { EnableSsl = true };
+        if (!string.IsNullOrWhiteSpace(s.User)) client.Credentials = new NetworkCredential(s.User, password);
         await client.SendMailAsync(msg, ct).ConfigureAwait(false);
     }
 

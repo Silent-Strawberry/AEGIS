@@ -17,13 +17,14 @@ public sealed class NotificationHub
     readonly IReadOnlyList<INotifier> _notifiers;
     readonly IClock _clock;
     readonly ILogger<NotificationHub>? _log;
+    readonly TimeSpan _channelTimeout;
     readonly Dictionary<string, DateTimeOffset> _sent = new(StringComparer.Ordinal);
     readonly object _gate = new();
     readonly Channel<(string Text, IReadOnlyList<(string Label, string Data)>? Buttons)> _queue =
         Channel.CreateUnbounded<(string Text, IReadOnlyList<(string Label, string Data)>? Buttons)>();
 
-    public NotificationHub(IEnumerable<INotifier> notifiers, IClock clock, ILogger<NotificationHub>? log = null)
-    { _notifiers = notifiers.ToList(); _clock = clock; _log = log; }
+    public NotificationHub(IEnumerable<INotifier> notifiers, IClock clock, ILogger<NotificationHub>? log = null, TimeSpan? channelTimeout = null)
+    { _notifiers = notifiers.ToList(); _clock = clock; _log = log; _channelTimeout = channelTimeout ?? TimeSpan.FromSeconds(90); }
 
     public async Task NotifyAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
     {
@@ -32,14 +33,18 @@ public sealed class NotificationHub
             var now = _clock.UtcNow;
             foreach (var old in _sent.Where(kv => now - kv.Value >= DedupeWindow).Select(kv => kv.Key).ToList()) _sent.Remove(old);
             if (_sent.TryGetValue(text, out var last) && now - last < DedupeWindow) return;
-            _sent[text] = now;
         }
-        foreach (var n in _notifiers)
-        {
-            try { await n.SendAsync(text, buttons, ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception e) { _log?.LogWarning("Notifica non inviata ({Channel}): {Message}", n.GetType().Name, e.Message); }   // never journaled: no loops
-        }
+        // All channels at once, each bounded: a stalled channel never blocks the others or the queue.
+        var results = await Task.WhenAll(_notifiers.Select(n => TrySendAsync(n, text, buttons, ct))).ConfigureAwait(false);
+        if (results.Length == 0 || results.Any(r => r))
+            lock (_gate) _sent[text] = _clock.UtcNow;                   // a text no channel delivered is not suppressed
+    }
+
+    async Task<bool> TrySendAsync(INotifier n, string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
+    {
+        try { await n.SendAsync(text, buttons, ct).WaitAsync(_channelTimeout, ct).ConfigureAwait(false); return true; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception e) { _log?.LogWarning("Notifica non inviata ({Channel}): {Message}", n.GetType().Name, e.Message); return false; }   // never journaled: no loops
     }
 
     public void Enqueue(string text, IReadOnlyList<(string Label, string Data)>? buttons = null) => _queue.Writer.TryWrite((text, buttons));
