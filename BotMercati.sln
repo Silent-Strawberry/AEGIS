@@ -13,6 +13,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BotMercati.Tests", "tests\B
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BotMercati.Engine", "src\BotMercati.Engine\BotMercati.Engine.csproj", "{05FAF0DB-A080-40F0-B793-6E6BC6E7E503}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BotMercati.Desktop", "src\BotMercati.Desktop\BotMercati.Desktop.csproj", "{17B2E78C-72E6-4076-B375-9E7E18EDA8B4}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -34,10 +36,15 @@ Global
 		{05FAF0DB-A080-40F0-B793-6E6BC6E7E503}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{05FAF0DB-A080-40F0-B793-6E6BC6E7E503}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{05FAF0DB-A080-40F0-B793-6E6BC6E7E503}.Release|Any CPU.Build.0 = Release|Any CPU
+		{17B2E78C-72E6-4076-B375-9E7E18EDA8B4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{17B2E78C-72E6-4076-B375-9E7E18EDA8B4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{17B2E78C-72E6-4076-B375-9E7E18EDA8B4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{17B2E78C-72E6-4076-B375-9E7E18EDA8B4}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{6224A7EB-7494-4D25-A311-7C57C74FFBD7} = {FCC3AAC6-7B3D-4B4F-AA1D-2B243A09A16E}
 		{B2266A28-1377-4A2B-B8A7-362740778B7E} = {D34BDCD7-D05E-4119-BFCC-C886A188DA2F}
 		{05FAF0DB-A080-40F0-B793-6E6BC6E7E503} = {FCC3AAC6-7B3D-4B4F-AA1D-2B243A09A16E}
+		{17B2E78C-72E6-4076-B375-9E7E18EDA8B4} = {FCC3AAC6-7B3D-4B4F-AA1D-2B243A09A16E}
 	EndGlobalSection
 EndGlobal

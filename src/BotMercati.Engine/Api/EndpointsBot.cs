@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using BotMercati.Core.Calendar;
 using BotMercati.Core.Model;
 using BotMercati.Core.Tax;
@@ -52,6 +53,26 @@ internal static class EndpointsBot
         });
 
         api.MapGet("/hud", Hud);
+
+        api.MapPost("/engine/shutdown", Shutdown);
+    }
+
+    /// <summary>
+    /// Task 27: graceful engine stop for the desktop app. Token + Origin are checked by the middleware; loopback only
+    /// (defence in depth: a LAN session cookie would otherwise pass). The 202 goes out before <c>StopApplication</c>, which
+    /// makes <c>RunAsync</c> stop the host so <c>BotRunner.StopAsync</c> marks the clean shutdown.
+    /// </summary>
+    static IResult Shutdown(HttpContext ctx, IHostApplicationLifetime life, Journal journal)
+    {
+        if (ctx.Connection.RemoteIpAddress is not { } ip || !IPAddress.IsLoopback(ip))
+            return ApiHelpers.Error(403, "loopback_only", "Consentito solo da questo PC.");
+        journal.Write("manual", "Arresto del motore richiesto dall'app desktop");
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(200);
+            life.StopApplication();
+        });
+        return Results.Json(new { ok = true }, statusCode: StatusCodes.Status202Accepted);
     }
 
     /// <summary>

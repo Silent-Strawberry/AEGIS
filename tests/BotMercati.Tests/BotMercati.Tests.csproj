@@ -4,6 +4,7 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
 
   <ItemGroup>
@@ -23,12 +24,25 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Update="Fixtures\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\BotMercati.Core\BotMercati.Core.csproj" />
     <ProjectReference Include="..\..\src\BotMercati.Engine\BotMercati.Engine.csproj" />
+    <ProjectReference Include="..\..\src\BotMercati.Desktop\BotMercati.Desktop.csproj" />
   </ItemGroup>
+
+  <!-- Same as the Desktop project: WebView2's transitive WPF reference conflicts with the WinForms profile (MSB3277). -->
+  <Target Name="DropWebView2Wpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
 
 </Project>

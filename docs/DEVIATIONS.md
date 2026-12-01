@@ -979,3 +979,27 @@ Done: Informazioni reads `/api/settings/security` too. With LAN access on, it re
 ## UI polish — il/l'/lo in the crypto-share alert (controller ruling, fix round 1)
 Plan: `Le crypto valgono …, il {pct} del patrimonio dichiarato: oltre il {pct} (solo un avviso)`.
 Done: `ItalianNumber.WithIl` (same rule as `WithDel`): `l'11,0%`, `l'8,0%`, `lo 0,5%`, `il 18,0%`, `il 20,0%`. The alert reads e.g. `…, l'11,0% del patrimonio dichiarato: oltre l'8,0% (solo un avviso)`.
+
+## Task 27 — desktop logs pruned (ruling P18)
+Plan: `DesktopLog.Write` only appended to `desktop-yyyyMMdd.log`, so desktop logs grew without limit.
+Reality: spec l.106 requires rotation; the engine prunes only `engine-*.log` (Task 12).
+Done: after appending, the first write to a given UTC day's file in this process keeps the newest 10 `desktop-*.log` in `Logs` (ordinal name order, today's file included) and deletes the rest; `IOException`/`UnauthorizedAccessException` are swallowed and engine logs are never touched. An internal overload `Write(line, logs, now)` makes it testable; extra test `DesktopLogTests`.
+
+## Task 27 — make_icon.ps1 ASCII-only, icon before the csproj (rulings P61, P68)
+Done: `make_icon.ps1` is pure ASCII (Windows PowerShell 5.1 reads BOM-less scripts as cp1252). Step 2 ran right after the project and solution wiring of Step 1; `ApplicationIcon` and the `EmbeddedResource` were added to the csproj only once `botmercati.ico` existed. `Program.cs` is in `namespace BotMercati.Desktop`.
+
+## Task 27 — WebView2 WPF reference dropped (MSB3277)
+Plan: `dotnet add package Microsoft.Web.WebView2 --version 1.0.2903.40` in a WinForms project.
+Reality: the package's build targets reference `Microsoft.Web.WebView2.Wpf.dll` for every .NET 5+ project. It needs WindowsBase 5.0 (WPF), which the WinForms profile lacks, so the Desktop and Tests builds raised warning MSB3277 (WindowsBase 4.0 vs 5.0).
+Done: a `DropWebView2Wpf` target (`BeforeTargets="ResolveAssemblyReferences"`) in both csproj files removes that one reference. Core and WinForms WebView2 assemblies are unchanged; the build has 0 warnings and the Wpf dll is no longer copied.
+
+## Task 27 — exit order, window fallback, desktop log lines
+Plan: "Esci" → Yes → `StopOwnedEngineAsync`, then exit (cancel the supervisor, hide and dispose the icon, `ExitThread`).
+Reality: while the owned engine stops, a still-running watchdog would see it down and start it again (the policy only waits while the process is alive).
+Done: once the user has answered Yes or No, the watchdog and the 2 s poll are cancelled first, then the engine is stopped (Yes), then the icon is hidden and disposed and `ExitThread` runs. Cancel still leaves everything running. While it stops, the tooltip reads `Bot Mercati — arresto del motore…`. Session end works the same way, without dialogs.
+When WebView2 cannot be used, the window is disposed after its Load. Later "Apri" opens the browser, as the brief says.
+`DesktopLog` also writes `App desktop avviata` / `App desktop chiusa`, `Finestra aperta (WebView2 <version>)`, `Motore raggiungibile` / `Motore non raggiungibile` (health changes), the shutdown request and the engine's exit code, and the exception text of a failed watchdog iteration. No URL and no token is ever logged (a blocked or external URL may carry `?token=`).
+`StopOwnedEngineAsync` returns true when the owned engine is no longer running, and false when this app started none.
+
+## Task 27 — extra tests
+Done: `EngineShutdownTests.Shutdown_LanSession_Refused403LoopbackOnly`: a valid LAN session cookie passes the middleware, and the route still answers 403 `loopback_only`, journals nothing and does not stop the host. `ScheduledTaskProbeMappingTests`: the COM state mapping (4/2 running, 3 ready, 1 or disabled → Disabled, `0x80070002`/`FileNotFoundException` → NotRegistered). `DesktopLogTests` (P18). Pinned brief tests are unchanged.
