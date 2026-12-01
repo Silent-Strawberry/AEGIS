@@ -764,3 +764,28 @@ Done:
 - **Market sources.** `MarketRefresher` gains a third optional parameter, `Journal? journal`. Each source journals `"Errore nell'aggiornamento {fonte}: {msg}"` once per failure streak; a source with nothing due neither ends nor extends a streak. `RefreshAsync` no longer rethrows, so the quotes loop keeps its 20 s cadence.
 - **Startup resilience.** The end of `StartupAsync` is guarded: the restart and warning journal writes, the notification and `Publish("status")` each log their own failure. A failed startup reconcile marks the crypto loop as failing, so the first failing cycle of the same outage does not alert again.
 - **Shared registration.** The new `ServiceSetup.AddBotRunner()` (hosted `BotRunner` plus a 15 s `ShutdownTimeout`) is called by both `Program` and the hosted-runner test.
+
+## Task 23 — api.js `get` takes no body (ruling P63)
+Plan: the brief's wrappers read as `get(path, body?, opts?)`.
+Reality: `get(url, { timeoutMs })` would send the options as a GET body, fetch would throw and the UI would show `offline`.
+Done: `get(path, opts?)`; `post/put/patch(path, body?, opts?)`. `request` never attaches a body for GET or HEAD. Quiet GETs use `get(path, { quiet: true })`.
+
+## Task 23 — node:test runs with the TAP reporter (ruling P62)
+Plan: `node --test @paths`.
+Reality: the portable node (v26.13.1) prints `ℹ pass N` with its default reporter when piped, so `# pass 8` never appears.
+Done: `run-ui-checks.ps1` runs `node --test --test-reporter=tap @paths`; pass or fail is decided by `$LASTEXITCODE` only.
+
+## Task 23 — PowerShell script encoding (ruling P61)
+Plan: no encoding rule.
+Reality: Windows PowerShell 5.1 reads BOM-less scripts as cp1252.
+Done: `tests/ui/run-ui-checks.ps1` is pure ASCII (messages already were). Task 28 pins it.
+
+## Task 23 — stale-data banner follows the server's per-quote flags (ruling P64)
+Plan: banner and `.stale` on `#last-update` from `isStale(lastDataAt, 120)`.
+Reality: `lastDataAt` is the newest quote of any market, so a stocks-only user would see a permanent false banner.
+Done: both follow the `stale` flags of the live-column quotes (`/api/hud` plus SSE `quote`). The banner shows when a quote with a non-null `asOf` is stale and names the oldest such `asOf`; `lastDataAt == null` shows `Dati di mercato non ancora disponibili.` It re-renders on status, connection, quote and HUD refresh. `isStale` stays in `format.js`.
+
+## Task 23 — SSE quote merge (ruling P46)
+Plan: SSE `quote` updates rows.
+Reality: SSE quotes carry no `spark`.
+Done: the live column merges an SSE quote into the existing row by `symbol` (last, change, asOf, stale) and never overwrites or clears `spark`.

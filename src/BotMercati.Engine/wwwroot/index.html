@@ -1,1 +1,24 @@
-<!doctype html><html lang="it"><head><meta charset="utf-8"><title>Bot Mercati</title></head><body><p>Bot Mercati</p></body></html>
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bot Mercati</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail"><img class="rail-logo" src="logo.svg" alt="Bot Mercati"><nav id="nav" aria-label="Viste"></nav><button id="stop-btn" class="stop" type="button">STOP</button></aside>
+  <header class="topbar" id="topbar"></header>
+  <div class="banners" id="banners"></div>
+  <main class="view" id="view" tabindex="-1"></main>
+  <aside class="live" id="live" aria-label="Mercato live"></aside>
+</div>
+<div class="watermark" id="watermark" aria-hidden="true">SIMULAZIONE</div>
+<section class="log-panel" id="log-panel" hidden aria-label="Log"></section>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<dialog class="modal" id="modal"></dialog>
+</body>
+</html>

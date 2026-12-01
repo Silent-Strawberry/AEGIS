@@ -31,6 +31,17 @@ public static class EngineHost
         return list;
     }
 
+    // Module scripts need a JavaScript MIME type under nosniff (Task 23).
+    static Microsoft.AspNetCore.StaticFiles.FileExtensionContentTypeProvider UiContentTypes()
+    {
+        var p = new Microsoft.AspNetCore.StaticFiles.FileExtensionContentTypeProvider();
+        p.Mappings[".js"] = "text/javascript; charset=utf-8";
+        p.Mappings[".mjs"] = "text/javascript; charset=utf-8";
+        p.Mappings[".css"] = "text/css; charset=utf-8";
+        p.Mappings[".svg"] = "image/svg+xml";
+        return p;
+    }
+
     // Returns an unstarted app. Tests may map endpoints and replace services (configure runs last).
     public static WebApplication Build(EngineOptions options, Action<WebApplicationBuilder>? configure = null)
     {
@@ -110,7 +121,11 @@ public static class EngineHost
         _ = app.Services.GetRequiredService<SqlitePoolReleaser>();   // instantiate so the container disposes it with the host
         app.UseMiddleware<SecurityMiddleware>();
         app.UseRouting();
-        app.UseStaticFiles();   // after routing so the "/index.html" endpoint wins over the raw file
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            ContentTypeProvider = UiContentTypes(),
+            OnPrepareResponse = c => c.Context.Response.Headers.CacheControl = "no-cache",   // WebView2 must not keep stale views after an update
+        });   // after routing so the "/index.html" endpoint wins over the raw file
         app.MapSecurityEndpoints();
         app.MapBotMercatiApi();
         var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Engine");
