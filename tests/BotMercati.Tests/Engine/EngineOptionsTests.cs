@@ -22,4 +22,11 @@ public class EngineOptionsTests
         Assert.Equal((@"D:\bm\data\config.json", @"D:\bm\data\secrets.bin", @"D:\bm\data\botmercati.db"), (p.ConfigFile, p.SecretsFile, p.Database));
         Assert.Equal((@"D:\bm\data\backups", @"D:\bm\data\logs", @"D:\bm\webview2"), (p.Backups, p.Logs, p.WebView2));
     }
+    // Task 29: a console created only for the task-started engine is released; a terminal's shared console is not.
+    [Fact] public void HeadlessConsole_DetachesOnlyAnOwnConsole()
+    {
+        Assert.True(HeadlessConsole.ShouldDetach(1));
+        Assert.False(HeadlessConsole.ShouldDetach(0));   // no console (started by the desktop app with CreateNoWindow)
+        Assert.False(HeadlessConsole.ShouldDetach(2));   // shared with the PowerShell that started it
+    }
 }

@@ -16,6 +16,7 @@ internal static class Program
         }
 
         if (options.SelfTest) return await SelfTestAsync(options);   // no mutex: it also runs next to a running engine
+        if (options.Headless) HeadlessConsole.DetachIfOwn();         // no closable console window when the task starts it
 
         using var mutex = new Mutex(true, @"Global\BotMercati.Engine", out var created);
         if (!created)

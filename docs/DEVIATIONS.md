@@ -1421,3 +1421,8 @@ Done:
 - The mode pill is now a switch: SIMULAZIONE | REALE. It never activates REALE by itself. Towards REALE it opens the Crypto view, where the requirements and the protected activation are (password + ATTIVA). Towards SIMULAZIONE it asks first, then posts mode=paper.
 - The watermark shows in both modes ("SIMULAZIONE" / "REALE") in the mode colour.
 - The accent colour follows the mode: orange (#f97316) in SIMULAZIONE and purple (#8b5cf6) in REALE. It colours primary buttons, the active view, tabs, focus, inputs, button hover edges and checkboxes.
+
+## Task 29 — Finestra della console del motore (account senza password)
+Plan: the task runs the console engine in session 0 (a stored-password task), so no window appears.
+Reality: on NERV the task uses an interactive logon, so Windows gave the engine its own visible console window. Closing that window ended the engine with 0xC000013A. Nothing restarted it until the next sign-in: the 5-minute repetition of a logon trigger only begins at sign-in.
+Done: with `--headless`, the engine releases a console that only it uses (`FreeConsole`; output then goes to `TextWriter.Null`, and the file log is unchanged). The window closes by itself right after start. A console shared with a terminal, when the engine is started by hand, is left alone. Test: `EngineOptionsTests.HeadlessConsole_DetachesOnlyAnOwnConsole`.
