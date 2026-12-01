@@ -1407,3 +1407,8 @@ Done: no code change; such a sale is fixed with Modifica and Registra vendita.
 
 ## Final review residual 2 — parked: halt base of a merged crypto position
 The halt base values the assigned coins of a merged position (bot-bought plus assigned, R1) at the bot's pre-blend entry price rather than at the hand-over price, so the limits can be somewhat tighter or looser than intended. Parked by the reviewer as minor.
+
+## Task 29 — Account Windows senza password (installazione su NERV)
+Plan: the "BotMercati Engine" task runs at boot without logon, registered with the user's stored Windows password.
+Reality: NERV's Windows account has no password. Windows refuses a stored blank password for a background (batch) logon, so the plan's registration cannot succeed there.
+Done: install.ps1 accepts an empty password in the credential prompt. It then registers the same task with an Interactive principal and an AtLogOn trigger for that user, keeping the same 30 s delay, 5-minute repetition and settings. On an account without a password, Windows signs in automatically at boot, so the engine still starts with the PC. It runs in the user's session, not session 0, and keeps the same DPAPI keys and %LOCALAPPDATA%. An account with a password keeps the boot-without-logon task.

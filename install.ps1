@@ -72,7 +72,8 @@ Questo script modifica il sistema di questo PC:
   1. copia il programma in $App
   2. crea il collegamento "Bot Mercati" sul Desktop e nel menu Start
   3. registra l'attività pianificata "BotMercati Engine": avvia il motore all'accensione del PC,
-     anche senza accesso, con il tuo account Windows (chiede una volta la password di Windows, non il PIN)
+     anche senza accesso, con il tuo account Windows (chiede una volta la password di Windows, non il PIN;
+     se l'account non ha password, lascia il campo vuoto: il motore partirà all'accesso a Windows)
   4. avvia l'app Bot Mercati quando accedi a Windows (valore "BotMercati" nella chiave Run)
   5. avvia subito il motore
 Se è un aggiornamento, prima chiude l'app e ferma il motore: gli stop di emergenza già piazzati restano sull'exchange.
@@ -121,27 +122,42 @@ try {
         $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
         $cred = $null
         $sid = $null
+        $atLogon = $false
         for ($attempt = 1; $attempt -le 3 -and -not $registered; $attempt++) {
-            $cred = Get-Credential -UserName "$env:USERDOMAIN\$env:USERNAME" -Message "Password di Windows (non il PIN) per avviare Bot Mercati all'accensione, anche senza accesso"
+            $cred = Get-Credential -UserName "$env:USERDOMAIN\$env:USERNAME" -Message "Password di Windows (non il PIN) per avviare Bot Mercati all'accensione, anche senza accesso. Se il tuo account non ha password, lascia il campo vuoto e premi OK."
             if (-not $cred) { Write-Warning "Nessuna password inserita (tentativo $attempt di 3)."; continue }
             # The task must run as the user of this session (same %LOCALAPPDATA%, HKCU and DPAPI keys).
             try { $sid = ([Security.Principal.NTAccount]$cred.UserName).Translate([Security.Principal.SecurityIdentifier]) } catch { $sid = $null }
             if ($sid -ne $me) { Write-Warning "La password deve essere quella dell'utente che usa Bot Mercati. (tentativo $attempt di 3)"; continue }
             try {
-                Register-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -Description 'Motore di Bot Mercati (24/7)' -Action $action -Trigger $trigger -Settings $settings `
-                    -User $cred.UserName -Password $cred.GetNetworkCredential().Password -RunLevel Limited -Force | Out-Null
+                if ($cred.GetNetworkCredential().Password -eq '') {
+                    # Account without a password: Windows refuses a stored blank password for a background logon.
+                    # The engine then starts at this user's sign-in (automatic at boot on an account without a password).
+                    $atLogon = $true
+                    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $cred.UserName
+                    $trigger.Delay = 'PT30S'
+                    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At '2026-01-01T00:00' -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
+                    $principal = New-ScheduledTaskPrincipal -UserId $cred.UserName -LogonType Interactive -RunLevel Limited
+                    Register-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -Description 'Motore di Bot Mercati (24/7)' -Action $action -Trigger $trigger -Settings $settings `
+                        -Principal $principal -Force | Out-Null
+                } else {
+                    Register-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -Description 'Motore di Bot Mercati (24/7)' -Action $action -Trigger $trigger -Settings $settings `
+                        -User $cred.UserName -Password $cred.GetNetworkCredential().Password -RunLevel Limited -Force | Out-Null
+                }
                 $registered = $true
             } catch {
                 Write-Warning "Attività non registrata (tentativo $attempt di 3): $($_.Exception.Message)"
             }
         }
         if (-not $registered) { throw "Password non accettata: attività non registrata. Riesegui install.ps1." }
+        if ($atLogon) { Write-Host "Account senza password: il motore partirà all'accesso a Windows (automatico all'accensione)." }
 
         # On Windows 10 an omitted repetition duration means "indefinitely"; clear it if Windows stored one.
         $task = Get-ScheduledTask -TaskName $TaskName -TaskPath '\'
         if ($task.Triggers[0].Repetition.Duration) {
             $task.Triggers[0].Repetition.Duration = ''
-            Set-ScheduledTask -InputObject $task -User $cred.UserName -Password $cred.GetNetworkCredential().Password | Out-Null
+            if ($atLogon) { Set-ScheduledTask -InputObject $task | Out-Null }
+            else { Set-ScheduledTask -InputObject $task -User $cred.UserName -Password $cred.GetNetworkCredential().Password | Out-Null }
         }
 
         # Read + run for the user, so the non-elevated desktop and /api/settings/autostart can read the task and start it.
