@@ -628,9 +628,79 @@ Done: the handler sets `no-cache`, the client receives the stricter `no-store`; 
 ## Task 21 — request bodies, error filter and shared builders
 Plan: minimal-API body binding; endpoint files only.
 Reality: binding failures answer an empty 400 and an unexpected exception an empty 500, against "every error carries an Italian message".
-Done: handlers read JSON bodies themselves (malformed → 422 `invalid_request`; empty → no body, so a password route without a body answers 409/401). A group filter maps an escaped `ArgumentException` to 422 and anything else to 500 `{ error: "internal_error", message }` with secrets scrubbed. Shared helpers live in `Api/EndpointsCommon.cs` (matches `Api/Endpoints*.cs`): `ApiHelpers` and the `ApiViews` singleton (status, quote, order, journal, alert, suggestion and stock-row builders; Task 22 uses `Status()` and `BuildQuoteDto`). `ExchangeProvider` has an internal constructor with public/live adapter factories for tests.
+Done: handlers read JSON bodies themselves (malformed → 422 `invalid_request`; empty → no body, so a password route without a body answers 409/401). A group filter turns any escaped exception into 500 `{ error: "internal", message: "Errore interno" }` and logs it with the exception (the engine's logger scrubs secrets); known validation errors are mapped to 422 at their call sites (fix round 1, I4). Shared helpers live in `Api/EndpointsCommon.cs` (matches `Api/Endpoints*.cs`): `ApiHelpers` and the `ApiViews` singleton (status, quote, order, journal, alert, suggestion and stock-row builders; Task 22 uses `Status()` and `BuildQuoteDto`). `ExchangeProvider` has an internal constructor with public/live adapter factories for tests.
 
 ## Task 21 — details the brief left open
 Plan: unspecified.
 Reality: each needed a choice.
-Done: the paper reset also deletes kv `bot.peak:paper` and today's `bot.daystart:paper:*` (an old peak would halt the new portfolio for drawdown at once); a failed connection test records `LastTestOk = false` with `LastTestAt`; the stock-symbol rule (.MI or a plain US ticker) also applies to manual holdings, CSV rows (per-row error), tax-category keys, backtest and estimate symbols; backtests and estimates use only completed candles with positive prices (crypto cached under the paper adapter's exchange id, which is the configured id in production); `PUT /api/settings/risk` rejects non-positive limits and fractions above 1 (422); HUD stale alerts cover only shown symbols the hub has data for; the journal CSV keeps raw kind and market values, newest first; `GET /api/journal` caps `limit` at 5000.
+Done: the paper reset also deletes kv `bot.peak:paper` and today's `bot.daystart:paper:*` (an old peak would halt the new portfolio for drawdown at once); a failed connection test records `LastTestOk = false` with `LastTestAt`; the stock-symbol rule (.MI or a plain US ticker) also applies to manual holdings, CSV rows (per-row error), tax-category keys, backtest and estimate symbols; backtests and estimates use only completed candles with positive prices (crypto cached under the paper adapter's exchange id, which is the configured id in production); `PUT /api/settings/risk` rejects non-positive limits and fractions above 1 (422); HUD stale alerts cover only shown symbols the hub has data for; the journal CSV is newest first (its `Tipo`/`Mercato` use the UI labels since fix round 1, R17); `GET /api/journal` caps `limit` at 5000.
+
+## Task 21 — API edits of live positions wait for the crypto cycle (fix round 1 ruling)
+Plan: `PUT /api/crypto/settings` changed live positions under `lock (store)` only.
+Reality: the cycle reads a position, awaits the candle fetch and writes it back (stop, highest price); the reconciler writes fills. An edit in between was lost, and a deleted position could come back.
+Done: Task 17's `CryptoBot` gains `public Task<T> EditBetweenCyclesAsync<T>(Func<T> edit, CancellationToken ct)`, which runs `edit` under the existing cycle gate (the reconciler only runs inside a cycle). The settings PUT runs in it (gate first, then `lock (store)`; nothing awaits inside the lock), plans the P50 deltas from the old list, saves config.json first (restoring the in-memory values if the save fails) and only then writes the positions. A decrease or removal of an assigned holding with any open REALE order on that symbol is refused with 422 "Prima rimuovi gli stop di emergenza e attendi la chiusura degli ordini REALI su {symbol}"; increases stay allowed.
+
+## Task 21 — the managed flag is set under the advisor gate (fix round 1 ruling)
+Plan: `PATCH /api/stocks/portfolio/{id}` did Get then Upsert.
+Reality: a running stock cycle, an execution or an added holding could write the old flag back.
+Done: Task 19's `StockAdvisor` gains `public Task<StockPositionRecord?> SetManagedByBotAsync(long id, bool managed, CancellationToken ct)` (under its gate: re-read, upsert, journal `manual`; null = 404). The PATCH calls it.
+
+## Task 21 — unexpected exceptions are 500 and logged (fix round 1 ruling)
+Plan: the error filter mapped every escaped `ArgumentException` to an unlogged 422.
+Reality: a programming error looked like a validation error and left no trace.
+Done: the filter answers 500 `{ error: "internal", message: "Errore interno" }` and logs the exception (scrubbed by the engine's logger). Local 422 catches: `LiveGate.Evaluate`/`Activate` (live-eligibility, mode), the tax ledgers built from `OpeningLosses` (HUD, tax summary), plus the existing ones (strategy, backtester, holdings, executions, tax settings).
+
+## Task 21 — exchange change and paper reset run between two cycles (fix round 1 ruling)
+Plan: the P55 save and the paper reset ran while a cycle could be using the paper account.
+Reality: a cycle could place or fill paper orders on the account being reset.
+Done: after the outside-lock `StopAsync`, the key/exchange save and the synchronous reset steps (`PaperReset.Run`) run inside `CryptoBot.EditBetweenCyclesAsync`, for both `PUT /api/crypto/connection` and `POST /api/sim/paper/reset`; the live-state check is repeated inside it, and an exchange change publishes SSE `status`.
+
+## Task 21 — connection test results only for the settings tested (fix round 1 ruling)
+Plan: the test always recorded `LastTestOk` and the capabilities.
+Reality: keys or exchange saved during a slow test would inherit its result.
+Done: the exchange id and API key are captured at the start; if either changed by the end, nothing is recorded (no `LastTestOk`, no `crypto.capabilities`) and the answer is `ok: false`, "Le impostazioni dell'exchange sono cambiate durante il test: ripeti il test.".
+
+## Task 21 — the live gate treats an empty hash as not set (fix round 1 ruling)
+Plan: Task 18's `password` check tested `PasswordHash != null`.
+Reality: carry-over 7 treats `""` as not set everywhere else.
+Done: `LiveGate.Evaluate` uses `!string.IsNullOrEmpty(PasswordHash)`; nothing else in LiveGate changes.
+
+## Task 21 — password for retargeting the SMTP password and for opening LAN (fix round 1 ruling)
+Plan: `PUT /api/notify` needed the password only when a secret was sent; `PUT /api/settings/security` enabled LAN without it.
+Reality: pointing a stored SMTP password at another server or user would send it there; LAN access widens who can reach the engine.
+Done: `PUT /api/notify` needs the app password (`password`, also accepted as `currentPassword`) when the email host or user changes while an SMTP password is stored; `PUT /api/settings/security` needs `currentPassword` to turn LAN on once a password exists. Codes as for the protected routes: 401 `wrong_password`, 409 `password_not_set`. The UI (Tasks 25/26) must send it in those cases.
+
+## Task 21 — passphrase, opening losses, balances (fix round 1 rulings)
+Plan: an empty passphrase removed the stored one and was never required; an omitted `openingLosses` cleared the list; a balance failure answered an empty list.
+Reality: OKX needs a passphrase; the UI sends `passphrase: null` when the field is left empty; a partial tax PUT erased the zainetto; the UI could not say why there were no balances.
+Done: `PUT /api/crypto/connection`: null keeps the stored passphrase, "" clears it, and an exchange whose profile `RequiresPassphrase` (myokx) without one is 422. `PUT /api/settings/tax`: an omitted `openingLosses` keeps the stored list. `GET /api/crypto/balances` on a failure answers `{ asOf: null, items: [], message: "Exchange non raggiungibile: …" }` (scrubbed; `message` only then). `PUT /api/settings/risk` updates `hub.CryptoMaxAgeSeconds` inside the config lock.
+
+## Task 21 — exchange provider: REALE needs keys, Reset keeps paper, adapters log (fix round 1 ruling)
+Plan: `Reset()` dropped the keyed and the paper adapters; `For(Live)` built a keyless adapter without keys; the adapters had no logger.
+Reality: a second paper adapter for the same id would share kv `paper.state.{id}` with the one a cycle still holds; a keyless REALE adapter fails later and less clearly.
+Done: `Reset()` drops only the REALE adapter (paper is rebuilt only when the exchange id changes, one instance per id); `For(Live)` without stored keys throws `ExchangeException("Chiavi API non impostate")`; an optional `ILoggerFactory` (constructor) gives the ccxt adapters a logger (scrubbed by the engine's logger). STOP in REALE without keys still stops the bot and journals that open orders could not be cancelled; removing emergency stops then answers 422 with that message.
+
+## Task 21 — the Telegram client is owned by the container (fix round 1 ruling)
+Plan: the 40 s `HttpClient` was created inside the notifier factory and never disposed.
+Reality: it outlived the host.
+Done: it is a keyed singleton (`"telegram"`), disposed with the container.
+
+## Task 21 — candle downloads memoized per day, failures logged (fix round 1 ruling)
+Plan: an incomplete cache refetched on every backtest/estimate and swallowed errors silently.
+Reality: Kraken's 720-candle limit refetched every time; a failing source left no trace and `no_data` gave no cause.
+Done: kv `candles.fetched:{source}:{symbol}` = "{UTC date}|{from}" after a successful download; the same day, a start at or after that `from` is not downloaded again. A failed download is logged (scrubbed) and its cause is appended to `no_data` ("Download non riuscito: …").
+
+## Task 21 — CSV import and backtest input limits (fix round 1 rulings)
+Plan: the import buffered the whole body before checking 5 MB and only `ArgumentException` was a row error; the backtest accepted any `to`, any span and found duplicates only in the Backtester.
+Reality: a large body was fully buffered; another row failure aborted the import without its journal line; a far-future or decades-long backtest wasted downloads.
+Done: import: `Content-Length` over 5 MB is refused before reading, `IHttpMaxRequestBodySizeFeature` is lowered, and the body is read up to 5 MB + 1 byte (422 "File CSV troppo grande (massimo 5 MB)."); any per-row exception is that row's error (unexpected ones logged), rows run with `CancellationToken.None`, and the summary journal line is always written. Backtest: `to` after today (Rome), a span over 15 years and duplicate symbols are 422 before any fetch.
+
+## Task 21 — request enums must be names; CSV labels; null doubles (fix round 1 rulings)
+Plan: the HTTP options accepted integer enum values; the journal CSV used raw kinds; `null` read into a `double` became NaN.
+Reality: `"regime": 7` stored an undefined enum; the export did not read like the Diario and a cell starting with `=` could run as an Excel formula; a missing number silently became NaN.
+Done: the API's `JsonStringEnumConverter` has `allowIntegerValues: false` (plus `Enum.IsDefined` checks on request regimes and loss baskets): 422. CSV `Tipo`/`Mercato` use the UI's Italian labels and a cell starting with `=`, `+`, `-` or `@` gets a leading `'`. `NanAsNullDoubleConverter.Read` throws `JsonException` for anything but a number (`double?` still reads null).
+
+## Task 21 — test hooks in the shared fakes (fix round 1)
+Plan: `FakeExchange` (Task 16) and `ScriptedStockData` (Task 19) returned at once.
+Reality: the I1/I3 race tests need a cycle paused inside its candle fetch.
+Done: `FakeExchange.BeforeAsync` (awaited at the start of `GetDailyCandlesAsync` and `GetBalancesAsync` with the method name) and `ScriptedStockData.BeforeDaily`; both null by default, so existing tests are unchanged.

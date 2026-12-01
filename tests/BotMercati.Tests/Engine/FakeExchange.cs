@@ -43,6 +43,8 @@ public sealed class FakeExchange : ICryptoExchange
     public Exception? FailAlways { get; set; }
     /// <summary>When set, <see cref="GetFillsSinceAsync"/> returns at most this many fills, oldest first (an unpaginated exchange page).</summary>
     public int? FillsPageSize { get; set; }
+    /// <summary>Awaited at the start of <see cref="GetDailyCandlesAsync"/> and <see cref="GetBalancesAsync"/> with the method name (tests of API edits racing a cycle).</summary>
+    public Func<string, Task>? BeforeAsync { get; set; }
 
     /// <summary>Time = clock.UtcNow; <paramref name="last"/> defaults to (bid + ask) / 2.</summary>
     public void SetQuote(string symbol, decimal bid, decimal ask, decimal? last = null)
@@ -100,12 +102,18 @@ public sealed class FakeExchange : ICryptoExchange
         return new OrderBookTop(q.Bid, q.Ask, DefaultDepthEur, DefaultDepthEur, q.Time);
     });
 
-    public Task<IReadOnlyList<Candle>> GetDailyCandlesAsync(string symbol, DateTimeOffset since, CancellationToken ct) =>
-        Run<IReadOnlyList<Candle>>(nameof(GetDailyCandlesAsync), () =>
+    public async Task<IReadOnlyList<Candle>> GetDailyCandlesAsync(string symbol, DateTimeOffset since, CancellationToken ct)
+    {
+        if (BeforeAsync is { } before) await before(nameof(GetDailyCandlesAsync));
+        return await Run<IReadOnlyList<Candle>>(nameof(GetDailyCandlesAsync), () =>
             Candles.TryGetValue(symbol, out var list) ? list.Where(c => c.Time >= since).OrderBy(c => c.Time).ToList() : new List<Candle>());
+    }
 
-    public Task<IReadOnlyDictionary<string, decimal>> GetBalancesAsync(CancellationToken ct) =>
-        Run<IReadOnlyDictionary<string, decimal>>(nameof(GetBalancesAsync), () => new Dictionary<string, decimal>(Balances));
+    public async Task<IReadOnlyDictionary<string, decimal>> GetBalancesAsync(CancellationToken ct)
+    {
+        if (BeforeAsync is { } before) await before(nameof(GetBalancesAsync));
+        return await Run<IReadOnlyDictionary<string, decimal>>(nameof(GetBalancesAsync), () => new Dictionary<string, decimal>(Balances));
+    }
 
     public Task<MarketRules> GetMarketRulesAsync(string symbol, CancellationToken ct) =>
         Run(nameof(GetMarketRulesAsync), () => Rules.TryGetValue(symbol, out var r) ? r : DefaultRules);

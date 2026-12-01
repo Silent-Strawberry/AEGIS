@@ -1,4 +1,5 @@
 using System.Text;
+using Microsoft.AspNetCore.Http.Features;
 using BotMercati.Core.Calendar;
 using BotMercati.Core.Model;
 using BotMercati.Core.Strategies;
@@ -53,6 +54,7 @@ internal static class EndpointsStocks
         catch (ArgumentException e) { return ApiHelpers.Invalid(ApiHelpers.MessageOf(e)); }
 
         if (req.BudgetEur < 0) return ApiHelpers.Invalid("Il budget non può essere negativo.");
+        if (req.Regime is { } r && !Enum.IsDefined(r)) return ApiHelpers.Invalid("Regime fiscale non valido.");   // fix round 1 (R16)
         var watchlist = new List<string>();
         foreach (var raw in req.Watchlist ?? [])
         {
@@ -107,45 +109,75 @@ internal static class EndpointsStocks
         return Results.Ok(ApiViews.StockPosition(await views.StockRowAsync(saved, clock.UtcNow, ctx.RequestAborted)));
     }
 
-    static async Task<IResult> PatchHolding(long id, HttpContext ctx, Repositories repo, Journal journal, ApiViews views, IClock clock)
+    static async Task<IResult> PatchHolding(long id, HttpContext ctx, StockAdvisor stocks, ApiViews views, IClock clock)
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<PatchHoldingRequest>(ctx);
         if (err is not null) return err;
         if (req!.ManagedByBot is not { } managed) return ApiHelpers.Invalid("Indica managedByBot.");
-        if (repo.StockPositions.Get(id) is not { } pos) return ApiHelpers.NotFound("Posizione non trovata.");
-        var updated = pos with { ManagedByBot = managed };
-        repo.StockPositions.Upsert(updated);
-        journal.Write("manual", $"{pos.Symbol}: {(managed ? "gestita dal bot" : "solo monitorata")}", MarketKind.Stock, pos.Symbol, new { id, managedByBot = managed });
+        // fix round 1 (I3): under the advisor gate, so a running cycle never writes the old flag back
+        if (await stocks.SetManagedByBotAsync(id, managed, CancellationToken.None) is not { } updated) return ApiHelpers.NotFound("Posizione non trovata.");
         return Results.Ok(ApiViews.StockPosition(await views.StockRowAsync(updated, clock.UtcNow, ctx.RequestAborted)));
     }
 
-    static async Task<IResult> Import(HttpContext ctx, StockAdvisor stocks, Journal journal)
+    static async Task<IResult> Import(HttpContext ctx, StockAdvisor stocks, Journal journal, SecretStore secrets, ILoggerFactory logs)
     {
-        var ct = ctx.RequestAborted;
-        using var ms = new MemoryStream();
-        await ctx.Request.Body.CopyToAsync(ms, ct);
-        if (ms.Length > MaxCsvBytes) return ApiHelpers.Invalid("File CSV troppo grande (massimo 5 MB).");
-        var bytes = ms.ToArray();
+        // fix round 1 (R14): an oversized body is refused before it is buffered
+        if (ctx.Request.ContentLength > MaxCsvBytes) return TooLarge();
+        if (ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit) limit.MaxRequestBodySize = MaxCsvBytes;
+        byte[] bytes;
+        try { bytes = await ReadAtMostAsync(ctx.Request.Body, MaxCsvBytes, ctx.RequestAborted); }
+        catch (BadHttpRequestException) { return TooLarge(); }
+        if (bytes.Length > MaxCsvBytes) return TooLarge();
         // UTF-8 first; an invalid sequence means an Italian broker's Windows-1252 export
         var text = Encoding.UTF8.GetString(bytes);
-        if (text.Contains('�')) text = Encoding.GetEncoding(1252).GetString(bytes);
+        if (text.Contains('\uFFFD')) text = Encoding.GetEncoding(1252).GetString(bytes);
 
-        var parsed = CsvImport.Parse(text);
-        var errors = parsed.Errors.ToList();
+        var errors = new List<CsvRowError>();
         var imported = 0;
-        foreach (var row in parsed.Rows)
+        try
         {
-            var symbol = ApiHelpers.Normalize(row.Symbol);
-            if (ApiHelpers.StockSymbolError(symbol) is { } why) { errors.Add(new CsvRowError(row.Row, $"Riga {row.Row}: {why}")); continue; }
-            try
+            var parsed = CsvImport.Parse(text);
+            errors.AddRange(parsed.Errors);
+            foreach (var row in parsed.Rows)
             {
-                await stocks.AddHoldingAsync(symbol, row.Quantity, row.AverageCostEur, row.Date, row.FeesEur, managedByBot: false, "csv", ct);
-                imported++;
+                var symbol = ApiHelpers.Normalize(row.Symbol);
+                if (ApiHelpers.StockSymbolError(symbol) is { } why) { errors.Add(new CsvRowError(row.Row, $"Riga {row.Row}: {why}")); continue; }
+                try
+                {
+                    // the rows already accepted are kept even if the client goes away
+                    await stocks.AddHoldingAsync(symbol, row.Quantity, row.AverageCostEur, row.Date, row.FeesEur, managedByBot: false, "csv", CancellationToken.None);
+                    imported++;
+                }
+                catch (ArgumentException e) { errors.Add(new CsvRowError(row.Row, $"Riga {row.Row}: {ApiHelpers.MessageOf(e)}")); }   // carry-over 16
+                catch (Exception e)                                                 // fix round 1 (R14): any row failure is that row's error
+                {
+                    var message = Logging.LogScrubber.Scrub(e.Message, secrets.CurrentValues());
+                    logs.CreateLogger("BotMercati.Engine.Api.CsvImport").LogWarning(e, "Riga {Row} del CSV non importata", row.Row);
+                    errors.Add(new CsvRowError(row.Row, $"Riga {row.Row}: errore imprevisto ({message})"));
+                }
             }
-            catch (ArgumentException e) { errors.Add(new CsvRowError(row.Row, $"Riga {row.Row}: {ApiHelpers.MessageOf(e)}")); }   // carry-over 16: the rest still imports
         }
-        journal.Write("manual", $"Importati {imported} titoli da CSV", MarketKind.Stock, null, new { imported, errors = errors.Count });
+        finally
+        {
+            journal.Write("manual", $"Importati {imported} titoli da CSV", MarketKind.Stock, null, new { imported, errors = errors.Count });
+        }
         return Results.Ok(new ImportResultDto(imported, errors.OrderBy(e => e.Row).ToList()));
+    }
+
+    static IResult TooLarge() => ApiHelpers.Invalid("File CSV troppo grande (massimo 5 MB).");
+
+    /// <summary>Reads at most <paramref name="max"/> + 1 bytes: a longer body is detected without buffering all of it.</summary>
+    static async Task<byte[]> ReadAtMostAsync(Stream body, long max, CancellationToken ct)
+    {
+        using var ms = new MemoryStream();
+        var buffer = new byte[81920];
+        int n;
+        while ((n = await body.ReadAsync(buffer, ct)) > 0)
+        {
+            ms.Write(buffer, 0, n);
+            if (ms.Length > max) break;
+        }
+        return ms.ToArray();
     }
 
     static async Task<IResult> Executed(long id, HttpContext ctx, StockAdvisor stocks, IClock clock)

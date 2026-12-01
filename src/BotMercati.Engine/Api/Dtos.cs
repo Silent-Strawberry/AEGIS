@@ -42,7 +42,9 @@ public sealed record ConnectionRequest(string? ExchangeId, string? ApiKey, strin
 public sealed record BalancePreviewDto(string Asset, decimal Total);
 public sealed record ConnectionTestDto(bool Ok, string Message, long? ServerTimeSkewMs, ExchangeCapabilities? Capabilities, IReadOnlyList<BalancePreviewDto> BalancesPreview);
 public sealed record BalanceItemDto(string Asset, decimal Total, decimal? EurValue);
-public sealed record BalancesDto(DateTimeOffset? AsOf, IReadOnlyList<BalanceItemDto> Items);
+/// <summary><c>Message</c> only when the exchange could not be read (fix round 1, R8).</summary>
+public sealed record BalancesDto(DateTimeOffset? AsOf, IReadOnlyList<BalanceItemDto> Items,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Message = null);
 public sealed record CryptoSettingsDto(decimal BudgetEur, IReadOnlyList<string> Watchlist, StrategyConfig Strategy, IReadOnlyList<AssignedHolding> AssignedHoldings,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Warnings = null);
 public sealed record CryptoSettingsRequest(decimal BudgetEur, List<string>? Watchlist, StrategyConfig? Strategy, List<AssignedHolding>? AssignedHoldings, string? Password);
@@ -77,7 +79,8 @@ public sealed record NotifyDto(TelegramDto Telegram, EmailDto Email);
 public sealed record TelegramRequest(bool Enabled, string? ChatId);
 public sealed record EmailRequest(bool Enabled, string? Host, int? Port, string? User, string? To);
 /// <summary><c>TelegramToken</c>/<c>SmtpPassword</c>: null = unchanged, "" = removed, else stored (and the PUT needs the password).</summary>
-public sealed record NotifyRequest(TelegramRequest? Telegram, EmailRequest? Email, string? TelegramToken, string? SmtpPassword, string? Password);
+public sealed record NotifyRequest(TelegramRequest? Telegram, EmailRequest? Email, string? TelegramToken, string? SmtpPassword, string? Password,
+    string? CurrentPassword = null);
 public sealed record ChannelTestDto(bool Ok, string Message);
 public sealed record NotifyTestDto(ChannelTestDto Telegram, ChannelTestDto Email);
 
@@ -112,10 +115,9 @@ public sealed record BackupDto(string File);
 /// <summary>JSON conventions: NaN and ±∞ doubles (Estimates, Indicators, stats) are written as null.</summary>
 public sealed class NanAsNullDoubleConverter : JsonConverter<double>
 {
+    /// <summary>A number only: null into a non-nullable double is a malformed request (fix round 1, R18); <c>double?</c> keeps null.</summary>
     public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        reader.TokenType == JsonTokenType.Null ? double.NaN : reader.GetDouble();
-
-    public override bool HandleNull => true;
+        reader.TokenType == JsonTokenType.Number ? reader.GetDouble() : throw new JsonException("numero atteso");
 
     public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options)
     {

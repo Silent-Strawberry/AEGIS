@@ -608,6 +608,17 @@ public sealed class CryptoBot
         finally { _gate.Release(); }
     }
 
+    /// <summary>
+    /// Runs <paramref name="edit"/> between two cycles, under the cycle gate (Task 21 fix round 1): API writes to positions,
+    /// orders or the paper account never interleave with a cycle or the reconciler (which only runs inside a cycle).
+    /// </summary>
+    public async Task<T> EditBetweenCyclesAsync<T>(Func<T> edit, CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try { return edit(); }
+        finally { _gate.Release(); }
+    }
+
     public void Start(string source)
     {
         _state.Running = true;

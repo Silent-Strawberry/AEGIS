@@ -16,13 +16,14 @@ using BotMercati.Engine.Market;
 
 namespace BotMercati.Engine.Api;
 
-/// <summary>The paper-reset steps shared by <c>POST /api/sim/paper/reset</c> and an exchange change (ruling P55).</summary>
+/// <summary>
+/// The synchronous paper-reset steps shared by <c>POST /api/sim/paper/reset</c> and an exchange change (ruling P55). Callers
+/// stop the bot first (outside any lock) and run this inside <see cref="CryptoBot.EditBetweenCyclesAsync"/> (fix round 1, R1).
+/// </summary>
 internal static class PaperReset
 {
-    /// <param name="skipStop">true when the caller already stopped the bot (exchange change).</param>
-    public static async Task RunAsync(decimal initialEur, bool skipStop, CryptoBot crypto, BotState state, ExchangeProvider provider, Repositories repo, IClock clock)
+    public static void Run(decimal initialEur, ExchangeProvider provider, Repositories repo, IClock clock)
     {
-        if (!skipStop && state.Mode == BotMode.Paper) await crypto.StopAsync("reset", CancellationToken.None);
         provider.ResetPaper(initialEur);
         repo.Positions.DeleteAll(true);
         var now = clock.UtcNow;
@@ -59,8 +60,10 @@ internal static class EndpointsSim
         api.MapGet("/estimates", Estimates);
     }
 
+    const int MaxYears = 15;
+
     static async Task<IResult> RunBacktest(HttpContext ctx, ConfigStore store, Repositories repo, Func<BotMode, ICryptoExchange> exchangeFor, ExchangeProvider provider,
-        IStockData stockData, IClock clock)
+        IStockData stockData, SecretStore secrets, ILoggerFactory logs, IClock clock)
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<BacktestRequest>(ctx);
         if (err is not null) return err;
@@ -75,7 +78,12 @@ internal static class EndpointsSim
         if (symbols.Count is < 1 or > 10) return ApiHelpers.Invalid("Da 1 a 10 simboli.");
         foreach (var s in symbols)
             if (!(s.Contains('/') ? ApiHelpers.CryptoSymbol().IsMatch(s) : ApiHelpers.StockSymbol().IsMatch(s))) return ApiHelpers.Invalid($"Simbolo non valido: {s}");
+        // fix round 1 (R15): every check before any fetch
+        if (symbols.GroupBy(s => s, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1) is { } dup) return ApiHelpers.Invalid($"Simbolo ripetuto: {dup.Key}");
         if (req.From is not { } from || req.To is not { } to || from >= to) return ApiHelpers.Invalid("La data iniziale deve precedere quella finale.");
+        if (to > MarketCalendar.LocalDate(Venue.Crypto, clock.UtcNow)) return ApiHelpers.Invalid("La data finale non può essere nel futuro.");
+        if (from < to.AddYears(-MaxYears)) return ApiHelpers.Invalid($"Il periodo può essere al massimo di {MaxYears} anni.");
+        if (!Enum.IsDefined(req.Regime)) return ApiHelpers.Invalid("Regime fiscale non valido.");
         if (req.InitialCapitalEur <= 0) return ApiHelpers.Invalid("Il capitale iniziale deve essere maggiore di 0.");
         if (req.FeeRate is < 0 or >= 1 || req.SlippageRate is < 0 or >= 1) return ApiHelpers.Invalid("Commissioni e slippage devono essere frazioni tra 0 e 1.");
         var inSample = req.InSampleFraction ?? 1.0;
@@ -84,7 +92,7 @@ internal static class EndpointsSim
         var cfg = store.Current;
         var now = clock.UtcNow;
         var ct = ctx.RequestAborted;
-        var loader = new CandleLoader(repo, exchangeFor, provider, stockData, now);
+        var loader = new CandleLoader(repo, exchangeFor, provider, stockData, now, logs.CreateLogger("BotMercati.Engine.Api.Candles"), secrets);
         var instruments = new List<Instrument>();
         var daily = new Dictionary<string, IReadOnlyList<Candle>>(StringComparer.Ordinal);
         var warnings = new List<string>();
@@ -92,7 +100,9 @@ internal static class EndpointsSim
         {
             var inst = InstrumentFor(cfg, s);
             var candles = await loader.LoadAsync(inst, from, to, warnings, ct);
-            if (candles.Count == 0) return ApiHelpers.Error(422, "no_data", $"Nessun dato storico per {inst.Symbol} nel periodo scelto.");
+            if (candles.Count == 0)
+                return ApiHelpers.Error(422, "no_data", $"Nessun dato storico per {inst.Symbol} nel periodo scelto."
+                    + (loader.FetchError(inst.Symbol) is { } why ? $" Download non riuscito: {why}" : ""));   // fix round 1 (R13)
             instruments.Add(inst);
             daily[inst.Symbol] = candles;
         }
@@ -125,25 +135,30 @@ internal static class EndpointsSim
         if (err is not null) return err;
         if (ApiHelpers.RequirePassword(store.Current, req!.Password) is { } denied) return denied;
         if (req.InitialEur <= 0) return ApiHelpers.Invalid("Il saldo iniziale deve essere maggiore di 0.");
-        await PaperReset.RunAsync(req.InitialEur, skipStop: false, crypto, state, provider, repo, clock);
-        lock (store)
+        if (state.Mode == BotMode.Paper) await crypto.StopAsync("reset", CancellationToken.None);   // outside any lock
+        await crypto.EditBetweenCyclesAsync(() =>                                // fix round 1 (R1): between two cycles
         {
-            var cfg = store.Current;
-            cfg.Paper.InitialEur = req.InitialEur;
-            store.Save(cfg);
-            journal.Write("config", $"SIMULAZIONE azzerata: saldo iniziale {ItalianNumber.FormatEur(req.InitialEur)}", MarketKind.Crypto, null, new { initialEur = req.InitialEur });
-        }
+            PaperReset.Run(req.InitialEur, provider, repo, clock);
+            lock (store)
+            {
+                var cfg = store.Current;
+                cfg.Paper.InitialEur = req.InitialEur;
+                store.Save(cfg);
+                journal.Write("config", $"SIMULAZIONE azzerata: saldo iniziale {ItalianNumber.FormatEur(req.InitialEur)}", MarketKind.Crypto, null, new { initialEur = req.InitialEur });
+            }
+            return true;
+        }, CancellationToken.None);
         return EndpointsBot.StatusChanged(views, sse);
     }
 
     static async Task<IResult> Estimates(HttpContext ctx, string? symbols, ConfigStore store, Repositories repo, Func<BotMode, ICryptoExchange> exchangeFor,
-        ExchangeProvider provider, IStockData stockData, MarketDataHub hub, IClock clock)
+        ExchangeProvider provider, IStockData stockData, MarketDataHub hub, SecretStore secrets, ILoggerFactory logs, IClock clock)
     {
         var cfg = store.Current;
         var now = clock.UtcNow;
         var ct = ctx.RequestAborted;
         var today = MarketCalendar.LocalDate(Venue.Crypto, now);
-        var loader = new CandleLoader(repo, exchangeFor, provider, stockData, now);
+        var loader = new CandleLoader(repo, exchangeFor, provider, stockData, now, logs.CreateLogger("BotMercati.Engine.Api.Candles"), secrets);
         var list = (symbols ?? "").Split(',').Select(ApiHelpers.Normalize).Where(s => s.Length > 0).Distinct(StringComparer.Ordinal).Take(50).ToList();
         var estimates = new List<Estimate>();
         foreach (var s in list)
@@ -164,11 +179,17 @@ internal static class EndpointsSim
     /// Daily candles from the cache, gaps filled from the connected exchange (crypto, source = its id) or the stock data
     /// (source "stocks"), then stored. Crypto history that still starts more than 7 days after <c>from</c> is completed
     /// before the exchange's first candle with Coinbase public candles (spec 18.5–18.6), with a warning.
-    /// Only completed, sane candles are returned.
+    /// Only completed, sane candles are returned. A fetch that succeeded is not repeated the same UTC day for the same or a
+    /// later start (kv <c>candles.fetched:{source}:{symbol}</c>); a failed one is logged and its cause kept for <c>no_data</c>.
     /// </summary>
-    sealed class CandleLoader(Repositories repo, Func<BotMode, ICryptoExchange> exchangeFor, ExchangeProvider provider, IStockData stockData, DateTimeOffset now)
+    sealed class CandleLoader(Repositories repo, Func<BotMode, ICryptoExchange> exchangeFor, ExchangeProvider provider, IStockData stockData, DateTimeOffset now,
+        ILogger log, SecretStore secrets)
     {
         static readonly TimeSpan Tolerance = TimeSpan.FromDays(4);   // weekends and holidays
+        readonly Dictionary<string, string> _errors = new(StringComparer.Ordinal);
+
+        /// <summary>The scrubbed cause of the last failed download for <paramref name="symbol"/>, if any.</summary>
+        public string? FetchError(string symbol) => _errors.TryGetValue(symbol, out var e) ? e : null;
 
         public async Task<IReadOnlyList<Candle>> LoadAsync(Instrument inst, DateOnly from, DateOnly to, List<string> warnings, CancellationToken ct)
         {
@@ -182,7 +203,9 @@ internal static class EndpointsSim
             }
 
             var utcToday = DateOnly.FromDateTime(now.UtcDateTime);
-            var ex = exchangeFor(BotMode.Paper);
+            ICryptoExchange ex;
+            try { ex = exchangeFor(BotMode.Paper); }
+            catch (Exception e) when (e is not OperationCanceledException) { Failed(inst.Symbol, "exchange", e); return []; }
             var main = await CachedAsync(ex.ExchangeId, inst.Symbol, fromT, toT, utcToday,
                 () => ex.GetDailyCandlesAsync(inst.Symbol, fromT, ct), ct);
             var first = main.Count > 0 ? main[0].Time : (DateTimeOffset?)null;
@@ -210,13 +233,27 @@ internal static class EndpointsSim
             var lastExpected = Min(toT, Utc(today).AddDays(-1));
             var complete = cached.Count > 0 && cached[0].Time <= fromT + Tolerance && cached[^1].Time >= lastExpected - Tolerance;
             if (complete) return cached;
+
+            // fix round 1 (R13): one successful download per source, symbol and UTC day (unless an earlier start is asked)
+            var memoKey = $"candles.fetched:{source}:{symbol}";
+            var utcDay = DateOnly.FromDateTime(now.UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var start = fromT.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (repo.Kv.Get(memoKey)?.Split('|') is [var day, var memoFrom] && day == utcDay && string.CompareOrdinal(memoFrom, start) <= 0) return cached;
             try
             {
                 var fetched = await fetch();
                 if (fetched.Count > 0) repo.Candles.Upsert(source, symbol, fetched);
+                repo.Kv.Set(memoKey, $"{utcDay}|{start}");
             }
-            catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { /* keep what the cache has */ }
+            catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { Failed(symbol, source, e); }   // keep what the cache has
             return Read();
+        }
+
+        void Failed(string symbol, string source, Exception e)
+        {
+            var message = Logging.LogScrubber.Scrub(e.Message, secrets.CurrentValues());
+            _errors[symbol] = message;
+            log.LogWarning("Candele di {Symbol} da {Source} non scaricate: {Message}", symbol, source, message);
         }
 
         static DateTimeOffset Utc(DateOnly d) => new(d.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);

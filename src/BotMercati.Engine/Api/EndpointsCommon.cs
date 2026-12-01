@@ -6,7 +6,7 @@ using BotMercati.Core.Time;
 using BotMercati.Engine.Bot;
 using BotMercati.Engine.Config;
 using BotMercati.Engine.Data;
-using BotMercati.Engine.Logging;
+
 using BotMercati.Engine.Market;
 using Microsoft.Extensions.Options;
 using HttpJsonOptions = Microsoft.AspNetCore.Http.Json.JsonOptions;
@@ -80,20 +80,22 @@ internal static partial class ApiHelpers
     public static string Normalize(string? s) => (s ?? "").Trim().ToUpperInvariant();
 }
 
-/// <summary>Last line of defence: an unexpected exception becomes a JSON error with an Italian message, never an empty 500.</summary>
+/// <summary>
+/// Last line of defence: an unexpected exception is logged with its stack (the engine's logger scrubs secrets) and becomes
+/// 500 <c>{ error: "internal", message: "Errore interno" }</c>, never an empty response. Known validation errors are mapped
+/// to 422 at their call sites, never here (fix round 1, I4).
+/// </summary>
 internal sealed class ApiErrorFilter : IEndpointFilter
 {
     public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
     {
         try { return await next(context); }
-        catch (ArgumentException e) { return ApiHelpers.Invalid(ApiHelpers.MessageOf(e)); }          // validation errors from Core and the bot (Italian messages)
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (!(e is OperationCanceledException && context.HttpContext.RequestAborted.IsCancellationRequested))
         {
-            var services = context.HttpContext.RequestServices;
-            var message = LogScrubber.Scrub(e.Message, services.GetRequiredService<SecretStore>().CurrentValues());
-            services.GetRequiredService<ILoggerFactory>().CreateLogger("Api")
-                .LogError("Errore su {Method} {Path}: {Type}: {Message}", context.HttpContext.Request.Method, context.HttpContext.Request.Path, e.GetType().Name, message);
-            return ApiHelpers.Error(500, "internal_error", "Errore interno: " + message);
+            var http = context.HttpContext;
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("BotMercati.Engine.Api")
+                .LogError(e, "Errore interno su {Method} {Path}", http.Request.Method, http.Request.Path);
+            return ApiHelpers.Error(500, "internal", "Errore interno");
         }
     }
 }

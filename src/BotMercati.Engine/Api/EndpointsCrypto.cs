@@ -15,6 +15,7 @@ internal static class EndpointsCrypto
 {
     const string CapabilitiesKey = "crypto.capabilities";
     const string ZeroCostWarning = "Costo zero = tasse sull'intero incasso";
+    const string ChangedDuringTest = "Le impostazioni dell'exchange sono cambiate durante il test: ripeti il test.";
 
     public static void MapCryptoEndpoints(this RouteGroupBuilder api)
     {
@@ -38,7 +39,9 @@ internal static class EndpointsCrypto
         api.MapGet("/crypto/positions", Positions);
         api.MapGet("/crypto/live-eligibility", (LiveGate gate) =>
         {
-            var g = gate.Evaluate();
+            GateResult g;
+            try { g = gate.Evaluate(); }
+            catch (ArgumentException e) { return ApiHelpers.Invalid(ApiHelpers.MessageOf(e)); }   // fix round 1 (I4): a stored strategy that no longer validates
             return Results.Ok(new EligibilityDto(g.Eligible, g.Checks));
         });
         api.MapPost("/crypto/mode", PostMode);
@@ -57,10 +60,13 @@ internal static class EndpointsCrypto
     static CryptoSettingsDto Settings(CryptoSettings c, IReadOnlyList<string>? warnings = null) =>
         new(c.BudgetEur, c.Watchlist, c.Strategy, c.AssignedHoldings, warnings);
 
+    static bool LiveStateExists(BotState state, Repositories repo) =>
+        state.Mode == BotMode.Live || repo.Orders.GetOpen(false).Count > 0 || repo.Positions.All(false).Count > 0;
+
     // ---- connection ----
 
     static async Task<IResult> PutConnection(HttpContext ctx, ConfigStore store, SecretStore secrets, Repositories repo, BotState state, CryptoBot crypto,
-        ExchangeProvider provider, Journal journal, IClock clock)
+        ExchangeProvider provider, Journal journal, IClock clock, ApiViews views, SseHub sse)
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<ConnectionRequest>(ctx);
         if (err is not null) return err;
@@ -71,39 +77,52 @@ internal static class EndpointsCrypto
         var key = (req.ApiKey ?? "").Trim();
         var secret = (req.Secret ?? "").Trim();
         if (key.Length == 0 || secret.Length == 0) return ApiHelpers.Invalid("Inserisci chiave e segreto.");
-        var passphrase = string.IsNullOrWhiteSpace(req.Passphrase) ? null : req.Passphrase.Trim();
+        // fix round 1 (R6): null keeps the stored passphrase, "" clears it; an exchange that needs one refuses to go without
+        var clearPassphrase = req.Passphrase is not null && req.Passphrase.Trim().Length == 0;
+        var newPassphrase = clearPassphrase ? null : req.Passphrase?.Trim();
+        var effective = req.Passphrase is null ? secrets.Get(SecretNames.ExchangePassphrase) : newPassphrase;
+        if (ExchangeCatalog.ProfileFor(info.Id).RequiresPassphrase && string.IsNullOrEmpty(effective))
+            return ApiHelpers.Invalid($"{info.Name} richiede la passphrase della chiave API.");
 
         // ruling P55: a new exchange resets SIMULAZIONE, and is refused while anything REALE exists on the old one
         var old = store.Current.Crypto.ExchangeId;
         var changing = !string.Equals(info.Id, old, StringComparison.OrdinalIgnoreCase);
+        var refused = ApiHelpers.Invalid($"Per cambiare exchange torna alla SIMULAZIONE, rimuovi le monete assegnate e chiudi ordini e posizioni REALI su {old}.");
         if (changing)
         {
-            if (state.Mode == BotMode.Live || repo.Orders.GetOpen(false).Count > 0 || repo.Positions.All(false).Count > 0)
-                return ApiHelpers.Invalid($"Per cambiare exchange torna alla SIMULAZIONE, rimuovi le monete assegnate e chiudi ordini e posizioni REALI su {old}.");
-            if (state.Running) await crypto.StopAsync("exchange", CancellationToken.None);   // outside the config lock
+            if (LiveStateExists(state, repo)) return refused;
+            if (state.Running) await crypto.StopAsync("exchange", CancellationToken.None);   // outside the config lock and the cycle gate
         }
 
-        lock (store)
+        // fix round 1 (R1): the save and the paper reset run between two cycles
+        var result = await crypto.EditBetweenCyclesAsync<IResult?>(() =>
         {
-            secrets.Set(SecretNames.ExchangeApiKey, key);
-            secrets.Set(SecretNames.ExchangeSecret, secret);
-            if (passphrase is null) secrets.Remove(SecretNames.ExchangePassphrase); else secrets.Set(SecretNames.ExchangePassphrase, passphrase);
-            var cfg = store.Current;
-            cfg.Crypto.ExchangeId = info.Id;
-            cfg.Crypto.NoWithdrawAck = req.NoWithdrawAck;
-            cfg.Crypto.LastTestOk = false;
-            cfg.Crypto.LastTestAt = null;
-            store.Save(cfg);
-            repo.Kv.Delete(CapabilitiesKey);                                     // ruling P54
-            provider.Reset();
-            journal.Write("config", $"Chiavi API aggiornate per {info.Id}", MarketKind.Crypto);
-        }
-
-        if (changing)
-        {
-            await PaperReset.RunAsync(store.Current.Paper.InitialEur, skipStop: true, crypto, state, provider, repo, clock);
-            journal.Write("config", $"Exchange cambiato da {old} a {info.Id}: SIMULAZIONE azzerata", MarketKind.Crypto);
-        }
+            if (changing && LiveStateExists(state, repo)) return refused;
+            lock (store)
+            {
+                secrets.Set(SecretNames.ExchangeApiKey, key);
+                secrets.Set(SecretNames.ExchangeSecret, secret);
+                if (clearPassphrase) secrets.Remove(SecretNames.ExchangePassphrase);
+                else if (newPassphrase is not null) secrets.Set(SecretNames.ExchangePassphrase, newPassphrase);
+                var cfg = store.Current;
+                cfg.Crypto.ExchangeId = info.Id;
+                cfg.Crypto.NoWithdrawAck = req.NoWithdrawAck;
+                cfg.Crypto.LastTestOk = false;
+                cfg.Crypto.LastTestAt = null;
+                store.Save(cfg);
+                repo.Kv.Delete(CapabilitiesKey);                                 // ruling P54
+                provider.Reset();
+                journal.Write("config", $"Chiavi API aggiornate per {info.Id}", MarketKind.Crypto);
+            }
+            if (changing)
+            {
+                PaperReset.Run(store.Current.Paper.InitialEur, provider, repo, clock);
+                journal.Write("config", $"Exchange cambiato da {old} a {info.Id}: SIMULAZIONE azzerata", MarketKind.Crypto);
+            }
+            return null;
+        }, CancellationToken.None);
+        if (result is not null) return result;
+        if (changing) sse.Publish("status", views.Status());
         return Results.Ok(Connection(store.Current, secrets, repo));
     }
 
@@ -111,9 +130,11 @@ internal static class EndpointsCrypto
         Journal journal, IClock clock)
     {
         if (!secrets.IsSet(SecretNames.ExchangeApiKey) || !secrets.IsSet(SecretNames.ExchangeSecret))
-            return Results.Ok(new ConnectionTestDto(false, "Chiavi API non impostate", null, null, []));
+            return Results.Ok(new ConnectionTestDto(false, ExchangeProvider.NoKeysMessage, null, null, []));
         var ct = ctx.RequestAborted;
+        // fix round 1 (R2): what was tested; a result for other settings is never recorded
         var exchangeId = store.Current.Crypto.ExchangeId;
+        var apiKey = secrets.Get(SecretNames.ExchangeApiKey);
         try
         {
             var ex = exchangeFor(BotMode.Live);
@@ -124,8 +145,8 @@ internal static class EndpointsCrypto
             var preview = balances.Where(b => b.Value != 0m)
                 .OrderBy(b => string.Equals(b.Key, "EUR", StringComparison.OrdinalIgnoreCase) ? 0 : 1).ThenBy(b => b.Key, StringComparer.Ordinal)
                 .Take(5).Select(b => new BalancePreviewDto(b.Key, b.Value)).ToList();
-            RecordTest(store, journal, clock, ok: true, $"Test della connessione a {exchangeId} riuscito");
-            repo.Kv.SetJson(CapabilitiesKey, caps);                              // ruling P54
+            if (!RecordTest(store, secrets, repo, journal, clock, exchangeId, apiKey, caps, $"Test della connessione a {exchangeId} riuscito"))
+                return Results.Ok(new ConnectionTestDto(false, ChangedDuringTest, null, null, []));
             var maxSkew = store.Current.Risk.MaxClockSkewMs;
             var message = Math.Abs(skew) > maxSkew
                 ? $"Connessione riuscita, ma l'orologio del PC è sfasato di {skew} ms (massimo {maxSkew} ms): sincronizza l'ora di Windows"
@@ -135,30 +156,44 @@ internal static class EndpointsCrypto
         catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
         {
             var message = LogScrubber.Scrub(e.Message, secrets.CurrentValues());
-            RecordTest(store, journal, clock, ok: false, $"Test della connessione a {exchangeId} non riuscito: {message}");
+            if (!RecordTest(store, secrets, repo, journal, clock, exchangeId, apiKey, null, $"Test della connessione a {exchangeId} non riuscito: {message}"))
+                return Results.Ok(new ConnectionTestDto(false, ChangedDuringTest, null, null, []));
             return Results.Ok(new ConnectionTestDto(false, message, null, null, []));
         }
     }
 
-    static void RecordTest(ConfigStore store, Journal journal, IClock clock, bool ok, string message)
+    /// <summary>Records the outcome (<paramref name="caps"/> null = failed) unless exchange or key changed meanwhile; false then.</summary>
+    static bool RecordTest(ConfigStore store, SecretStore secrets, Repositories repo, Journal journal, IClock clock, string exchangeId, string? apiKey,
+        ExchangeCapabilities? caps, string message)
     {
         lock (store)
         {
             var cfg = store.Current;
-            cfg.Crypto.LastTestOk = ok;
+            if (cfg.Crypto.ExchangeId != exchangeId || secrets.Get(SecretNames.ExchangeApiKey) != apiKey) return false;
+            cfg.Crypto.LastTestOk = caps is not null;
             cfg.Crypto.LastTestAt = clock.UtcNow;
             store.Save(cfg);
+            if (caps is not null) repo.Kv.SetJson(CapabilitiesKey, caps);       // ruling P54
             journal.Write("config", message, MarketKind.Crypto);
+            return true;
         }
     }
 
-    static async Task<IResult> Balances(HttpContext ctx, BotState state, Func<BotMode, ICryptoExchange> exchangeFor, IClock clock)
+    static async Task<IResult> Balances(HttpContext ctx, BotState state, SecretStore secrets, Func<BotMode, ICryptoExchange> exchangeFor, IClock clock)
     {
         var ct = ctx.RequestAborted;
-        var ex = exchangeFor(state.Mode);
+        ICryptoExchange ex;
         IReadOnlyDictionary<string, decimal> balances;
-        try { balances = await ex.GetBalancesAsync(ct); }
-        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { return Results.Ok(new BalancesDto(null, [])); }
+        try
+        {
+            ex = exchangeFor(state.Mode);                                        // REALE without keys throws (fix round 1, R12)
+            balances = await ex.GetBalancesAsync(ct);
+        }
+        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
+        {
+            // fix round 1 (R8): the UI says why there is nothing to show
+            return Results.Ok(new BalancesDto(null, [], "Exchange non raggiungibile: " + LogScrubber.Scrub(e.Message, secrets.CurrentValues())));
+        }
         var asOf = clock.UtcNow;
         var items = new List<BalanceItemDto>();
         foreach (var (asset, total) in balances.Where(b => b.Value != 0m)
@@ -178,7 +213,7 @@ internal static class EndpointsCrypto
 
     // ---- rules ----
 
-    static async Task<IResult> PutSettings(HttpContext ctx, ConfigStore store, Repositories repo, Journal journal)
+    static async Task<IResult> PutSettings(HttpContext ctx, ConfigStore store, Repositories repo, Journal journal, CryptoBot crypto)
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<CryptoSettingsRequest>(ctx);
         if (err is not null) return err;
@@ -211,56 +246,90 @@ internal static class EndpointsCrypto
             holdings.Add(new AssignedHolding(asset, h.Quantity, h.UnitCostEur));
         }
 
-        lock (store)
+        // fix round 1 (I1): between two cycles (gate first, then the config lock; nothing awaits inside the lock), so the cycle
+        // and the reconciler never write back a position this edit changed
+        var refused = await crypto.EditBetweenCyclesAsync<IResult?>(() =>
         {
-            var cfg = store.Current;
-            ApplyHoldingDeltas(repo, cfg.Crypto.AssignedHoldings, holdings, strategy.Id);
-            // ruling P58: fresh collections, never mutated in place (the bot loops read them without the lock)
-            cfg.Crypto.BudgetEur = req.BudgetEur;
-            cfg.Crypto.Watchlist = watchlist.ToList();
-            cfg.Crypto.Strategy = req.Strategy;
-            cfg.Crypto.AssignedHoldings = [.. holdings];
-            store.Save(cfg);
-            journal.Write("config", "Regole crypto aggiornate", MarketKind.Crypto, null,
-                new { budgetEur = req.BudgetEur, watchlist, strategy = req.Strategy.Kind, assignedHoldings = holdings.Count });
-        }
+            lock (store)
+            {
+                var cfg = store.Current;
+                var changes = PlanHoldingChanges(repo, cfg.Crypto.AssignedHoldings, holdings, strategy.Id);
+                // fix round 1 (I2): an emergency stop or another REALE order sized for the old quantity must go first
+                var open = repo.Orders.GetOpen(false);
+                if (changes.FirstOrDefault(c => c.Delta < 0 && open.Any(o => o.Request.Symbol == c.Symbol)) is { } blocked)
+                    return ApiHelpers.Invalid($"Prima rimuovi gli stop di emergenza e attendi la chiusura degli ordini REALI su {blocked.Symbol}");
+
+                // A-M5: config.json first, positions second; a failed save changes neither (and restores the in-memory config)
+                var before = (cfg.Crypto.BudgetEur, cfg.Crypto.Watchlist, cfg.Crypto.Strategy, cfg.Crypto.AssignedHoldings);
+                // ruling P58: fresh collections, never mutated in place (the bot loops read them without the lock)
+                cfg.Crypto.BudgetEur = req.BudgetEur;
+                cfg.Crypto.Watchlist = watchlist.ToList();
+                cfg.Crypto.Strategy = req.Strategy;
+                cfg.Crypto.AssignedHoldings = [.. holdings];
+                try { store.Save(cfg); }
+                catch
+                {
+                    (cfg.Crypto.BudgetEur, cfg.Crypto.Watchlist, cfg.Crypto.Strategy, cfg.Crypto.AssignedHoldings) = before;
+                    throw;
+                }
+                foreach (var c in changes) Apply(repo, c);
+                journal.Write("config", "Regole crypto aggiornate", MarketKind.Crypto, null,
+                    new { budgetEur = req.BudgetEur, watchlist, strategy = req.Strategy.Kind, assignedHoldings = holdings.Count });
+                return null;
+            }
+        }, CancellationToken.None);
+        if (refused is not null) return refused;
         IReadOnlyList<string> warnings = holdings.Any(h => h.UnitCostEur == 0m) ? [ZeroCostWarning] : [];
         return Results.Ok(Settings(store.Current.Crypto, warnings));
     }
 
-    /// <summary>Ruling P50: live positions change only by the quantity delta of each assigned holding; stops, highest price and steps stay.</summary>
-    static void ApplyHoldingDeltas(Repositories repo, IReadOnlyList<AssignedHolding> before, IReadOnlyList<AssignedHolding> after, string strategyId)
+    /// <summary>One live position change: <c>After</c> null with a negative delta = delete (when <c>Before</c> exists).</summary>
+    sealed record HoldingChange(string Symbol, decimal Delta, PositionState? Before, PositionState? After);
+
+    /// <summary>
+    /// Ruling P50: live positions change only by the quantity delta of each assigned holding; stops, highest price and steps
+    /// stay. Planned from the old list and the stored positions, written only after config.json is saved.
+    /// </summary>
+    static List<HoldingChange> PlanHoldingChanges(Repositories repo, IReadOnlyList<AssignedHolding> before, IReadOnlyList<AssignedHolding> after, string strategyId)
     {
         static decimal Qty(IReadOnlyList<AssignedHolding> list, string asset) =>
             list.Where(h => string.Equals(h.Asset, asset, StringComparison.OrdinalIgnoreCase)).Sum(h => h.Quantity);
 
-        var assets = before.Concat(after).Select(h => h.Asset.ToUpperInvariant()).Distinct(StringComparer.Ordinal).ToList();
-        foreach (var asset in assets)
+        var changes = new List<HoldingChange>();
+        foreach (var asset in before.Concat(after).Select(h => h.Asset.ToUpperInvariant()).Distinct(StringComparer.Ordinal))
         {
             var delta = Qty(after, asset) - Qty(before, asset);
             if (delta == 0m) continue;
             var symbol = asset + "/EUR";
             var pos = repo.Positions.Get(symbol, isPaper: false);
+            PositionState? next;
             if (delta > 0)
             {
                 var cost = after.First(h => string.Equals(h.Asset, asset, StringComparison.OrdinalIgnoreCase)).UnitCostEur;
-                if (pos is null) repo.Positions.Upsert(new PositionState(symbol, delta, cost, cost, 0m, 0, strategyId, true), isPaper: false);
+                if (pos is null) next = new PositionState(symbol, delta, cost, cost, 0m, 0, strategyId, true);
                 else
                 {
                     var q = pos.Quantity + delta;
-                    repo.Positions.Upsert(pos with { Quantity = q, AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + delta * cost) / q }, isPaper: false);
+                    next = pos with { Quantity = q, AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + delta * cost) / q };
                 }
             }
-            else if (pos is not null)
+            else
             {
-                var q = Math.Max(0m, pos.Quantity + delta);
-                if (q == 0m)
-                {
-                    repo.Positions.Delete(symbol, isPaper: false);
-                    repo.Kv.Delete($"crypto.review:live:{symbol}");
-                }
-                else repo.Positions.Upsert(pos with { Quantity = q }, isPaper: false);
+                var q = pos is null ? 0m : Math.Max(0m, pos.Quantity + delta);
+                next = pos is null || q == 0m ? null : pos with { Quantity = q };
             }
+            changes.Add(new HoldingChange(symbol, delta, pos, next));
+        }
+        return changes;
+    }
+
+    static void Apply(Repositories repo, HoldingChange c)
+    {
+        if (c.After is not null) repo.Positions.Upsert(c.After, isPaper: false);
+        else if (c.Before is not null)
+        {
+            repo.Positions.Delete(c.Symbol, isPaper: false);
+            repo.Kv.Delete($"crypto.review:live:{c.Symbol}");
         }
     }
 
@@ -283,7 +352,7 @@ internal static class EndpointsCrypto
         return Results.Ok(list);
     }
 
-    static async Task<IResult> PostMode(HttpContext ctx, ConfigStore store, BotState state, CryptoBot crypto, LiveGate gate, ApiViews views, SseHub sse)
+    static async Task<IResult> PostMode(HttpContext ctx, ConfigStore store, BotState state, CryptoBot crypto, LiveGate gate, Journal journal, ApiViews views, SseHub sse)
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<ModeRequest>(ctx);
         if (err is not null) return err;
@@ -292,7 +361,7 @@ internal static class EndpointsCrypto
         {
             if (state.Mode == BotMode.Live)
             {
-                await crypto.StopAsync("mode", CancellationToken.None);         // carry-over 15: stop while still live, emergency stops stay
+                await EndpointsBot.StopAsync(crypto, journal, "mode");          // carry-over 15: stop while still live, emergency stops stay
                 gate.SwitchToPaper("ui");
             }
             return EndpointsBot.StatusChanged(views, sse);
@@ -303,7 +372,9 @@ internal static class EndpointsCrypto
         if (!string.Equals(req.Confirm, "ATTIVA", StringComparison.Ordinal))
             return ApiHelpers.Error(400, "confirm_required", "Scrivi ATTIVA per confermare.");
         if (!ApiHelpers.PasswordSet(store.Current)) return ApiHelpers.PasswordNotSet();
-        var r = gate.Activate(req.Confirm!, req.Password ?? "");
+        ActivationResult r;
+        try { r = gate.Activate(req.Confirm!, req.Password ?? ""); }
+        catch (ArgumentException e) { return ApiHelpers.Invalid(ApiHelpers.MessageOf(e)); }   // fix round 1 (I4)
         if (r.Ok) return EndpointsBot.StatusChanged(views, sse);
         return r.Error switch
         {

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using BotMercati.Core.Time;
 using BotMercati.Engine.Api;
 using BotMercati.Engine.Bot;
@@ -20,12 +21,14 @@ namespace BotMercati.Engine;
 /// </summary>
 public sealed class ExchangeProvider
 {
+    public const string NoKeysMessage = "Chiavi API non impostate";
+
     readonly Func<AppConfig> _config;
     readonly SecretStore _secrets;
     readonly Repositories _repo;
     readonly IClock _clock;
     readonly Func<string, ICryptoExchange> _publicFactory;
-    readonly Func<string, ExchangeCredentials?, ICryptoExchange> _liveFactory;
+    readonly Func<string, ExchangeCredentials, ICryptoExchange> _liveFactory;
     readonly object _gate = new();
     readonly Dictionary<string, ICryptoExchange> _public = new(StringComparer.OrdinalIgnoreCase);
     ICryptoExchange? _live;
@@ -33,18 +36,21 @@ public sealed class ExchangeProvider
     PaperExchangeAdapter? _paper;
     string? _paperId;
 
-    public ExchangeProvider(Func<AppConfig> config, SecretStore secrets, Repositories repo, IClock clock)
-        : this(config, secrets, repo, clock, null, null) { }
+    /// <param name="logs">Optional: the ccxt adapters log their warnings through it (the engine's logger scrubs secrets).</param>
+    public ExchangeProvider(Func<AppConfig> config, SecretStore secrets, Repositories repo, IClock clock, ILoggerFactory? logs = null)
+        : this(config, secrets, repo, clock, null, null, logs) { }
 
     /// <summary>Test seam: factories for the keyless public adapters and the keyed REALE adapter.</summary>
     internal ExchangeProvider(Func<AppConfig> config, SecretStore secrets, Repositories repo, IClock clock,
-        Func<string, ICryptoExchange>? publicFactory, Func<string, ExchangeCredentials?, ICryptoExchange>? liveFactory)
+        Func<string, ICryptoExchange>? publicFactory, Func<string, ExchangeCredentials, ICryptoExchange>? liveFactory, ILoggerFactory? logs = null)
     {
         _config = config; _secrets = secrets; _repo = repo; _clock = clock;
-        _publicFactory = publicFactory ?? (id => new CcxtExchangeAdapter(id, null, null, clock));
-        _liveFactory = liveFactory ?? ((id, creds) => new CcxtExchangeAdapter(id, creds, repo.Orders, clock));
+        var log = logs?.CreateLogger<CcxtExchangeAdapter>();
+        _publicFactory = publicFactory ?? (id => new CcxtExchangeAdapter(id, null, null, clock, log));
+        _liveFactory = liveFactory ?? ((id, creds) => new CcxtExchangeAdapter(id, creds, repo.Orders, clock, log));
     }
 
+    /// <summary>REALE throws <see cref="ExchangeException"/> "Chiavi API non impostate" without stored keys (fix round 1, R12).</summary>
     public ICryptoExchange For(BotMode mode)
     {
         var cfg = _config();
@@ -53,13 +59,15 @@ public sealed class ExchangeProvider
         {
             if (mode == BotMode.Live)
             {
-                if (_live is null || _liveId != id) { _live = _liveFactory(id, Credentials()); _liveId = id; }
+                var creds = Credentials() ?? throw new ExchangeException(NoKeysMessage, transient: false);
+                if (_live is null || _liveId != id) { _live = _liveFactory(id, creds); _liveId = id; }
                 return _live;
             }
             return Paper(cfg);
         }
     }
 
+    // One paper adapter per exchange id at a time: two instances must never share kv paper.state.{id} (fix round 1, R9).
     PaperExchangeAdapter Paper(AppConfig cfg)
     {
         var id = cfg.Crypto.ExchangeId;
@@ -76,10 +84,10 @@ public sealed class ExchangeProvider
         }
     }
 
-    /// <summary>Drops the keyed and paper adapters (new keys or a new exchange); the next <see cref="For"/> builds them again.</summary>
+    /// <summary>Drops the keyed REALE adapter (new keys); the paper adapter is rebuilt only when the exchange id changes.</summary>
     public void Reset()
     {
-        lock (_gate) { _live = null; _liveId = null; _paper = null; _paperId = null; }
+        lock (_gate) { _live = null; _liveId = null; }
     }
 
     /// <summary>A new simulated portfolio of <paramref name="initialEur"/> on the connected exchange.</summary>
@@ -114,7 +122,7 @@ public static class ServiceSetup
         services.AddSingleton(sp => BotState.Load(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
         services.AddSingleton(sp => new Journal(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
         services.AddSingleton(sp => new ExchangeProvider(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<SecretStore>(),
-            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
+            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetService<ILoggerFactory>()));
         services.AddSingleton<Func<BotMode, ICryptoExchange>>(sp => sp.GetRequiredService<ExchangeProvider>().For);
         services.AddSingleton(sp => new Reconciler(sp.GetRequiredService<Func<BotMode, ICryptoExchange>>(), sp.GetRequiredService<Repositories>(),
             sp.GetRequiredService<Journal>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<IClock>()));
@@ -129,13 +137,14 @@ public static class ServiceSetup
             sp.GetRequiredService<BotState>(), sp.GetRequiredService<IClock>()));
 
         // Ruling P52: one TelegramNotifier with its own client (the 25 s long poll needs more than the "market" client's 15 s);
-        // disabled Telegram = not configured (sends nothing, the poll waits).
+        // disabled Telegram = not configured (sends nothing, the poll waits). The container owns (and disposes) the client.
+        services.AddKeyedSingleton(TelegramClientKey, (_, _) =>
+            new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) }) { Timeout = TimeSpan.FromSeconds(40) });
         services.AddSingleton(sp =>
         {
             var secrets = sp.GetRequiredService<SecretStore>();
             var config = sp.GetRequiredService<Func<AppConfig>>();
-            var http = new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) }) { Timeout = TimeSpan.FromSeconds(40) };
-            return new TelegramNotifier(http, () => secrets.Get(SecretNames.TelegramToken), TelegramChatId(config),
+            return new TelegramNotifier(sp.GetRequiredKeyedService<HttpClient>(TelegramClientKey), () => secrets.Get(SecretNames.TelegramToken), TelegramChatId(config),
                 sp.GetRequiredService<BotCommands>(), sp.GetService<ILogger<TelegramNotifier>>());
         });
         services.AddSingleton(sp =>
@@ -154,6 +163,8 @@ public static class ServiceSetup
         return services;
     }
 
+    internal const string TelegramClientKey = "telegram";
+
     /// <summary>Ruling P52: the configured chat id only while Telegram is enabled; null makes the notifier "not configured".</summary>
     internal static Func<string?> TelegramChatId(Func<AppConfig> config) => () =>
     {
@@ -161,7 +172,10 @@ public static class ServiceSetup
         return t.Enabled && !string.IsNullOrWhiteSpace(t.ChatId) ? t.ChatId.Trim() : null;
     };
 
-    /// <summary>The HTTP JSON conventions: <see cref="ConfigStore.JsonOptions"/> (web defaults, camelCase string enums) without indentation, NaN/±∞ as null.</summary>
+    /// <summary>
+    /// The HTTP JSON conventions: <see cref="ConfigStore.JsonOptions"/> (web defaults, camelCase string enums) without
+    /// indentation, NaN/±∞ as null. Request enums must be names: integer values are refused (fix round 1, R16).
+    /// </summary>
     internal static void ConfigureJson(JsonSerializerOptions o)
     {
         var source = ConfigStore.JsonOptions;
@@ -169,7 +183,8 @@ public static class ServiceSetup
         o.PropertyNameCaseInsensitive = source.PropertyNameCaseInsensitive;
         o.NumberHandling = source.NumberHandling;
         o.WriteIndented = false;
-        foreach (var c in source.Converters) o.Converters.Add(c);
+        foreach (var c in source.Converters.Where(c => c is not JsonStringEnumConverter)) o.Converters.Add(c);
+        o.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, allowIntegerValues: false));
         o.Converters.Add(new NanAsNullDoubleConverter());
     }
 

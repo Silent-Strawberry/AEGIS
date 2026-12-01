@@ -98,7 +98,7 @@ public sealed class LiveGate
             new("connection", "Test della connessione riuscito", c.LastTestOk, tested),
             new("noWithdraw", "Chiave senza permesso di prelievo (confermato)", c.NoWithdrawAck, ""),
             new("budget", "Budget del bot maggiore di 0 €", c.BudgetEur > 0, ""),
-            new("password", "Password dell'app impostata", cfg.Security.PasswordHash != null, ""),
+            new("password", "Password dell'app impostata", !string.IsNullOrEmpty(cfg.Security.PasswordHash), ""),   // an empty hash is not set (Task 21 fix round 1)
             new("backtest", "Almeno un backtest della strategia scelta", _repo.Backtests.AnyWithParamsHash(paramsHash), ""),
             new("paper7d", "Almeno 7 giorni di SIMULAZIONE con la stessa strategia e gli stessi limiti", paperOk,
                 (Math.Floor(days * 10 + 1e-9) / 10).ToString("0.0", It) + " giorni su 7"),

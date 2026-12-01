@@ -24,9 +24,9 @@ internal static class EndpointsBot
             return StatusChanged(views, sse);
         });
 
-        api.MapPost("/bot/stop", async (CryptoBot bot, ApiViews views, SseHub sse) =>
+        api.MapPost("/bot/stop", async (CryptoBot bot, Journal journal, ApiViews views, SseHub sse) =>
         {
-            await bot.StopAsync("ui", CancellationToken.None);                  // a closed browser never cancels a STOP
+            await StopAsync(bot, journal, "ui");
             return StatusChanged(views, sse);
         });
 
@@ -44,12 +44,27 @@ internal static class EndpointsBot
             var (body, err) = await ApiHelpers.ReadJsonAsync<PasswordBody>(ctx);
             if (err is not null) return err;
             if (ApiHelpers.RequirePassword(store.Current, body?.Password) is { } denied) return denied;
-            var n = await bot.RemoveEmergencyStopsAsync(CancellationToken.None);
+            int n;
+            try { n = await bot.RemoveEmergencyStopsAsync(CancellationToken.None); }
+            catch (ExchangeException e) { return ApiHelpers.Invalid(e.Message); }       // REALE without keys (fix round 1, R12)
             sse.Publish("status", views.Status());
             return Results.Ok(new CancelledDto(n));
         });
 
         api.MapGet("/hud", Hud);
+    }
+
+    /// <summary>
+    /// STOP that never fails the request: Running is false before any exchange call. A closed browser never cancels it, and
+    /// REALE without keys (fix round 1, R12) only journals that open orders could not be cancelled.
+    /// </summary>
+    public static async Task StopAsync(CryptoBot bot, Journal journal, string source)
+    {
+        try { await bot.StopAsync(source, CancellationToken.None); }
+        catch (ExchangeException e)
+        {
+            journal.Write("stop", $"STOP da {source}: bot fermato, ordini aperti non annullati ({e.Message})", MarketKind.Crypto, null, new { source });
+        }
     }
 
     public static IResult StatusChanged(ApiViews views, SseHub sse)
@@ -88,8 +103,9 @@ internal static class EndpointsBot
         var fg = hub.FearGreed;
         var fearGreed = new FearGreedDto(fg.AsOf is null ? null : fg.Value, fg.AsOf is null ? null : hub.FearGreedLabel, fg.AsOf, fg.Stale);
 
-        var cryptoLedger = reconciler.LedgerFor(false);
-        var stockLedger = stocks.StocksLedger();
+        TaxLedger cryptoLedger, stockLedger;
+        try { cryptoLedger = reconciler.LedgerFor(false); stockLedger = stocks.StocksLedger(); }
+        catch (ArgumentException e) { return ApiHelpers.Invalid("Minusvalenze iniziali non valide: " + ApiHelpers.MessageOf(e)); }   // fix round 1 (I4)
         var alerts = Alerts(store, secrets, state, repo, hub, symbols, now, year, cryptoLedger, stockLedger);
 
         var tax = TaxSummaryBuilder.Build(year, [cryptoLedger, stockLedger], 0m, 0m);

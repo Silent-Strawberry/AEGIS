@@ -25,7 +25,7 @@ using Microsoft.Extensions.Hosting;
 namespace BotMercati.Tests.Engine;
 
 /// <summary>Task 21 rulings and carry-overs (P06–P72, carry-overs 1–18) on the in-process engine. No network: public data comes from FakeExchanges.</summary>
-public class ApiRulingsTests
+public partial class ApiRulingsTests
 {
     static readonly DateTimeOffset T0 = new(2026, 12, 1, 9, 30, 0, TimeSpan.Zero);               // Tue 10:30 Rome
     const string Pw = "pass-1234";
@@ -38,7 +38,7 @@ public class ApiRulingsTests
 
     sealed class Ctx : IAsyncDisposable
     {
-        public required EngineTestHost H; public required FakeClock Clock; public required FakeExchange Ex; public required FixedFxRates Fx;
+        public required EngineTestHost H; public required FakeClock Clock; public required FakeExchange Ex; public required FixedFxRates Fx; public required ScriptedStockData Stocks;
         public required Dictionary<string, FakeExchange> Public;
         public T S<T>() where T : notnull => H.App.Services.GetRequiredService<T>();
         public Repositories Repo => S<Repositories>();
@@ -75,20 +75,21 @@ public class ApiRulingsTests
         ex.Candles["BTC/EUR"] = SyntheticCandles.Zigzag(400, 100m, 0.015m, -0.01m, new DateTimeOffset(2025, 10, 27, 0, 0, 0, TimeSpan.Zero));
         ex.SetQuote("BTC/EUR", 99.9m, 100.1m, 100m);
         var fx = new FixedFxRates();
+        var stocks = new ScriptedStockData();
         var pub = new Dictionary<string, FakeExchange>(StringComparer.OrdinalIgnoreCase);
         FakeExchange PublicFor(string id) { lock (pub) return pub.TryGetValue(id, out var f) ? f : pub[id] = new FakeExchange(clock, id, isPaper: false); }
         var h = await EngineTestHost.StartAsync(c => { if (password) c.Security.PasswordHash = PasswordHasher.Hash(Pw); config?.Invoke(c); }, b =>
         {
             b.Services.AddSingleton<IClock>(clock);
             b.Services.AddSingleton<Func<BotMode, ICryptoExchange>>(_ => _ => ex);
-            b.Services.AddSingleton<IStockData>(new ScriptedStockData());
+            b.Services.AddSingleton<IStockData>(stocks);
             b.Services.AddSingleton<IFxRates>(fx);
             b.Services.AddSingleton<IAutostartProbe>(new FakeAutostart());
             b.Services.AddSingleton(sp => new ExchangeProvider(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<SecretStore>(),
                 sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), PublicFor, (id, _) => PublicFor(id)));
             builder?.Invoke(b);
         });
-        return new Ctx { H = h, Clock = clock, Ex = ex, Fx = fx, Public = pub };
+        return new Ctx { H = h, Clock = clock, Ex = ex, Fx = fx, Stocks = stocks, Public = pub };
     }
 
     static object CryptoRules(object strategy, string[]? watchlist = null, object[]? holdings = null, decimal budget = 1000m) =>
@@ -214,6 +215,8 @@ public class ApiRulingsTests
         c.Ex.FailNext(nameof(ICryptoExchange.GetBalancesAsync), new ExchangeException("non raggiungibile", transient: true));
         bal = await Expect(c.Send(Get, "/api/crypto/balances"), 200);
         Assert.Equal((JsonValueKind.Null, 0), (bal.GetProperty("asOf").ValueKind, bal.GetProperty("items").GetArrayLength()));
+        Assert.Equal("Exchange non raggiungibile: non raggiungibile", bal.GetProperty("message").GetString());   // fix round 1 (R8)
+        Assert.False((await c.Read("/api/crypto/balances")).TryGetProperty("message", out _));
     }
 
     // ---- connection, capabilities (P54), exchange change (P55) ----
@@ -565,6 +568,8 @@ public class ApiRulingsTests
         await using var c = await Start(cfg => cfg.Security.PasswordHash = "");
         await Expect(c.Send(Post, "/api/bot/unhalt", new { password = "x" }), 409, "password_not_set");
         Assert.False((await c.Read("/api/settings/security")).GetProperty("passwordSet").GetBoolean());
+        Assert.False((await c.Read("/api/crypto/live-eligibility")).GetProperty("checks").EnumerateArray()
+            .Single(x => x.GetProperty("id").GetString() == "password").GetProperty("ok").GetBoolean());   // fix round 1 (R4): "" is not set
         await Expect(c.Send(Put, "/api/settings/security", new { newPassword = "corta" }), 422, "password_too_short");
         await Expect(c.Send(Put, "/api/settings/security", new { lanEnabled = true }), 409, "password_not_set");
         var j = await Expect(c.Send(Put, "/api/settings/security", new { newPassword = Pw }), 200);
@@ -576,7 +581,10 @@ public class ApiRulingsTests
         Assert.True(lan.IsValidSession(s1));
         await Expect(c.Send(Put, "/api/settings/security", new { newPassword = "nuova-pass-1", currentPassword = Pw }), 200);
         Assert.False(lan.IsValidSession(s1));                                                   // password changed
-        j = await Expect(c.Send(Put, "/api/settings/security", new { lanEnabled = true }), 200);
+        await Expect(c.Send(Put, "/api/settings/security", new { lanEnabled = true }), 401, "wrong_password");          // fix round 1 (R5): needs the current password
+        await Expect(c.Send(Put, "/api/settings/security", new { lanEnabled = true, currentPassword = Pw }), 401, "wrong_password");
+        Assert.False(c.Cfg.Security.LanEnabled);
+        j = await Expect(c.Send(Put, "/api/settings/security", new { lanEnabled = true, currentPassword = "nuova-pass-1" }), 200);
         Assert.Equal((true, "Riavvia il motore per applicare"), (j.GetProperty("lanEnabled").GetBoolean(), j.GetProperty("message").GetString()));
         var s2 = lan.TryLogin("192.168.1.6", "nuova-pass-1", c.Cfg.Security.PasswordHash).SessionId;
         Assert.True(lan.IsValidSession(s2));
@@ -641,6 +649,7 @@ public class ApiRulingsTests
         Assert.Equal((T0.AddSeconds(-5), EngineHost.Version, "open24h"), (status.GetProperty("lastDataAt").GetDateTimeOffset(), status.GetProperty("version").GetString(),
             status.GetProperty("markets").GetProperty("crypto").GetString()));
 
+        c.S<Journal>().Write("alert", "=SOMMA(A1)", MarketKind.Crypto, "-1");                // formula injection attempt (fix round 1, R17)
         c.S<Journal>().Write("manual", "Nota; con \"virgolette\"", MarketKind.Stock, "ENI.MI", new { a = 1 });
         var entry = (await c.Read("/api/journal?kind=manual&limit=1")).EnumerateArray().Single();
         Assert.Equal((JsonValueKind.Object, 1, "stock"), (entry.GetProperty("data").ValueKind, entry.GetProperty("data").GetProperty("a").GetInt32(), entry.GetProperty("market").GetString()));
@@ -654,7 +663,8 @@ public class ApiRulingsTests
         Assert.Equal(new byte[] { 0xEF, 0xBB, 0xBF }, bytes[..3]);
         var lines = Encoding.UTF8.GetString(bytes[3..]).Split("\r\n");
         Assert.Equal("Data;Tipo;Mercato;Simbolo;Messaggio;Dati", lines[0]);
-        Assert.Equal("01/12/2026 10:30:00;manual;stock;ENI.MI;\"Nota; con \"\"virgolette\"\"\";\"{\"\"a\"\":1}\"", lines[1]);
+        Assert.Equal("01/12/2026 10:30:00;Azione manuale;Azioni;ENI.MI;\"Nota; con \"\"virgolette\"\"\";\"{\"\"a\"\":1}\"", lines[1]);
+        Assert.Equal("01/12/2026 10:30:00;Avviso;Crypto;'-1;'=SOMMA(A1);", lines[2]);
 
         var auto = await c.Read("/api/settings/autostart");
         Assert.Equal((true, "ready", true), (auto.GetProperty("taskRegistered").GetBoolean(), auto.GetProperty("taskState").GetString(), auto.GetProperty("desktopAtLogon").GetBoolean()));

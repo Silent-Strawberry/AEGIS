@@ -62,13 +62,18 @@ internal static class EndpointsSettings
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<NotifyRequest>(ctx);
         if (err is not null) return err;
-        // a secret in the body makes the PUT password-protected
-        if ((req!.TelegramToken is not null || req.SmtpPassword is not null) && ApiHelpers.RequirePassword(store.Current, req.Password) is { } denied) return denied;
-        if (req.Email?.Port is { } port && (port < 1 || port > 65535)) return ApiHelpers.Invalid("Porta SMTP non valida.");
+        if (req!.Email?.Port is { } port && (port < 1 || port > 65535)) return ApiHelpers.Invalid("Porta SMTP non valida.");
 
         lock (store)
         {
             var cfg = store.Current;
+            // a secret in the body makes the PUT password-protected; so does pointing a stored SMTP password at another server
+            // or user (fix round 1, R5), else it could be sent where the user never meant it to go
+            var retarget = req.Email is { } target && secrets.IsSet(SecretNames.SmtpPassword)
+                && (!string.Equals(Clean(target.Host), cfg.Notify.Email.Host, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(Clean(target.User), cfg.Notify.Email.User, StringComparison.OrdinalIgnoreCase));
+            if ((req.TelegramToken is not null || req.SmtpPassword is not null || retarget)
+                && ApiHelpers.RequirePassword(cfg, req.Password ?? req.CurrentPassword) is { } denied) return denied;
             var changed = new List<string>();
             if (req.Telegram is { } t)
             {
@@ -143,16 +148,27 @@ internal static class EndpointsSettings
         foreach (var e in repo.Journal.Query(limit: int.MaxValue))
         {
             var time = TimeZoneInfo.ConvertTime(e.Time, rome).ToString("dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture);
-            var market = e.Market switch { MarketKind.Crypto => "crypto", MarketKind.Stock => "stock", _ => "" };
-            sb.Append(Csv(time)).Append(';').Append(Csv(e.Kind)).Append(';').Append(Csv(market)).Append(';').Append(Csv(e.Symbol ?? ""))
+            var market = e.Market switch { MarketKind.Crypto => "Crypto", MarketKind.Stock => "Azioni", _ => "" };
+            sb.Append(Csv(time)).Append(';').Append(Csv(KindLabels.GetValueOrDefault(e.Kind, e.Kind))).Append(';').Append(Csv(market)).Append(';').Append(Csv(e.Symbol ?? ""))
               .Append(';').Append(Csv(e.Message)).Append(';').Append(Csv(e.DataJson ?? "")).Append("\r\n");
         }
         var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();   // BOM: Excel opens it as UTF-8
         return Results.File(bytes, "text/csv; charset=utf-8", "diario-bot-mercati.csv");
     }
 
-    static string Csv(string field) =>
-        field.IndexOfAny([';', '"', '\n', '\r']) >= 0 ? "\"" + field.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"" : field;
+    /// <summary>The UI labels of the journal kinds (Task 23 <c>label('journalKind')</c>), so the export reads like the Diario.</summary>
+    static readonly Dictionary<string, string> KindLabels = new(StringComparer.Ordinal)
+    {
+        ["decision"] = "Decisione", ["order"] = "Ordine", ["fill"] = "Eseguito", ["halt"] = "Blocco", ["mode"] = "Modalità", ["stop"] = "STOP",
+        ["config"] = "Configurazione", ["suggestion"] = "Ordine suggerito", ["alert"] = "Avviso", ["restart"] = "Riavvio", ["manual"] = "Azione manuale",
+    };
+
+    /// <summary>Formula-injection guard (a leading = + - @ becomes text), then quoting for ; " and line breaks (fix round 1, R17).</summary>
+    static string Csv(string field)
+    {
+        if (field.Length > 0 && field[0] is '=' or '+' or '-' or '@') field = "'" + field;
+        return field.IndexOfAny([';', '"', '\n', '\r']) >= 0 ? "\"" + field.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"" : field;
+    }
 
     // ---- tax ----
 
@@ -167,7 +183,10 @@ internal static class EndpointsSettings
         var rows = await views.StockRowsAsync(ctx.RequestAborted);
         var stockValue = rows.Sum(r => r.ValueEur ?? r.Position.Quantity * r.Position.AverageCostEur);
         var cryptoValue = repo.Positions.All(false).Sum(p => p.Quantity * (hub.GetQuote(p.Symbol).Value is { Last: > 0 } q ? q.Last : p.AverageEntryPrice));
-        var s = TaxSummaryBuilder.Build(y, [reconciler.LedgerFor(false), stocks.StocksLedger()], stockValue, cryptoValue);
+        TaxLedger cryptoLedger, stockLedger;
+        try { cryptoLedger = reconciler.LedgerFor(false); stockLedger = stocks.StocksLedger(); }
+        catch (ArgumentException e) { return ApiHelpers.Invalid("Minusvalenze iniziali non valide: " + ApiHelpers.MessageOf(e)); }   // fix round 1 (I4)
+        var s = TaxSummaryBuilder.Build(y, [cryptoLedger, stockLedger], stockValue, cryptoValue);
         return Results.Ok(new TaxSummaryDto(s.Year, s.TaxEur, s.SetAsideEur, s.Losses, s.ExpiringThisYear, s.StampDutyEstimateEur, s.CryptoIcEstimateEur,
             s.LastMilanTradeDate, s.LastNyseTradeDate, TaxNotes));
     }
@@ -179,9 +198,15 @@ internal static class EndpointsSettings
         var (req, err) = await ApiHelpers.ReadRequiredAsync<TaxSettingsRequest>(ctx);
         if (err is not null) return err;
         if (ApiHelpers.RequirePassword(store.Current, req!.Password) is { } denied) return denied;
-        var losses = (req.OpeningLosses ?? []).ToList();
-        try { _ = new TaxLedger(TaxRegime.Dichiarativo, losses); }            // the ledger's own rules (no negative amounts, crypto from 2023)
-        catch (ArgumentException e) { return ApiHelpers.Invalid("Minusvalenze iniziali non valide: " + ApiHelpers.MessageOf(e)); }
+        // fix round 1 (R16): enum values must be names the engine knows
+        if (req.CryptoRegime is { } c0 && !Enum.IsDefined(c0) || req.StocksRegime is { } s0 && !Enum.IsDefined(s0)) return ApiHelpers.Invalid("Regime fiscale non valido.");
+        var losses = req.OpeningLosses?.ToList();                               // fix round 1 (R7): omitted = unchanged
+        if (losses is not null)
+        {
+            if (losses.Any(l => l is null || !Enum.IsDefined(l.Basket))) return ApiHelpers.Invalid("Minusvalenze iniziali non valide: cesto sconosciuto.");
+            try { _ = new TaxLedger(TaxRegime.Dichiarativo, losses); }        // the ledger's own rules (no negative amounts, crypto from 2023)
+            catch (ArgumentException e) { return ApiHelpers.Invalid("Minusvalenze iniziali non valide: " + ApiHelpers.MessageOf(e)); }
+        }
         if (req.DeclaredWealthEur is < 0) return ApiHelpers.Invalid("Il patrimonio dichiarato non può essere negativo.");
 
         lock (store)
@@ -189,11 +214,11 @@ internal static class EndpointsSettings
             var cfg = store.Current;
             if (req.CryptoRegime is { } cr) cfg.Tax.CryptoRegime = cr;
             if (req.StocksRegime is { } sr) cfg.Stocks.Regime = sr;
-            cfg.Tax.OpeningLosses = [.. losses];                                // ruling P58
+            if (losses is not null) cfg.Tax.OpeningLosses = [.. losses];       // ruling P58
             if (req.DeclaredWealthEur is { } w) cfg.Tax.DeclaredWealthEur = w;
             store.Save(cfg);
             journal.Write("config", "Impostazioni fiscali aggiornate", null, null,
-                new { cryptoRegime = cfg.Tax.CryptoRegime, stocksRegime = cfg.Stocks.Regime, openingLosses = losses.Count, declaredWealthEur = cfg.Tax.DeclaredWealthEur });
+                new { cryptoRegime = cfg.Tax.CryptoRegime, stocksRegime = cfg.Stocks.Regime, openingLosses = cfg.Tax.OpeningLosses.Count, declaredWealthEur = cfg.Tax.DeclaredWealthEur });
         }
         return Results.Ok(TaxView(store.Current));
     }
@@ -227,9 +252,9 @@ internal static class EndpointsSettings
             var cfg = store.Current;
             cfg.Risk = limits;
             store.Save(cfg);
+            hub.CryptoMaxAgeSeconds = limits.MaxDataAgeSeconds;                // carry-over 9 (inside the lock, fix round 1 R3): applies without a restart
             journal.Write("config", "Limiti di rischio aggiornati", null, null, limits);
         }
-        hub.CryptoMaxAgeSeconds = limits.MaxDataAgeSeconds;                    // carry-over 9: the new data-age limit applies without a restart
         return Results.Ok(limits);
     }
 
@@ -274,6 +299,9 @@ internal static class EndpointsSettings
             var lanEnabled = req.LanEnabled ?? cfg.Security.LanEnabled;
             if (lanEnabled && newHash is null && !hadPassword) return ApiHelpers.PasswordNotSet();
             var lanChanged = lanEnabled != cfg.Security.LanEnabled;
+            // fix round 1 (R5): opening the engine to the network needs the current password once one exists
+            if (lanChanged && lanEnabled && hadPassword && newHash is null && !PasswordHasher.Verify(req.CurrentPassword ?? "", cfg.Security.PasswordHash!))
+                return ApiHelpers.Error(401, "wrong_password", "Password attuale errata.");
 
             if (newHash is not null) cfg.Security.PasswordHash = newHash;
             cfg.Security.LanEnabled = lanEnabled;

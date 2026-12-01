@@ -370,6 +370,24 @@ public sealed class StockAdvisor
         return _repo.Suggestions.Get(id)!;
     }
 
+    /// <summary>
+    /// Sets "Gestita dal bot" under the advisor gate (Task 21 fix round 1), so a running cycle, an execution or an added
+    /// holding never writes back the old flag. Null when the position does not exist (any more).
+    /// </summary>
+    public async Task<StockPositionRecord?> SetManagedByBotAsync(long id, bool managed, CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_repo.StockPositions.Get(id) is not { } pos) return null;
+            var updated = pos with { ManagedByBot = managed };
+            _repo.StockPositions.Upsert(updated);
+            _journal.Write("manual", $"{pos.Symbol}: {(managed ? "gestita dal bot" : "solo monitorata")}", MarketKind.Stock, pos.Symbol, new { id, managedByBot = managed });
+            return updated;
+        }
+        finally { _gate.Release(); }
+    }
+
     /// <summary>The stock tax ledger rebuilt from the stored realizations in date order (ruling P28).</summary>
     public TaxLedger StocksLedger()
     {
