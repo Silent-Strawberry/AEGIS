@@ -1,0 +1,156 @@
+﻿# Bot Mercati — installazione su questo PC (Task 28).
+# Esegui da PowerShell amministratore, con lo stesso utente Windows che userà Bot Mercati:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+# -WhatIf mostra cosa verrebbe fatto senza modificare nulla. Salvato come UTF-8 con BOM (ruling P61).
+[CmdletBinding(SupportsShouldProcess)]
+param([string]$Source)
+$ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in param() defaults under -File: the default is set here.
+if (-not $Source) { $Source = Join-Path $PSScriptRoot 'dist\BotMercati' }
+$TaskName = 'BotMercati Engine'
+$Root = Join-Path $env:LOCALAPPDATA 'BotMercati'
+$App = Join-Path $Root 'app'
+$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+
+function Assert-AdminSameUser([string]$Script) {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Apri PowerShell come amministratore e riesegui $Script."
+    }
+    # %LOCALAPPDATA% and HKCU must belong to the user signed in to this session, not to another administrator account.
+    $session = (Get-Process -Id $PID).SessionId
+    $owners = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" |
+        Invoke-CimMethod -MethodName GetOwner | Where-Object { $_.ReturnValue -eq 0 } | ForEach-Object { "$($_.Domain)\$($_.User)" })
+    if ($owners -notcontains $id.Name) {
+        throw "Esegui lo script come amministratore con lo stesso utente Windows che userà Bot Mercati."
+    }
+}
+
+function Stop-BotMercati {
+    Get-Process BotMercati.Desktop -ErrorAction SilentlyContinue | Stop-Process -Force
+    try {
+        $html = (Invoke-WebRequest 'http://127.0.0.1:8790/' -UseBasicParsing -TimeoutSec 3).Content
+        if ($html -match '<meta name="bm-token" content="([0-9a-f]{64})">') {
+            Invoke-RestMethod 'http://127.0.0.1:8790/api/engine/shutdown' -Method Post -TimeoutSec 5 -Headers @{ 'X-BM-Token' = $Matches[1]; Origin = 'http://127.0.0.1:8790' } | Out-Null
+            Wait-Process BotMercati.Engine -Timeout 20 -ErrorAction SilentlyContinue
+        }
+    } catch { }
+    Stop-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue
+    Get-Process BotMercati.Engine -ErrorAction SilentlyContinue | Stop-Process -Force
+}
+
+# 1. Administrator, same user as the desktop session (not under -WhatIf).
+if (-not $WhatIfPreference) { Assert-AdminSameUser 'install.ps1' }
+
+# 2. The package built by build.ps1.
+foreach ($f in 'BotMercati.Engine.exe', 'BotMercati.Desktop.exe', 'wwwroot\index.html', 'version.txt') {
+    if (-not (Test-Path -LiteralPath (Join-Path $Source $f) -PathType Leaf)) { throw "Esegui prima build.ps1." }
+}
+$Version = (Get-Content -LiteralPath (Join-Path $Source 'version.txt') -TotalCount 1).Trim()
+
+# 3. Explicit consent (not under -WhatIf).
+if (-not $WhatIfPreference) {
+    Write-Host @"
+Bot Mercati — installazione (versione $Version)
+Questo script modifica il sistema di questo PC:
+  1. copia il programma in $App
+  2. crea il collegamento "Bot Mercati" sul Desktop e nel menu Start
+  3. registra l'attività pianificata "BotMercati Engine": avvia il motore all'accensione del PC,
+     anche senza accesso, con il tuo account Windows (chiede una volta la password di Windows, non il PIN)
+  4. avvia l'app Bot Mercati quando accedi a Windows (valore "BotMercati" nella chiave Run)
+  5. avvia subito il motore
+I dati in $Root\data non vengono toccati.
+"@
+    $answer = Read-Host "Scrivi SI per continuare"
+    if ("$answer".Trim() -ne 'SI') {
+        Write-Host "Installazione annullata: nessuna modifica."
+        exit 1
+    }
+}
+
+# 4. Upgrade: stop the desktop (its watchdog would restart the engine during the copy), then the engine.
+if ($PSCmdlet.ShouldProcess('Bot Mercati (app e motore)', 'Arresta')) { Stop-BotMercati }
+
+# 5. Copy the program.
+if ($PSCmdlet.ShouldProcess($App, "Copia il programma da $Source")) {
+    robocopy $Source $App /MIR /R:3 /W:2 /NFL /NDL /NJH /NJS
+    if ($LASTEXITCODE -ge 8) { throw "Copia non riuscita (robocopy $LASTEXITCODE)." }
+}
+
+# 6. Shortcuts on the Desktop and in the Start Menu.
+$shell = $null
+foreach ($folder in 'Desktop', 'Programs') {
+    $lnk = Join-Path ([Environment]::GetFolderPath($folder)) 'Bot Mercati.lnk'
+    if ($PSCmdlet.ShouldProcess($lnk, 'Crea il collegamento')) {
+        if (-not $shell) { $shell = New-Object -ComObject WScript.Shell }
+        $s = $shell.CreateShortcut($lnk)
+        $s.TargetPath = Join-Path $App 'BotMercati.Desktop.exe'
+        $s.WorkingDirectory = $App
+        $s.IconLocation = "$App\BotMercati.Desktop.exe,0"
+        $s.Description = 'Bot Mercati'
+        $s.Save()
+    }
+}
+
+# 7. Scheduled task: the engine at boot, without logon, with the user's stored password (also unlocks DPAPI for secrets.bin).
+if ($PSCmdlet.ShouldProcess($TaskName, "Registra l'attività pianificata (all'accensione: $App\BotMercati.Engine.exe --headless)")) {
+    $action = New-ScheduledTaskAction -Execute "$App\BotMercati.Engine.exe" -Argument '--headless' -WorkingDirectory $App
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $trigger.Delay = 'PT30S'
+    # Safety net: restart-on-failure may not fire after a crash; IgnoreNew makes repetitions no-ops while the engine runs.
+    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At '2026-01-01T00:00' -RepetitionInterval (New-TimeSpan -Minutes 5)).Repetition
+    # -Priority 5 = normal process priority (the task default 7 is below normal, with low I/O priority).
+    $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -Priority 5
+
+    $cred = $null
+    $registered = $false
+    for ($attempt = 1; $attempt -le 3 -and -not $registered; $attempt++) {
+        $cred = Get-Credential -UserName "$env:USERDOMAIN\$env:USERNAME" -Message "Password di Windows (non il PIN) per avviare Bot Mercati all'accensione, anche senza accesso"
+        if (-not $cred) { Write-Warning "Nessuna password inserita (tentativo $attempt di 3)."; continue }
+        try {
+            Register-ScheduledTask -TaskName 'BotMercati Engine' -Description 'Motore di Bot Mercati (24/7)' -Action $action -Trigger $trigger -Settings $settings `
+                -User $cred.UserName -Password $cred.GetNetworkCredential().Password -RunLevel Limited -Force | Out-Null
+            $registered = $true
+        } catch {
+            Write-Warning "Attività non registrata (tentativo $attempt di 3): $($_.Exception.Message)"
+        }
+    }
+    if (-not $registered) { throw "Password non accettata: attività non registrata. Riesegui install.ps1." }
+
+    # On Windows 10 an omitted repetition duration means "indefinitely"; clear it if Windows stored one.
+    $task = Get-ScheduledTask -TaskName $TaskName
+    if ($task.Triggers[0].Repetition.Duration) {
+        $task.Triggers[0].Repetition.Duration = ''
+        Set-ScheduledTask -InputObject $task -User $cred.UserName -Password $cred.GetNetworkCredential().Password | Out-Null
+    }
+
+    # Read + run for the user, so the non-elevated desktop and /api/settings/autostart can read the task and start it.
+    $sid = ([Security.Principal.NTAccount]$cred.UserName).Translate([Security.Principal.SecurityIdentifier]).Value
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $t = $service.GetFolder('\').GetTask($TaskName)
+    $sddl = $t.GetSecurityDescriptor(4)
+    $ace = "(A;;GRGX;;;$sid)"
+    if (-not $sddl.Contains($ace)) { $t.SetSecurityDescriptor($sddl + $ace, 0) }
+}
+
+# 8. The desktop app in the tray at logon.
+if ($PSCmdlet.ShouldProcess("$RunKey\BotMercati", "Imposta l'avvio dell'app all'accesso")) {
+    Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'BotMercati' -Value "`"$App\BotMercati.Desktop.exe`" --tray"
+}
+
+# 9. Start the engine now and wait for /api/health (never under -WhatIf, ruling P70).
+if ($PSCmdlet.ShouldProcess($TaskName, 'Avvia il motore')) {
+    Start-ScheduledTask -TaskName $TaskName
+    $health = $null
+    $deadline = (Get-Date).AddSeconds(30)
+    while (-not $health -and (Get-Date) -lt $deadline) {
+        try { $health = Invoke-RestMethod 'http://127.0.0.1:8790/api/health' -TimeoutSec 2 } catch { Start-Sleep -Seconds 1 }
+    }
+    if ($health) { Write-Host "Motore avviato (versione $($health.version))." }
+    else { Write-Warning "Il motore non risponde ancora: guarda i log in $Root\data\logs." }
+}
+
+# 10. The script never launches the desktop itself: it would run elevated.
+if (-not $WhatIfPreference) { Write-Host "Installazione completata. Apri «Bot Mercati» dal collegamento sul Desktop." }
