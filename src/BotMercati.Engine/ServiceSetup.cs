@@ -250,6 +250,7 @@ public static class ServiceSetup
             sse.Publish("suggestion", ApiViews.Suggestion(s));
             notify.NotifySuggestion(s);
         };
+        stocks.SuggestionChanged += s => sse.Publish("suggestion", ApiViews.Suggestion(s));   // final review F20/F21: expired, executed, ignored, corrected
         notify.AttachJournal(journal, () => state.Mode);
         var hub = sp.GetRequiredService<MarketDataHub>();
         journal.AttachMarketAlerts(hub);

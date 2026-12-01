@@ -84,6 +84,69 @@ public partial class ApiRulingsTests
         Assert.Contains(warning, j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()));
     }
 
+    // ---- group C: stocks through the API ----
+
+    [Fact] public async Task ExpiredSuggestion_SevenDaysLate_409Expired_DistinctFromAlreadyAnswered()             // F20
+    {
+        await using var c = await Start();
+        c.Repo.StockPositions.Upsert(StockSamples.Pos("ENI.MI", 10m, 10m, managed: true));
+        var id = c.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Sell, 5m, 13m) with { ValidUntil = T0.AddDays(-8) });
+        c.Repo.Suggestions.UpdateState(id, SuggestionState.Pending, SuggestionState.Expired);
+        var j = await Expect(c.Send(Post, $"/api/stocks/suggestions/{id}/executed", new { price = 13, quantity = 5, feesEur = 1 }), 409, "expired");
+        Assert.Equal("Ordine scaduto da più di 7 giorni: registra la vendita dalla posizione", j.GetProperty("message").GetString());
+        Assert.Single((await c.Read("/api/stocks/suggestions?state=expired")).EnumerateArray());
+        j = await Expect(c.Send(Get, "/api/stocks/suggestions?state=tutti"), 422, "invalid_request");
+        Assert.Contains("expired", j.GetProperty("message").GetString());
+    }
+    [Fact] public async Task CorrectRoute_ExecutedValuesShown_NotExecuted409()                                           // F21
+    {
+        await using var c = await Start();
+        var id = c.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Buy, 10m, 12m));
+        await Expect(c.Send(Post, $"/api/stocks/suggestions/{id}/correct", new { price = 12, quantity = 10, feesEur = 1 }), 409, "not_executed");
+        await Expect(c.Send(Post, $"/api/stocks/suggestions/{id}/executed", new { price = 12, quantity = 10, feesEur = 2.95 }), 200);
+        var j = await Expect(c.Send(Post, $"/api/stocks/suggestions/{id}/correct", new { price = 11.95, quantity = 10, feesEur = 3.1 }), 200);
+        Assert.Equal((11.95m, 10m, 3.1m), (j.GetProperty("executedPrice").GetDecimal(), j.GetProperty("executedQuantity").GetDecimal(), j.GetProperty("executedFeesEur").GetDecimal()));
+        await Expect(c.Send(Post, $"/api/stocks/suggestions/{id}/correct", new { price = 0, quantity = 10, feesEur = 1 }), 422, "invalid_request");
+    }
+    [Fact] public async Task PortfolioRoutes_DeleteEditSale_SnapshotImportTwiceKeepsTheQuantities()                     // F22
+    {
+        await using var c = await Start();
+        HttpContent Csv(string s) => new StringContent(s, System.Text.Encoding.UTF8, "text/csv");
+        const string file = "Simbolo;Quantità;Prezzo medio\nENI.MI;100;13,5\nISP.MI;50;3\n";
+        for (var i = 0; i < 2; i++) await Expect(c.Send(Post, "/api/stocks/portfolio/import?mode=snapshot", Csv(file)), 200);
+        Assert.Equal(new[] { 100m, 50m }, c.Repo.StockPositions.All().OrderBy(p => p.Symbol).Select(p => p.Quantity));
+        var add = await Expect(c.Send(Post, "/api/stocks/portfolio/import", Csv(file)), 200);
+        Assert.Contains("ENI.MI era già in portafoglio: quantità sommate", add.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()));
+        var eni = c.Repo.StockPositions.GetBySymbol("ENI.MI")!; var isp = c.Repo.StockPositions.GetBySymbol("ISP.MI")!;
+        var j = await Expect(c.Send(Patch, $"/api/stocks/portfolio/{eni.Id}", new { quantity = 120, averageCostEur = 13 }), 200);
+        Assert.Equal((120m, 13m), (j.GetProperty("quantity").GetDecimal(), j.GetProperty("averageCostEur").GetDecimal()));
+        Assert.Equal(1_560m, Assert.Single(c.Repo.StockLots.ForSymbol("ENI.MI")).CostEur);
+        await Expect(c.Send(Post, $"/api/stocks/portfolio/{eni.Id}/sale", new { quantity = 20, price = 14, feesEur = 2.95, date = "2026-11-30" }), 200);
+        Assert.Equal(100m, c.Repo.StockPositions.GetBySymbol("ENI.MI")!.Quantity);
+        Assert.Single(c.Repo.Tax.Realizations(MarketKind.Stock, false));
+        await Expect(c.Send(HttpMethod.Delete, $"/api/stocks/portfolio/{isp.Id}"), 200);
+        await Expect(c.Send(HttpMethod.Delete, $"/api/stocks/portfolio/{isp.Id}"), 404, "not_found");
+        c.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Sell, 5m, 13m));
+        await Expect(c.Send(Patch, $"/api/stocks/portfolio/{eni.Id}", new { quantity = 90 }), 409, "suggestion_pending");
+    }
+    [Fact] public async Task StockBudgetEdit_DoesNotHalt_UnhaltClearsTheStockHalt_StatusShowsIt()                       // F23
+    {
+        await using var c = await Start(password: true);
+        object Rules(decimal budget) => new { budgetEur = budget, watchlist = new[] { "ENI.MI" }, strategy = new { kind = "trend" }, password = Pw };
+        await Expect(c.Send(Put, "/api/stocks/settings", Rules(10_000m)), 200);
+        c.Repo.Kv.Set("bot.peak:stocks", "10000"); c.Repo.Kv.Set($"bot.daystart:stocks:{Today}", "10000");
+        await Expect(c.Send(Put, "/api/stocks/settings", Rules(5_000m)), 200);
+        Assert.Equal(("5000", "5000"), (c.Repo.Kv.Get("bot.peak:stocks"), c.Repo.Kv.Get($"bot.daystart:stocks:{Today}")));
+        await c.S<StockAdvisor>().RunAsync(default);
+        Assert.False(c.S<StockAdvisor>().StocksHalted);
+        c.Repo.Kv.Set("stocks.halted", "1"); c.Repo.Kv.Set("stocks.halt_reason", "drawdown massimo raggiunto");
+        var status = await c.Read("/api/status");
+        Assert.Equal((true, "drawdown massimo raggiunto"), (status.GetProperty("stocksHalted").GetBoolean(), status.GetProperty("stocksHaltReason").GetString()));
+        Assert.Contains((await c.Read("/api/hud")).GetProperty("alerts").EnumerateArray(), a => a.GetProperty("id").GetString() == "stocks-halted");
+        var j = await Expect(c.Send(Post, "/api/bot/unhalt", new { password = Pw }), 200);
+        Assert.False(j.GetProperty("stocksHalted").GetBoolean());
+    }
+
     // ---- F8: budget and assigned-holding edits are deposits or withdrawals ----
 
     [Fact] public async Task BudgetHalved_NoPositions_NoHaltThatDayOrTheNext()

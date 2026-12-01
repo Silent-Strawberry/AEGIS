@@ -29,9 +29,13 @@ export const toFraction = n => Number((n / 100).toFixed(10));        // percent 
 export function inputNumber(v, maxD = 4) {
   return ok(v) ? fixSpaces(nf({ minimumFractionDigits: 0, maximumFractionDigits: maxD }).format(v)) : '';
 }
-export function price(symbol, v) {
+/** The currency of a symbol's prices: crypto /EUR and Milan .MI in EUR, US stocks in USD. */
+export function currencyOf(symbol) {
   const s = String(symbol ?? '').toLowerCase();
-  const currency = s.endsWith('/eur') || s.endsWith('.mi') ? 'EUR' : 'USD';
+  return s.endsWith('/eur') || s.endsWith('.mi') ? 'EUR' : 'USD';
+}
+export function price(symbol, v) {
+  const currency = currencyOf(symbol);
   const d = ok(v) && Math.abs(v) < 1 ? 4 : 2;
   return fmt(v, { style: 'currency', currency, minimumFractionDigits: d, maximumFractionDigits: d });
 }
@@ -107,7 +111,7 @@ const LABELS = {
   purpose: { entry: 'Ingresso', takeProfit: 'Presa di profitto', stopExit: 'Uscita da stop', emergencyStop: 'Stop di emergenza', rebalance: 'Ribilanciamento', pac: 'PAC', manual: 'Manuale' },
   orderState: { pending: 'In attesa', open: 'Aperto', partiallyFilled: 'Parziale', filled: 'Eseguito', cancelled: 'Annullato', rejected: 'Rifiutato' },
   journalKind: { decision: 'Decisione', order: 'Ordine', fill: 'Eseguito', halt: 'Blocco', mode: 'Modalità', stop: 'STOP', config: 'Configurazione', suggestion: 'Ordine suggerito', alert: 'Avviso', restart: 'Riavvio', manual: 'Azione manuale' },
-  suggestionState: { pending: 'In attesa', executed: 'Eseguito', ignored: 'Ignorato' },
+  suggestionState: { pending: 'In attesa', executed: 'Eseguito', ignored: 'Ignorato', expired: 'Scaduto' },
   light: { green: 'Trend favorevole', yellow: 'Segnali misti', red: 'Trend sfavorevole' },
   basket: { financial: 'Finanziario', crypto: 'Crypto' },
   regime: { amministrato: 'Amministrato (costo medio ponderato)', dichiarativo: 'Dichiarativo (LIFO)' },

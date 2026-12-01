@@ -1,6 +1,7 @@
 using BotMercati.Core.Model;
 using BotMercati.Core.Strategies;
 using BotMercati.Core.Tax;
+using BotMercati.Engine.Bot;
 using BotMercati.Engine.Data;
 using BotMercati.Tests.Core;
 using Microsoft.Data.Sqlite;
@@ -83,6 +84,169 @@ public partial class StockAdvisorTests
         g.Clock.Advance(TimeSpan.FromMinutes(1)); g.StockQuote("ENI.MI", 11.90m, 11.92m, 11.91m);
         var exit = Assert.Single(await g.Advisor().RunAsync(default));                                   // the trend's own stop
         Assert.Equal((OrderSide.Sell, OrderPurpose.StopExit), (exit.Side, exit.Purpose));
+    }
+
+    // ---- F19: lots and the regime's cost method ----
+
+    static readonly DateTimeOffset Nov25 = new(2026, 11, 25, 10, 0, 0, TimeSpan.Zero), Nov26 = new(2026, 11, 26, 10, 0, 0, TimeSpan.Zero);
+
+    static async Task<Realization> BuyTwiceSellTen(EngineFixture f)
+    {
+        var adv = f.Advisor();
+        await adv.MarkExecutedAsync(f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Buy, 10m, 100m)), 100m, 10m, 0m, Nov25, default);
+        await adv.MarkExecutedAsync(f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Buy, 10m, 200m)), 200m, 10m, 0m, Nov26, default);
+        Assert.Equal(2, f.Repo.StockLots.ForSymbol("ENI.MI").Count);
+        await adv.MarkExecutedAsync(f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Sell, 10m, 250m)), 250m, 10m, 0m, f.Clock.UtcNow, default);
+        return Assert.Single(f.Repo.Tax.Realizations(MarketKind.Stock, false));
+    }
+
+    [Fact] public async Task Dichiarativo_SellUsesLifo_RemainingLotIsTheOldest()
+    {
+        using var f = new EngineFixture(At0910);
+        f.Config.Stocks.Regime = TaxRegime.Dichiarativo;
+        Assert.Equal(2_000m, (await BuyTwiceSellTen(f)).CostEur);
+        var lot = Assert.Single(f.Repo.StockLots.ForSymbol("ENI.MI"));
+        Assert.Equal((10m, 1_000m), (lot.Quantity, lot.CostEur));
+        Assert.Equal((10m, 100m), (f.Repo.StockPositions.GetBySymbol("ENI.MI")!.Quantity, f.Repo.StockPositions.GetBySymbol("ENI.MI")!.AverageCostEur));
+    }
+    [Fact] public async Task Amministrato_SellUsesTheWeightedAverage()
+    {
+        using var f = new EngineFixture(At0910);
+        Assert.Equal(1_500m, (await BuyTwiceSellTen(f)).CostEur);
+        Assert.Equal(150m, f.Repo.StockPositions.GetBySymbol("ENI.MI")!.AverageCostEur);
+    }
+    [Fact] public async Task FundInDichiarativo_UsesTheWeightedAverage()
+    {
+        using var f = new EngineFixture(At0910);
+        f.Config.Stocks.Regime = TaxRegime.Dichiarativo; f.Config.Stocks.TaxCategories["ENI.MI"] = TaxCategory.Fund;
+        Assert.Equal(1_500m, (await BuyTwiceSellTen(f)).CostEur);
+    }
+    [Fact] public void Migration2_OneLotPerExistingPosition()
+    {
+        using var f = new EngineFixture(At0910);
+        f.Repo.StockPositions.Upsert(StockSamples.Pos("ENI.MI", 30m, 13.456m, managed: false));
+        f.Repo.StockPositions.Upsert(StockSamples.Pos("ISP.MI", 7m, 3.1m, managed: true));
+        using (var c = f.Db.Open()) using (var tx = c.BeginTransaction()) { Db.SeedStockLots(c, tx); tx.Commit(); }
+        var eni = Assert.Single(f.Repo.StockLots.ForSymbol("ENI.MI"));
+        Assert.Equal((new DateOnly(2026, 11, 2), 30m, 403.68m, "manual"), (eni.Date, eni.Quantity, eni.CostEur, eni.Source));
+        Assert.Equal(21.7m, Assert.Single(f.Repo.StockLots.ForSymbol("ISP.MI")).CostEur);
+    }
+
+    // ---- F20: an expired suggestion can still be confirmed for 7 days ----
+
+    [Fact] public async Task ExpiredSuggestion_ExecutedBeforeItsValidity_Recorded_SevenDaysLaterRefused_ExpiryPublished()
+    {
+        using var f = new EngineFixture(At0910.AddMinutes(20));
+        f.Repo.StockPositions.Upsert(StockSamples.Pos("ENI.MI", 10m, 10m, managed: true));
+        var adv = f.Advisor(_ => S(new Signal(SignalAction.None, "ENI.MI", 0m, 0m, OrderPurpose.Entry, "x")));
+        var changed = new List<StockSuggestion>(); adv.SuggestionChanged += changed.Add;
+        var sell = f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Sell, 5m, 13m) with { ValidUntil = At0910 });
+        f.StockQuote("ENI.MI", 13m, 13m, 13m);
+        await adv.RunAsync(default);
+        Assert.Equal(SuggestionState.Expired, f.Repo.Suggestions.Get(sell)!.State);
+        Assert.Equal((sell, SuggestionState.Expired), (Assert.Single(changed).Id, changed[0].State));
+        f.Clock.Advance(TimeSpan.FromHours(10));                                                         // confirmed in the evening
+        var done = await adv.MarkExecutedAsync(sell, 13m, 5m, 1m, At0910.AddMinutes(-5), default);
+        Assert.Equal(SuggestionState.Executed, done.State);
+        Assert.Equal(5m, f.Repo.StockPositions.GetBySymbol("ENI.MI")!.Quantity);
+        Assert.Single(f.Repo.Tax.Realizations(MarketKind.Stock, false));
+        var late = f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Sell, 1m, 13m) with { ValidUntil = At0910 });
+        f.Repo.Suggestions.UpdateState(late, SuggestionState.Pending, SuggestionState.Expired);
+        f.Clock.Set(At0910.AddDays(7).AddMinutes(1));
+        var e = await Assert.ThrowsAsync<SuggestionExpiredException>(() => adv.MarkExecutedAsync(late, 13m, 1m, 1m, At0910.AddMinutes(-5), default));
+        Assert.Equal("Ordine scaduto da più di 7 giorni: registra la vendita dalla posizione", e.Message);
+    }
+
+    // ---- F21: an executed suggestion can be corrected ----
+
+    [Fact] public async Task CorrectedBuy_SameAsADirectExecutionAtTheCorrectedValues()
+    {
+        using var f = new EngineFixture(At0910);
+        var adv = f.Advisor();
+        var buy = f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Buy, 10m, 12m));
+        await adv.MarkExecutedAsync(buy, 12m, 10m, 2.95m, f.Clock.UtcNow, default);                    // Telegram: the suggested values
+        var corrected = await adv.CorrectAsync(buy, 11.9m, 8m, 3.5m, f.Clock.UtcNow, default);
+        Assert.Equal((11.9m, 8m, 3.5m), (corrected.ExecutedPrice, corrected.ExecutedQuantity, corrected.ExecutedFeesEur));
+        using var g = new EngineFixture(At0910);
+        var direct = g.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Buy, 10m, 12m));
+        await g.Advisor().MarkExecutedAsync(direct, 11.9m, 8m, 3.5m, g.Clock.UtcNow, default);
+        var (a, b) = (f.Repo.StockPositions.GetBySymbol("ENI.MI")!, g.Repo.StockPositions.GetBySymbol("ENI.MI")!);
+        Assert.Equal((b.Quantity, b.AverageCostEur, b.AverageEntryPrice), (a.Quantity, a.AverageCostEur, a.AverageEntryPrice));
+        Assert.Equal(Assert.Single(g.Repo.StockLots.ForSymbol("ENI.MI")).CostEur, Assert.Single(f.Repo.StockLots.ForSymbol("ENI.MI")).CostEur);
+        Assert.Contains(f.Repo.Journal.Query(kind: "manual"), j => j.Message.StartsWith($"Ordine {buy} corretto"));
+    }
+    [Fact] public async Task CorrectedSell_RealizationReplacedNotDuplicated()
+    {
+        using var f = new EngineFixture(At0910);
+        f.Config.Stocks.Regime = TaxRegime.Dichiarativo;
+        var adv = f.Advisor();
+        await adv.MarkExecutedAsync(f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Buy, 10m, 100m)), 100m, 10m, 0m, Nov25, default);
+        await adv.MarkExecutedAsync(f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Buy, 10m, 200m)), 200m, 10m, 0m, Nov26, default);
+        var sell = f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Sell, 10m, 250m));
+        await adv.MarkExecutedAsync(sell, 250m, 10m, 2.95m, f.Clock.UtcNow, default);
+        await adv.CorrectAsync(sell, 240m, 15m, 4m, f.Clock.UtcNow, default);                            // really sold 15 at 240
+        var r = Assert.Single(f.Repo.Tax.Realizations(MarketKind.Stock, false));
+        Assert.Equal((3_600m, 2_500m, 4m), (r.ProceedsEur, r.CostEur, r.FeesEur));                        // LIFO: 10 × 200 + 5 × 100
+        Assert.Equal(5m, f.Repo.StockPositions.GetBySymbol("ENI.MI")!.Quantity);
+        await Assert.ThrowsAsync<ArgumentException>(() => adv.CorrectAsync(sell, 240m, 21m, 4m, f.Clock.UtcNow, default));   // more than was held
+    }
+
+    // ---- F22: the portfolio can be edited ----
+
+    [Fact] public async Task DeleteEditAndManualSale_OfAHolding()
+    {
+        using var f = new EngineFixture(At0910);
+        var adv = f.Advisor();
+        var eni = await adv.AddHoldingAsync("ENI.MI", 100m, 10m, new DateOnly(2025, 3, 1), 0m, false, "csv", default);
+        var isp = await adv.AddHoldingAsync("ISP.MI", 50m, 3m, null, 0m, false, "manual", default);
+        Assert.True(await adv.DeleteHoldingAsync(isp.Id, default));
+        Assert.Null(f.Repo.StockPositions.GetBySymbol("ISP.MI")); Assert.Empty(f.Repo.StockLots.ForSymbol("ISP.MI"));
+        var edited = await adv.EditHoldingAsync(eni.Id, 80m, 11m, new DateOnly(2025, 2, 1), default);
+        Assert.Equal((80m, 11m, new DateOnly(2025, 2, 1)), (edited!.Quantity, edited.AverageCostEur, edited.OpenedOn));
+        var lot = Assert.Single(f.Repo.StockLots.ForSymbol("ENI.MI"));
+        Assert.Equal((80m, 880m, new DateOnly(2025, 2, 1)), (lot.Quantity, lot.CostEur, lot.Date));
+        var sold = await adv.RecordSaleAsync(eni.Id, 30m, 14m, 2.95m, new DateOnly(2026, 11, 30), default);        // a monitored holding sold at the broker
+        Assert.Equal(50m, sold!.Quantity);
+        var r = Assert.Single(f.Repo.Tax.Realizations(MarketKind.Stock, false));
+        Assert.Equal((420m, 330m, 2.95m, new DateOnly(2026, 11, 30)), (r.ProceedsEur, r.CostEur, r.FeesEur, r.Date));
+        Assert.Null(await adv.RecordSaleAsync(eni.Id, 50m, 14m, 0m, new DateOnly(2026, 11, 30), default));          // sold out: the row goes
+        Assert.Empty(f.Repo.StockPositions.All()); Assert.Empty(f.Repo.StockLots.ForSymbol("ENI.MI"));
+        Assert.Contains(f.Repo.Journal.Query(kind: "manual"), j => j.Message.StartsWith("Vendita registrata"));
+    }
+    [Fact] public async Task EditRefused_WhileASuggestionIsPending()
+    {
+        using var f = new EngineFixture(At0910);
+        var adv = f.Advisor();
+        f.Repo.StockPositions.Upsert(StockSamples.Pos("ENI.MI", 10m, 10m, managed: true));
+        f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Sell, 5m, 13m));
+        var id = f.Repo.StockPositions.GetBySymbol("ENI.MI")!.Id;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => adv.EditHoldingAsync(id, 5m, null, null, default));
+    }
+
+    // ---- F23: daily-loss and drawdown halts for the stock budget ----
+
+    [Fact] public async Task ManagedPositionsDown4PctOfTheBudget_Halt_NoBuys_SalesContinue_UnhaltClears()
+    {
+        using var f = new EngineFixture(At0910.AddMinutes(20));
+        f.Config.Stocks.Watchlist = ["ENI.MI", "ISP.MI"];
+        f.Repo.StockPositions.Upsert(StockSamples.Pos("ENI.MI", 100m, 10m, managed: true));
+        var signal = new Signal(SignalAction.None, "x", 0m, 0m, OrderPurpose.Entry, "x");
+        var adv = f.Advisor(sym => S(signal with { Symbol = sym }));
+        f.StockQuote("ENI.MI", 10m, 10m, 10m); f.StockQuote("ISP.MI", 3m, 3m, 3m);
+        await adv.RunAsync(default);                                                                     // day start 10 000 €
+        Assert.False(adv.StocksHalted);
+        f.Clock.Advance(TimeSpan.FromMinutes(5)); f.StockQuote("ENI.MI", 6m, 6m, 6m); f.StockQuote("ISP.MI", 3m, 3m, 3m);   // −400 €: 4 % of the budget
+        signal = new Signal(SignalAction.Buy, "x", 0m, 300m, OrderPurpose.Entry, "ingresso");
+        Assert.Empty(await adv.RunAsync(default));
+        Assert.True(adv.StocksHalted);
+        Assert.Equal("Azioni: blocco di rischio: limite di perdita giornaliera raggiunto. Nuovi acquisti non suggeriti; le vendite restano.",
+            Assert.Single(f.Repo.Journal.Query(kind: "halt")).Message);
+        f.Clock.Advance(TimeSpan.FromMinutes(1)); f.StockQuote("ENI.MI", 6m, 6m, 6m); f.StockQuote("ISP.MI", 3m, 3m, 3m);
+        signal = new Signal(SignalAction.Sell, "x", 0.5m, 0m, OrderPurpose.Rebalance, "ribilanciamento");
+        Assert.Equal(("ENI.MI", OrderSide.Sell), (Assert.Single(await adv.RunAsync(default)).Symbol, OrderSide.Sell));   // the sale is still suggested
+        await adv.UnhaltAsync("ui", default);
+        Assert.False(adv.StocksHalted);
+        Assert.Single(f.Repo.Journal.Query(kind: "halt"));
     }
 
     // ---- F2: one execution = one transaction ----

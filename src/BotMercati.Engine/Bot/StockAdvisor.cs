@@ -16,7 +16,7 @@ namespace BotMercati.Engine.Bot;
 /// Stocks are traded by hand at an Italian broker (spec 17): the advisor never places an order. It produces suggestions
 /// (limit price, shares, EUR amount, reason) that the user marks Eseguito or Ignora, and it only monitors imported holdings.
 /// </summary>
-public sealed class StockAdvisor
+public sealed partial class StockAdvisor
 {
     public const int MaxDataAgeSeconds = 1200;
     const string CandleSource = "stocks";
@@ -41,6 +41,13 @@ public sealed class StockAdvisor
     }
 
     public event Action<StockSuggestion>? SuggestionCreated;
+    /// <summary>Final review F20/F21: a suggestion changed state (expired, executed, ignored or corrected); the UI hears it on SSE.</summary>
+    public event Action<StockSuggestion>? SuggestionChanged;
+
+    void Changed(StockSuggestion s)
+    {
+        try { SuggestionChanged?.Invoke(s); } catch (Exception) { /* a failing subscriber never breaks the advisor */ }
+    }
 
     // ---- the cycle ----
 
@@ -55,6 +62,7 @@ public sealed class StockAdvisor
     {
         var cfg = _config(); var now = _clock.UtcNow; var created = new List<StockSuggestion>();
         if (suggestionsEnabled) ExpirePending(now);
+        await CheckStockHaltAsync(cfg, now, ct).ConfigureAwait(false);                              // final review F23
 
         var symbols = cfg.Stocks.Watchlist.Concat(_repo.StockPositions.All().Select(p => p.Symbol))
             .Select(s => s.Trim()).Where(s => s.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -186,7 +194,9 @@ public sealed class StockAdvisor
         var after = values.GetValueOrDefault(symbol) + (side == OrderSide.Buy ? qty * unitEur : 0m);
         var ordersToday = _repo.Suggestions.List(limit: 1000).Count(s => RomeDate(s.CreatedAt) == romeDay);
         var decision = rm.Check(new OrderRequest(key, symbol, side, qty, unitEur, signal.Purpose, signal.Reason, signal.StopPrice),
-            new RiskContext(cfg.Stocks.BudgetEur, cfg.Stocks.BudgetEur, cfg.Stocks.BudgetEur, cfg.Stocks.BudgetEur, ordersToday, after, quote, now, 0, false, false));
+            // final review F23: the stock halt refuses new buys only ("le vendite restano")
+            new RiskContext(cfg.Stocks.BudgetEur, _risk.Equity ?? cfg.Stocks.BudgetEur, _risk.Peak ?? cfg.Stocks.BudgetEur, _risk.DayStart ?? cfg.Stocks.BudgetEur,
+                ordersToday, after, quote, now, 0, Halted: side == OrderSide.Buy && StocksHalted, AnomalyPause: false));
         if (!decision.Allowed)
         {
             OncePerDay(symbol, $"risk:{side}", romeDay, "decision", $"Ordine non suggerito per {symbol}: {decision.Reason}");
@@ -206,7 +216,9 @@ public sealed class StockAdvisor
         if (side == OrderSide.Sell)
         {
             var preview = new TaxLedger(cfg.Stocks.Regime, StocksLedger().Losses);
-            tax = preview.Record(new Realization(symbol, CategoryFor(cfg, symbol, romeDay), today, qty * unitEur, qty * pos!.AverageCostEur, fee)).TaxEur;
+            var category = CategoryFor(cfg, symbol, romeDay);
+            var (cost, _, _) = SellLots(LotsOf(pos!), qty, CostLedgerFactory.MethodFor(cfg.Stocks.Regime, category), today);   // final review F19: the regime's method
+            tax = preview.Record(new Realization(symbol, category, today, qty * unitEur, cost, fee)).TaxEur;
         }
 
         var reason = signal.Reason;
@@ -219,7 +231,10 @@ public sealed class StockAdvisor
     {
         foreach (var s in _repo.Suggestions.List(SuggestionState.Pending, 1000).Where(s => s.ValidUntil < now))
             if (_repo.Suggestions.UpdateState(s.Id, SuggestionState.Pending, SuggestionState.Expired))
-                _journal.Write("suggestion", $"Ordine suggerito scaduto: {s.Symbol}", MarketKind.Stock, s.Symbol);
+            {
+                _journal.Write("suggestion", $"Ordine suggerito scaduto: {s.Symbol}", MarketKind.Stock, s.Symbol, new { id = s.Id });
+                Changed(_repo.Suggestions.Get(s.Id)!);                                               // final review F20: the UI moves it to Scaduti
+            }
     }
 
     void ReviewAlert(StockPositionRecord pos, Quote quote, decimal fx)
@@ -339,7 +354,7 @@ public sealed class StockAdvisor
         var inst = InstrumentResolver.For(s.Symbol);
         var symbol = s.Symbol.ToUpperInvariant();
         var pos = _repo.StockPositions.GetBySymbol(symbol);
-        if (s.State != SuggestionState.Pending) throw new InvalidOperationException("ordine suggerito non in attesa");
+        CheckConfirmable(s, at);
         if (s.Side == OrderSide.Sell && (pos is null || quantity > pos.Quantity))
             throw new ArgumentException("la quantità venduta supera la posizione");
 
@@ -348,51 +363,34 @@ public sealed class StockAdvisor
         try { fx = await _fx.EurPerUnitAsync(inst.Currency, date, ct).ConfigureAwait(false); }       // ruling P22: before any write
         catch (InvalidOperationException e) { throw new ArgumentException(e.Message, e); }
 
-        // final review F2: the state, the position and the realization in ONE transaction; the journal follows the commit
+        // final review F2: the state, the position, the lots and the realization in ONE transaction; the journal follows the commit
+        var cfg = _config();
         _repo.Db.InTransaction(() =>
         {
-        if (!_repo.Suggestions.UpdateState(id, SuggestionState.Pending, SuggestionState.Executed, price, quantity, feesEur, at))
-            throw new InvalidOperationException("ordine suggerito non in attesa");
-
-        if (s.Side == OrderSide.Buy)
-        {
-            if (pos is null)
-                _repo.StockPositions.Upsert(new StockPositionRecord(0, symbol, inst.Currency, quantity, price, (quantity * price * fx + feesEur) / quantity, true, "suggestion", date,
-                    price, s.BrokerStopPrice is { } bs ? price - bs : 0m, 0, _config().Stocks.Strategy.Kind.ToLowerInvariant()));
-            else
-            {
-                var total = pos.Quantity + quantity;
-                _repo.StockPositions.Upsert(pos with
-                {
-                    Quantity = total,
-                    AverageCostEur = (pos.Quantity * pos.AverageCostEur + quantity * price * fx + feesEur) / total,
-                    AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + quantity * price) / total,
-                    HighestPriceSinceEntry = Math.Max(pos.HighestPriceSinceEntry, price),
-                });
-                _repo.Kv.Delete($"stock.review:{pos.Id}");                                          // the −20 %/−35 % levels apply to the new average
-            }
-        }
-        else
-        {
-            _repo.Tax.AddRealization(MarketKind.Stock, false,
-                new Realization(symbol, CategoryFor(_config(), symbol, RomeDate(_clock.UtcNow)), date, quantity * price * fx, quantity * pos!.AverageCostEur, feesEur));
-            if (pos.Quantity - quantity == 0m)                                                      // ruling P42
-            {
-                _repo.StockPositions.Delete(pos.Id);
-                _repo.Kv.Delete($"stock.review:{pos.Id}");
-            }
-            else _repo.StockPositions.Upsert(pos with
-            {
-                Quantity = pos.Quantity - quantity,
-                TakeProfitStepsDone = s.Purpose == OrderPurpose.TakeProfit ? pos.TakeProfitStepsDone + 1 : pos.TakeProfitStepsDone,
-            });
-        }
+            if (!_repo.Suggestions.UpdateState(id, s.State, SuggestionState.Executed, price, quantity, feesEur, at))
+                throw new InvalidOperationException("ordine suggerito non in attesa");
+            if (s.Side == OrderSide.Buy) ApplyBuy(cfg, inst, symbol, pos, quantity, price, fx, feesEur, date, s);
+            else ApplySale(cfg, pos!, quantity, quantity * price * fx, feesEur, date, s.Id, s.Purpose == OrderPurpose.TakeProfit);
         });
 
         _journal.Write("suggestion",
             $"Ordine eseguito: {BotText.Side(s.Side)} {BotText.Num(quantity)} {s.Symbol} a {BotText.Num(price)} (commissioni {BotText.Num(feesEur)} €)",
             MarketKind.Stock, s.Symbol, new { id, price, quantity, feesEur });
-        return _repo.Suggestions.Get(id)!;
+        var saved = _repo.Suggestions.Get(id)!;
+        Changed(saved);
+        return saved;
+    }
+
+    /// <summary>
+    /// Final review F20: Pending, or Expired when it was executed before its validity ended and is confirmed within 7 days of it
+    /// (a sale made at the broker before the close and confirmed in the evening). Anything else is not confirmable.
+    /// </summary>
+    void CheckConfirmable(StockSuggestion s, DateTimeOffset at)
+    {
+        if (s.State == SuggestionState.Pending) return;
+        if (s.State != SuggestionState.Expired) throw new InvalidOperationException("ordine suggerito non in attesa");
+        if (_clock.UtcNow > s.ValidUntil + ExpiredConfirmWindow) throw new SuggestionExpiredException(ExpiredTooLongMessage);
+        if (at > s.ValidUntil) throw new ArgumentException("data di esecuzione successiva alla scadenza dell'ordine: registra la vendita dalla posizione");
     }
 
     public StockSuggestion Ignore(long id)
@@ -401,7 +399,9 @@ public sealed class StockAdvisor
         if (!_repo.Suggestions.UpdateState(id, SuggestionState.Pending, SuggestionState.Ignored))
             throw new InvalidOperationException("ordine suggerito non in attesa");
         _journal.Write("suggestion", $"Ordine suggerito ignorato: {s.Symbol}", MarketKind.Stock, s.Symbol, new { id });
-        return _repo.Suggestions.Get(id)!;
+        var saved = _repo.Suggestions.Get(id)!;
+        Changed(saved);
+        return saved;
     }
 
     /// <summary>
@@ -431,8 +431,9 @@ public sealed class StockAdvisor
         return ledger;
     }
 
+    /// <param name="replace">Final review F22 (CSV snapshot): an existing csv-source holding is set to these values instead of added to.</param>
     public async Task<StockPositionRecord> AddHoldingAsync(string symbol, decimal quantity, decimal unitCostEur, DateOnly? date, decimal feesEur, bool managedByBot,
-        string source, CancellationToken ct)
+        string source, CancellationToken ct, bool replace = false)
     {
         symbol = (symbol ?? "").Trim().ToUpperInvariant();
         if (symbol.Length == 0) throw new ArgumentException("simbolo mancante");
@@ -454,7 +455,17 @@ public sealed class StockAdvisor
             var entry = unitCostEur / fx;
             var pos = _repo.StockPositions.GetBySymbol(symbol);
             StockPositionRecord saved;
-            if (pos is null)
+            var replaced = replace && pos is { Source: "csv" };
+            if (replaced)
+            {
+                if (pos!.ManagedByBot != managedByBot) throw new ArgumentException($"{symbol} è gestita dal bot: disattiva «Gestita dal bot» prima di reimportarla");
+                saved = pos with
+                {
+                    Quantity = quantity, AverageCostEur = (quantity * unitCostEur + feesEur) / quantity, AverageEntryPrice = entry, OpenedOn = date ?? pos.OpenedOn,
+                };
+                _repo.Kv.Delete($"stock.review:{pos.Id}");
+            }
+            else if (pos is null)
                 saved = new StockPositionRecord(0, symbol, inst.Currency, quantity, entry, (quantity * unitCostEur + feesEur) / quantity, managedByBot, source, date ?? today,
                     entry, 0m, 0, _config().Stocks.Strategy.Kind.ToLowerInvariant());
             else
@@ -473,8 +484,16 @@ public sealed class StockAdvisor
                 };
                 _repo.Kv.Delete($"stock.review:{pos.Id}");
             }
-            var id = _repo.StockPositions.Upsert(saved);
-            _journal.Write("manual", $"Posizione aggiunta: {BotText.Num(quantity)} {symbol} a {BotText.Num(unitCostEur)} € ({source})", MarketKind.Stock, symbol,
+            long id = 0;
+            _repo.Db.InTransaction(() =>                                                               // final review F2/F19: position and lot together
+            {
+                if (replaced) _repo.StockLots.DeleteForSymbol(symbol);
+                else if (pos is not null) _repo.StockLots.ReplaceForSymbol(symbol, LotsOf(pos));       // a holding older than its lots gets them first
+                id = _repo.StockPositions.Upsert(saved);
+                _repo.StockLots.Add(new StockLot(0, symbol, date ?? (replaced ? saved.OpenedOn : today), quantity, quantity * unitCostEur + feesEur, source, null));
+            });
+            _journal.Write("manual", replaced ? $"Posizione aggiornata dal CSV: {BotText.Num(quantity)} {symbol} a {BotText.Num(unitCostEur)} €"
+                : $"Posizione aggiunta: {BotText.Num(quantity)} {symbol} a {BotText.Num(unitCostEur)} € ({source})", MarketKind.Stock, symbol,
                 new { quantity, unitCostEur, feesEur, managedByBot, source });
             return saved with { Id = id };
         }

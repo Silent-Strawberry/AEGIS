@@ -139,7 +139,8 @@ public sealed class ApiViews
             if (_hub.GetQuote(s).AsOf is { } t && (last is null || t > last)) last = t;
         return new StatusDto(_state.Mode, _state.Running, _state.Halted, _state.HaltReason, _state.AnomalyPauseUntil, _state.StartedAt,
             new MarketsDto(MarketCalendar.GetPhase(Venue.BorsaItaliana, now), MarketCalendar.GetPhase(Venue.Nyse, now), MarketCalendar.GetPhase(Venue.Crypto, now)),
-            last, EngineHost.Version, _port, _dataFolder);
+            last, EngineHost.Version, _port, _dataFolder,
+            StocksHalted: _repo.Kv.Get("stocks.halted") == "1", StocksHaltReason: _repo.Kv.Get("stocks.halted") == "1" ? _repo.Kv.Get("stocks.halt_reason") : null);
     }
 
     /// <summary>
@@ -187,7 +188,7 @@ public sealed class ApiViews
     public static AlertDto JournalAlert(JournalEntry e) => new($"j{e.Id}", "warn", e.Message, null);
 
     public static SuggestionDto Suggestion(StockSuggestion s) => new(s.Id, s.CreatedAt, s.Symbol, s.Side, s.Quantity, s.LimitPrice, s.BrokerStopPrice, s.ValidUntil,
-        s.Reason, s.TaxEstimateEur, s.FeeEstimateEur, s.State, s.DataAsOf);
+        s.Reason, s.TaxEstimateEur, s.FeeEstimateEur, s.State, s.DataAsOf, s.ExecutedPrice, s.ExecutedQuantity, s.ExecutedFeesEur, s.ExecutedAt);
 
     /// <summary>The client order id a journal entry's data refers to, if any.</summary>
     public static string? ClientOrderIdOf(JournalEntry e)

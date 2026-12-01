@@ -187,7 +187,7 @@ public sealed class Db
     ];
 
     /// <summary>Migration 2 (F19): one lot per existing stock position (OpenedOn, Quantity, Quantity × AverageCostEur), computed in decimal.</summary>
-    static void SeedStockLots(SqliteConnection c, SqliteTransaction tx)
+    internal static void SeedStockLots(SqliteConnection c, SqliteTransaction tx)
     {
         var rows = new List<(string Symbol, string Date, decimal Qty, decimal Cost, string Source)>();
         using (var sel = c.CreateCommand())

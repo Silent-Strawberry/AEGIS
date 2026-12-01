@@ -227,9 +227,13 @@ public sealed class BotCommands : ITelegramCommands
     public async Task<string> ExecuteSuggestionAsync(long id, CancellationToken ct)
     {
         var s = _repo.Suggestions.Get(id);
-        if (s is null || s.State != SuggestionState.Pending) return "Ordine già gestito.";
-        try { await _stocks.MarkExecutedAsync(id, s.LimitPrice, s.Quantity, s.FeeEstimateEur, _clock.UtcNow, ct).ConfigureAwait(false); }
+        if (s is null || s.State is not (SuggestionState.Pending or SuggestionState.Expired)) return "Ordine già gestito.";
+        // final review F20: an expired order pressed in the evening was executed before its validity ended
+        var at = s.State == SuggestionState.Expired ? s.ValidUntil : _clock.UtcNow;
+        try { await _stocks.MarkExecutedAsync(id, s.LimitPrice, s.Quantity, s.FeeEstimateEur, at, ct).ConfigureAwait(false); }
+        catch (SuggestionExpiredException e) { return e.Message + "."; }
         catch (InvalidOperationException) { return "Ordine già gestito."; }
+        catch (ArgumentException e) { return $"Ordine {id} non registrato: {e.Message}."; }
         return $"Ordine {id} segnato come eseguito al prezzo suggerito: correggi prezzo e commissioni nell'app se diversi.";
     }
 

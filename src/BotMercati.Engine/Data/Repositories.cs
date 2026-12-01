@@ -20,6 +20,9 @@ public sealed record StockPositionRecord(long Id, string Symbol, string Currency
 
 public sealed record JournalEntry(long Id, DateTimeOffset Time, string Kind, MarketKind? Market, string? Symbol, string Message, string? DataJson);
 
+/// <summary>Final review F19: one purchase of a stock (or the opening lot of a holding); <c>CostEur</c> is the lot's total cost.</summary>
+public sealed record StockLot(long Id, string Symbol, DateOnly Date, decimal Quantity, decimal CostEur, string Source, long? SuggestionId);
+
 public enum SuggestionState { Pending, Executed, Ignored, Expired }
 
 public sealed record StockSuggestion(long Id, string Key, DateTimeOffset CreatedAt, string Symbol, OrderSide Side, decimal Quantity, decimal LimitPrice, decimal? BrokerStopPrice,
@@ -269,6 +272,38 @@ public sealed class StockPositionRepository
         r.GetString(7), Sql.Date(r, 8), Sql.Dec(r, 9), Sql.Dec(r, 10), r.GetInt32(11), r.GetString(12), Sql.DecN(r, 13), Sql.DateN(r, 14));
 }
 
+/// <summary>Final review F19: the purchase lots of each stock, replayed in (date, id) order (ruling P28).</summary>
+public sealed class StockLotRepository
+{
+    readonly Db _db;
+    public StockLotRepository(Db db) => _db = db;
+
+    const string Cols = "id, symbol, date, quantity, cost_eur, source, suggestion_id";
+
+    public IReadOnlyList<StockLot> ForSymbol(string symbol)
+        => Sql.List(_db, Map, $"SELECT {Cols} FROM stock_lots WHERE symbol = @sym ORDER BY date, id", ("@sym", symbol));
+
+    public long Add(StockLot l)
+    {
+        using var c = _db.Lease();
+        using (var cmd = Sql.Cmd(c, "INSERT INTO stock_lots(symbol, date, quantity, cost_eur, source, suggestion_id) VALUES(@sym, @date, @qty, @cost, @src, @sid)",
+            ("@sym", l.Symbol), ("@date", l.Date), ("@qty", l.Quantity), ("@cost", l.CostEur), ("@src", l.Source), ("@sid", l.SuggestionId)))
+            cmd.ExecuteNonQuery();
+        return Sql.LastRowId(c);
+    }
+
+    public void DeleteForSymbol(string symbol) => Sql.Run(_db, "DELETE FROM stock_lots WHERE symbol = @sym", ("@sym", symbol));
+
+    /// <summary>The symbol's lots become <paramref name="lots"/> (inserted in order, so the (date, id) order is kept).</summary>
+    public void ReplaceForSymbol(string symbol, IEnumerable<StockLot> lots) => _db.InTransaction(() =>
+    {
+        DeleteForSymbol(symbol);
+        foreach (var l in lots.Where(l => l.Quantity > 0)) Add(l with { Symbol = symbol });
+    });
+
+    static StockLot Map(SqliteDataReader r) => new(r.GetInt64(0), r.GetString(1), Sql.Date(r, 2), Sql.Dec(r, 3), Sql.Dec(r, 4), r.GetString(5), r.IsDBNull(6) ? null : r.GetInt64(6));
+}
+
 public sealed class JournalRepository
 {
     readonly Db _db;
@@ -484,6 +519,22 @@ public sealed class TaxRepository
         return Sql.LastRowId(c);
     }
 
+    /// <summary>Final review F21: the realization a stock suggestion's sale stored, or null.</summary>
+    public long? RealizationIdForSuggestion(long suggestionId)
+    {
+        using var c = _db.Lease();
+        using var cmd = Sql.Cmd(c, "SELECT id FROM tax_realizations WHERE suggestion_id = @sid ORDER BY id DESC LIMIT 1", ("@sid", suggestionId));
+        return cmd.ExecuteScalar() is { } v and not DBNull ? Convert.ToInt64(v) : null;
+    }
+
+    public void DeleteRealization(long id) => Sql.Run(_db, "DELETE FROM tax_realizations WHERE id = @id", ("@id", id));
+
+    /// <summary>Final review F23: Σ (proceeds − cost − fees) of the stock sales of suggestions or of bot-managed positions.</summary>
+    public decimal ManagedStockRealizedEur()
+        => Sql.List(_db, r => Sql.Dec(r, 0) - Sql.Dec(r, 1) - Sql.Dec(r, 2),
+            "SELECT proceeds_eur, cost_eur, fees_eur FROM tax_realizations WHERE market = @m AND is_paper = 0 AND (suggestion_id IS NOT NULL OR managed = 1)",
+            ("@m", MarketKind.Stock)).Sum();
+
     public IReadOnlyList<Realization> Realizations(MarketKind market, bool isPaper)
         => Sql.List(_db, r => new Realization(r.GetString(0), Sql.Enm<TaxCategory>(r, 1), Sql.Date(r, 2), Sql.Dec(r, 3), Sql.Dec(r, 4), Sql.Dec(r, 5)),
             "SELECT symbol, category, date, proceeds_eur, cost_eur, fees_eur FROM tax_realizations WHERE market = @market AND is_paper = @paper ORDER BY date, id",
@@ -520,6 +571,7 @@ public sealed class Repositories
     public BacktestRepository Backtests { get; }
     public KvRepository Kv { get; }
     public TaxRepository Tax { get; }
+    public StockLotRepository StockLots { get; }
     /// <summary>The database, for <see cref="Db.InTransaction"/> (final review F2).</summary>
     public Db Db { get; }
 
@@ -529,5 +581,6 @@ public sealed class Repositories
         Orders = new OrderRepository(db); Fills = new FillRepository(db); Positions = new PositionRepository(db);
         StockPositions = new StockPositionRepository(db); Journal = new JournalRepository(db); Suggestions = new SuggestionRepository(db);
         Candles = new CandleRepository(db); Fx = new FxRepository(db); Backtests = new BacktestRepository(db); Kv = new KvRepository(db); Tax = new TaxRepository(db);
+        StockLots = new StockLotRepository(db);
     }
 }

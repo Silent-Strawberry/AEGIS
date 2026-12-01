@@ -1207,3 +1207,42 @@ Tests: CcxtExchangeAdapterTests `Bitvavo_HasFetchOrders_NotFetchClosedOrders_Che
 Plan: `[0-9]{1,3}(\.[0-9]{3})+` accepted any first group; a comma CSV tried the invariant number first.
 Reality: "0.123" became 123 (assigned BTC quantities, executed prices and quantities, budgets, `;` CSV files), and in a comma CSV "1.200" became 1,2 with no row error.
 Done: both parsers (`ItalianNumber.TryParseDecimal`, `format.js parseNumber`) require a non-zero first group, `^[+-]?(?:[1-9][0-9]{0,2}(?:\.[0-9]{3})+|[0-9]+)(?:,[0-9]+)?$`: "0.123", "0.500", "00.123" are rejected, not misread. In a comma CSV a quantity, cost or fee like "1.200" is a row error `Riga N: numero ambiguo "1.200": usa ; come separatore o scrivi 1200`. The ambiguity rule also requires a non-zero first group (`^[+-]?[1-9]\d{0,2}(\.\d{3})+$`), a refinement of the fix list's `\d{1,3}`: "0.123" in a comma file can only mean 0,123 and is accepted. "1.5" and quoted Italian values ("1.234,50") still work in comma files. The CSV hint in Azioni says that a `,` file needs plain numbers without thousands dots. The pinned `ItalianNumberTests.TryParseDecimal_Invalid`, `format.test.mjs` (parseNumber) and `CsvImportTests` gained the new cases (no existing case changed).
+
+
+## Final review — stock lots and the regime's cost method (F19)
+Plan: a stock sale cost `quantity × AverageCostEur` whatever the regime.
+Reality: spec section 10, `CostLedgerFactory.MethodFor`, the backtester and the UI label all say LIFO for a non-fund in Dichiarativo; partial sales in Dichiarativo had wrong gains and taxes.
+Done: the new table `stock_lots(id, symbol, date, quantity, cost_eur, source, suggestion_id)` holds every purchase: migration 2 creates one lot per existing position, `AddHoldingAsync` and buy executions insert one. A sale replays the symbol's lots in (date, id) order (P28) through `CostLedgerFactory.Create(MethodFor(regime, category))` and reduces them: LIFO newest first, weighted average every lot by the same fraction (the last lot takes the decimal rounding). The sell-suggestion tax preview uses the same computation without writing. The position's `AverageCostEur` is the weighted average of the lots left. A holding with fewer lots than shares (seeded before lots existed) gets the missing quantity as one lot at `OpenedOn`. All writes run in the F2 transaction.
+Tests: StockAdvisorTests `Dichiarativo_SellUsesLifo_RemainingLotIsTheOldest` (10 @ 100 € and 10 @ 200 €, sell 10 → cost 2 000 €), `Amministrato_SellUsesTheWeightedAverage` (1 500 €), `FundInDichiarativo_UsesTheWeightedAverage`, `Migration2_OneLotPerExistingPosition`.
+
+## Final review — expired stock suggestions (F20)
+Plan: only a Pending suggestion could be confirmed.
+Reality: a sale made at the broker before the close but confirmed in the evening could never be recorded (409 "già confermato o ignorato", Telegram "Ordine già gestito."); the UI had no Scaduti tab and expiry sent no SSE event.
+Done: `/executed` and Telegram's Eseguito accept Pending or Expired; an Expired one needs an execution time not after its validity and a confirmation within 7 days of it, otherwise 409 `expired` with `Ordine scaduto da più di 7 giorni: registra la vendita dalla posizione` (a later execution time is a 422). Without an explicit time an expired order is recorded at its validity end (Telegram too). `state=expired` is accepted by the GET filter, the label is `Scaduto`, Azioni has a "Scaduti" tab with Eseguito. `StockAdvisor.SuggestionChanged` (expired, executed, ignored, corrected) is published on SSE as `suggestion`, like a new suggestion.
+Tests: `StockAdvisorTests.ExpiredSuggestion_ExecutedBeforeItsValidity_Recorded_SevenDaysLaterRefused_ExpiryPublished`, `ApiRulingsTests.ExpiredSuggestion_SevenDaysLate_409Expired_DistinctFromAlreadyAnswered`, `azioni.test.mjs`.
+
+## Final review — correcting an executed suggestion (F21)
+Plan: none (spec 17.6 "Eseguito al prezzo suggerito, correggibile poi in UI").
+Reality: Telegram's Eseguito records the suggested values and tells the user to correct them in the app, but nothing could.
+Done: `SuggestionDto` carries `executedPrice`, `executedQuantity`, `executedFeesEur`, `executedAt` (shown in Eseguiti). `POST /api/stocks/suggestions/{id}/correct {price, quantity, feesEur, executedAt}` runs under the advisor gate in one transaction: a buy replaces its lot (linked by `suggestion_id`) and recomputes the position's quantity and averages; it is refused (422) once a later sale took part of that lot. A sell puts back the lots it took (stored in kv `stock.sale:{id}` at execution), deletes its realization (`tax_realizations.suggestion_id`) and applies the corrected sale to today's lots; more than was held is a 422. Not executed → 409 `not_executed`. Journal `manual`: `Ordine {id} corretto: …`. Azioni has a "Correggi" button on executed rows (same modal as Eseguito, with the date).
+Tests: StockAdvisorTests `CorrectedBuy_SameAsADirectExecutionAtTheCorrectedValues`, `CorrectedSell_RealizationReplacedNotDuplicated`; `ApiRulingsTests.CorrectRoute_ExecutedValuesShown_NotExecuted409`.
+
+## Final review — editable stock portfolio (F22)
+Plan: GET, POST, PATCH(managedByBot) and the additive CSV import only.
+Reality: a typo, a second import of the same export or shares sold at the broker could never be fixed; monitored holdings the user sold kept raising review alerts.
+Done (advisor gate, one transaction each, journaled as `manual`):
+- `DELETE /api/stocks/portfolio/{id}` removes the holding, its lots and its review state (the UI asks first).
+- `PATCH /api/stocks/portfolio/{id}` also takes `quantity`, `averageCostEur`, `openedOn`: the lots become one lot at the new values; 409 `suggestion_pending` while a Pending suggestion exists for the symbol. `managedByBot` works as before (both can be sent).
+- `POST /api/stocks/portfolio/{id}/sale {quantity, price, feesEur, date}` books a realization like an execution (FX of the date, P22), reduces lots and position, deletes it at 0; a date in the future is a 422.
+- CSV import `?mode=snapshot`: the file's rows are merged per symbol and an existing csv-source holding is set to them (a manual or bot holding is still added to). The default (`add`) stays additive and warns `{symbol} era già in portafoglio: quantità sommate`; `ImportResultDto` gained `warnings`.
+- Azioni: "Modifica", "Registra vendita" and "Rimuovi" on each portfolio row, and the import mode next to the file.
+Tests: StockAdvisorTests `DeleteEditAndManualSale_OfAHolding`, `EditRefused_WhileASuggestionIsPending`; `ApiRulingsTests.PortfolioRoutes_DeleteEditSale_SnapshotImportTwiceKeepsTheQuantities`.
+
+## Final review — stock budget halts (F23)
+Plan (Task 19 brief): a constant RiskContext, so the stock halts never ran.
+Reality: spec 17.1 lists both halts for each market's budget.
+Done: stock equity = BudgetEur + Σ (proceeds − cost − fees) of realizations of suggestions or bot-managed positions (`tax_realizations.managed`, `suggestion_id`) + Σ managed (quote × FX × quantity − quantity × AverageCostEur). With a managed position lacking a fresh quote or an FX rate the check is skipped for that cycle. Peak and day start live in kv `bot.peak:stocks` and `bot.daystart:stocks:{Rome date}`; `CheckHaltConditions` runs once per stock cycle. A trigger sets kv `stocks.halted` and the reason and journals `halt`: `Azioni: blocco di rischio: {reason}. Nuovi acquisti non suggeriti; le vendite restano.` (Telegram). BuildSuggestion passes the halt for buys only, so sale suggestions continue. `/api/bot/unhalt` clears both markets and restarts both references. `StatusDto` has `stocksHalted`/`stocksHaltReason`; app.js shows a banner with Sblocca and the HUD an alert. A stock budget edit shifts the stock references (the F8 rule).
+Tests: `StockAdvisorTests.ManagedPositionsDown4PctOfTheBudget_Halt_NoBuys_SalesContinue_UnhaltClears`, `ApiRulingsTests.StockBudgetEdit_DoesNotHalt_UnhaltClearsTheStockHalt_StatusShowsIt`.
+
+## Final review — execution modal currency and date (M20, done with group C)
+Done: the Eseguito modal (shared with the F21 correction) labels the price `Prezzo (€)` or `Prezzo (USD)` from the symbol (`format.currencyOf`, also used by `format.price`), adds `Data esecuzione` (default today in Rome, or the validity day of an expired order) and sends `executedAt` as 12:00 Rome of that day when it is not today. The CSV hint already says `Prezzo medio` in € (group B).

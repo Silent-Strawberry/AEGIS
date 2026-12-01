@@ -122,6 +122,9 @@ function renderBanners() {
   if (s?.halted) {
     list.push({ cls: 'banner-danger', text: `Bot bloccato: ${s.haltReason ?? '—'}. Nuovi ingressi sospesi; stop e stop di emergenza restano attivi.`, action: 'unhalt' });
   }
+  if (s?.stocksHalted) {   // final review F23: the stock budget's own halt
+    list.push({ cls: 'banner-danger', text: `Azioni: blocco di rischio: ${s.stocksHaltReason ?? '—'}. Nuovi acquisti non suggeriti; le vendite restano.`, action: 'unhalt' });
+  }
   if (s?.anomalyPauseUntil && Date.parse(s.anomalyPauseUntil) > Date.now()) {
     list.push({ cls: 'banner-warn', text: `Prezzi anomali: nuove decisioni sospese fino alle ${fmt.time(s.anomalyPauseUntil)}.` });
   }

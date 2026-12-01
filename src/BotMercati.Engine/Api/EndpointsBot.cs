@@ -31,12 +31,13 @@ internal static class EndpointsBot
             return StatusChanged(views, sse);
         });
 
-        api.MapPost("/bot/unhalt", async (HttpContext ctx, ConfigStore store, CryptoBot bot, ApiViews views, SseHub sse) =>
+        api.MapPost("/bot/unhalt", async (HttpContext ctx, ConfigStore store, CryptoBot bot, StockAdvisor stocks, ApiViews views, SseHub sse) =>
         {
             var (body, err) = await ApiHelpers.ReadJsonAsync<PasswordBody>(ctx);
             if (err is not null) return err;
             if (ApiHelpers.RequirePassword(store.Current, body?.Password) is { } denied) return denied;
             bot.Unhalt("ui");
+            await stocks.UnhaltAsync("ui", CancellationToken.None);                       // final review F23: both markets
             return StatusChanged(views, sse);
         });
 
@@ -145,6 +146,9 @@ internal static class EndpointsBot
         if (state.Halted)
             alerts.Add(new AlertDto("halted", "danger",
                 $"Bot bloccato: {state.HaltReason ?? "limite di rischio raggiunto"}. Nuovi ingressi rifiutati; uscite protettive e stop di emergenza restano attivi.", "#/crypto"));
+        if (repo.Kv.Get("stocks.halted") == "1")                                         // final review F23
+            alerts.Add(new AlertDto("stocks-halted", "danger",
+                $"Azioni: blocco di rischio: {repo.Kv.Get("stocks.halt_reason") ?? "limite di rischio raggiunto"}. Nuovi acquisti non suggeriti; le vendite restano.", "#/azioni"));
 
         // only symbols the HUD shows and the hub has data for: a symbol dropped from a watchlist never alerts forever
         var known = hub.Symbols.ToHashSet(StringComparer.Ordinal);

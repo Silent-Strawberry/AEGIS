@@ -23,8 +23,9 @@ public sealed record PasswordBody(string? Password);
 // ---- status and HUD ----
 public sealed record MarketsDto(SessionPhase BorsaItaliana, SessionPhase Nyse, SessionPhase Crypto);
 /// <summary><c>Port</c> (loopback listen port) and <c>DataFolder</c> are additive (UI polish E4): Impostazioni shows them instead of fixed text.</summary>
+/// <summary>Final review F23: <c>StocksHalted</c>/<c>StocksHaltReason</c> are the stock budget's own halt.</summary>
 public sealed record StatusDto(BotMode Mode, bool Running, bool Halted, string? HaltReason, DateTimeOffset? AnomalyPauseUntil, DateTimeOffset StartedAt,
-    MarketsDto Markets, DateTimeOffset? LastDataAt, string Version, int Port, string DataFolder);
+    MarketsDto Markets, DateTimeOffset? LastDataAt, string Version, int Port, string DataFolder, bool StocksHalted = false, string? StocksHaltReason = null);
 public sealed record PortfolioDto(decimal? TotalEur, decimal CryptoEur, decimal? StocksEur, decimal CashEur, decimal PnlTodayEur, decimal? PnlTotalEur);
 /// <summary>HUD and SSE quote item (ruling P46): <c>Spark</c> only on the HUD, omitted on SSE.</summary>
 public sealed record QuoteDto(string Symbol, string DisplayName, MarketKind Market, decimal? Last, double? ChangePct24h, DateTimeOffset? AsOf, bool Stale,
@@ -69,10 +70,16 @@ public sealed record StockSettingsRequest(decimal BudgetEur, List<string>? Watch
 public sealed record StockPositionDto(long Id, string Symbol, decimal Quantity, decimal AverageCostEur, decimal? Last, decimal? ValueEur, decimal? PnlEur,
     bool ManagedByBot, DateTimeOffset? AsOf, bool Stale);
 public sealed record AddHoldingRequest(string? Symbol, decimal Quantity, decimal UnitCostEur, DateOnly? Date, decimal FeesEur);
-public sealed record PatchHoldingRequest(bool? ManagedByBot);
-public sealed record ImportResultDto(int Imported, IReadOnlyList<CsvRowError> Errors);
+/// <summary>Final review F22: quantity, average cost (EUR) and opening date can be edited too.</summary>
+public sealed record PatchHoldingRequest(bool? ManagedByBot, decimal? Quantity = null, decimal? AverageCostEur = null, DateOnly? OpenedOn = null);
+/// <summary>Final review F22: a sale made at the broker outside the suggestions (price in the instrument's currency).</summary>
+public sealed record SaleRequest(decimal Quantity, decimal Price, decimal FeesEur, DateOnly? Date);
+/// <summary><c>Warnings</c> (final review F22): symbols already in the portfolio, summed or replaced.</summary>
+public sealed record ImportResultDto(int Imported, IReadOnlyList<CsvRowError> Errors, IReadOnlyList<string>? Warnings = null);
+/// <summary>Final review F21: the executed values (null until executed), shown in the Eseguiti tab and corrected there.</summary>
 public sealed record SuggestionDto(long Id, DateTimeOffset CreatedAt, string Symbol, OrderSide Side, decimal Quantity, decimal LimitPrice, decimal? BrokerStopPrice,
-    DateTimeOffset ValidUntil, string Reason, decimal TaxEstimateEur, decimal FeeEstimateEur, SuggestionState State, DateTimeOffset DataAsOf);
+    DateTimeOffset ValidUntil, string Reason, decimal TaxEstimateEur, decimal FeeEstimateEur, SuggestionState State, DateTimeOffset DataAsOf,
+    decimal? ExecutedPrice = null, decimal? ExecutedQuantity = null, decimal? ExecutedFeesEur = null, DateTimeOffset? ExecutedAt = null);
 public sealed record ExecutedRequest(decimal Price, decimal Quantity, decimal FeesEur, DateTimeOffset? ExecutedAt);
 public sealed record VenueCalendarDto(SessionPhase Phase, DateTimeOffset? NextOpen, IReadOnlyList<DateOnly> Holidays);
 public sealed record CalendarDto(VenueCalendarDto BorsaItaliana, VenueCalendarDto Nyse, DateOnly LastMilanTradeDateThisYear, DateOnly LastNyseTradeDateThisYear);
