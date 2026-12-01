@@ -127,7 +127,7 @@ export async function secured(method, path, body, opts = {}) {
         if (password === null) return null;
         continue;
       }
-      if (e.code !== 'unauthorized') toast(e.message, 'error');
+      if (e.code !== 'unauthorized' && !opts.quiet) toast(e.message, 'error');   // quiet: the caller shows the message itself (Task 25)
       throw e;
     }
   }

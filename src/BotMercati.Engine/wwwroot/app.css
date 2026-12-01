@@ -177,3 +177,28 @@ input:focus, select:focus { border-color: var(--accent); }
 .light { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 .light-green { background: var(--gain); } .light-yellow { background: var(--warn); } .light-red { background: var(--loss); }
 .view > .banner-info { position: sticky; top: -16px; z-index: 10; margin: -16px -16px 16px; }
+
+/* Crypto, Azioni */
+.sub-title { font-size: 13px; font-weight: 600; color: var(--text-2); margin: 16px 0 8px; }
+.form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 12px; }
+.inline-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.inline-row input { flex: 1 1 160px; }
+.row-actions { display: flex; gap: 6px; white-space: nowrap; }
+.badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: rgb(245 158 11 / .15); color: var(--warn); font-size: 11px; font-weight: 700; letter-spacing: .04em; }
+.checklist, .cap-list { margin: 0 0 8px; padding: 0; list-style: none; }
+.check-row { display: grid; grid-template-columns: 20px minmax(0,auto) minmax(0,1fr); gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); align-items: baseline; }
+.check-label { font-weight: 600; color: var(--text); }
+.cap-list li { padding: 2px 0; }
+.test-result { margin-top: 12px; display: flex; flex-direction: column; gap: 4px; }
+.chip-x { margin-left: 6px; padding: 0 4px; background: none; border: 0; color: var(--text-3); cursor: pointer; font-size: 14px; line-height: 1; }
+.chip-x:hover { color: var(--loss); }
+.chip-errors { font-size: 12px; margin-top: 4px; }
+.strategy-editor { display: flex; flex-direction: column; gap: 12px; }
+.table td input { width: 100%; min-width: 80px; }
+.help { margin-top: 16px; color: var(--text-2); }
+.help summary { cursor: pointer; font-weight: 600; }
+.help ol { margin: 8px 0 0; padding-left: 20px; display: grid; gap: 4px; }
+.venues { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 12px; }
+.venue { display: flex; flex-direction: column; gap: 4px; }
+.venue-head { display: flex; align-items: center; gap: 10px; }
+.card .banner { border-radius: var(--r-md); border: 1px solid var(--border); margin-bottom: 8px; }

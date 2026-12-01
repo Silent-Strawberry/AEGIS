@@ -814,3 +814,48 @@ Done: `P&L oggi` has the sub-line `solo crypto`; null values (also inside `Crypt
 Plan: brief step 5 passes a timeout in the call.
 Reality: `get(path, opts)` takes options and never a body.
 Done: Stime calls `get('/api/estimates?symbols=…', { timeoutMs: 60000, signal })`; quiet GETs use `{ quiet: true }`.
+
+## Task 25 — ETF/fund and government-bond lists in Regole azioni (ruling P39)
+Plan: brief step 5 has only the watchlist, strategy and `Regime fiscale` in Regole azioni.
+Reality: the server stores a tax category per symbol (`taxCategories`); symbols in no list are Financial.
+Done: two extra chip lists, `ETF e fondi (guadagni = redditi di capitale)` (`fund`) and `Titoli di Stato (12,5%)` (`govBond`), prefilled from `GET /api/stocks/settings` and sent in the same PUT as `taxCategories`. A symbol in both lists is refused client-side; a 422 shows the server message.
+
+## Task 25 — connection test preview (ruling P46)
+Plan: brief step 4 says `balancesPreview` is shown without a shape.
+Reality: it is `[{ asset, total }]` (non-zero, EUR first, at most 5).
+Done: one row per item, `{asset} {qty(total)}`.
+
+## Task 25 — changing exchange resets SIMULAZIONE (ruling P55)
+Plan: `Salvare le chiavi API?` has a fixed text.
+Reality: a different exchange resets the paper account and the 7-day count; the server refuses with 422 in REALE or with live orders/positions.
+Done: when the selected exchange differs from the loaded `connection.exchangeId` the modal text gets the sentence `Cambiare exchange azzera la SIMULAZIONE (saldo, ordini e posizioni simulate) e il conteggio dei 7 giorni riparte.` appended; a 422 message is shown as a toast.
+
+## Task 25 — GET options (ruling P63)
+Plan: n/a.
+Reality: `get(path, opts)` never takes a body.
+Done: every view GET passes `{ quiet: true, signal }` as the second argument.
+
+## Task 25 — server default trend object (ruling P65)
+Plan: `strategyToFields` only maps `trend: null` to the defaults.
+Reality: Task 12 stores `new TrendAtrParams()`: an explicit object with `takeProfitR: null` and a 28-digit `takeProfitFraction`.
+Done: fields start from `TREND_DEFAULTS` overlaid with the non-null members of `cfg.trend`; the fraction maps to the select option within 1e-9. "Untouched" is decided on the parsed values (equal to the defaults), not on the strings, so `0,10` or `2;3` also keep `trend: null`. The pinned test lines were added to the first test.
+
+## Task 25 — rebalance bands and 422 field names (ruling P77)
+Plan: bands defaulted to 5 and 25 with no validation; 422 messages shown as sent.
+Reality: the server messages carry C# property names (`SmaLong`, `TargetWeights`, ...).
+Done: `Banda assoluta (punti %)` is validated 0,01–50 and `Banda relativa (%)` 0,01–100, after the row/weight errors. `italianizeServerMessage` (strategy.js) replaces whole-word property names with the Italian labels, and the Crypto and Azioni save flows show the mapped message. The take-profit fraction select is labelled `Frazione venduta a ogni presa di profitto`.
+
+## Task 25 — `secured()` gets a `quiet` option
+Plan: `secured` always toasts the server error.
+Reality: for the strategy routes the toast would show the raw C# property names before the mapped message (P77).
+Done: `secured(method, path, body, { quiet: true })` skips its own toast and rethrows; the strategy save flows show the mapped message inline and as one toast. Other callers are unchanged.
+
+## Task 25 — notification password prompt on retarget (R5, Task 21)
+Plan: `secured` only when a secret field is non-null.
+Reality: the server also requires the app password when a stored SMTP password is pointed at another host or user.
+Done: `secured('PUT', '/api/notify', …)` is used when a secret is sent or when `email.passwordSet` and host or user (trimmed, case-insensitive) differ from the loaded values; wrong_password / password_not_set are handled by `secured`. The passphrase field sends `null` when untouched (the stored one is kept); the brief has no "rimuovi" for it, so none is offered.
+
+## Task 25 — extra controls
+Plan: only `Rimuovi token` for notifications.
+Reality: the SMTP password has the same "" = remove rule.
+Done: a `Rimuovi password` button next to the SMTP password, and fully blank rows are ignored in the holdings and rebalance tables.
