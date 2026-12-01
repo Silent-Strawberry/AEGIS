@@ -117,8 +117,10 @@ public sealed class MarketRefresher
     /// UI polish E1: the HUD's 24 h change and sparks (and the Stime cache) without the bot running. The crypto watchlist's daily
     /// candles come from the current mode's exchange into <c>Repositories.Candles</c> (source = exchange id), like the bot's own
     /// fetch (ruling P31): <c>now − 400 days</c>, stored as fetched, refreshed on the UTC date. A symbol is done for the UTC day once
-    /// a fetch returns a completed, sane candle; otherwise it is retried at most every 15 minutes and the source fails, so its
-    /// alert is raised once per streak. An exchange that cannot be built (REALE without keys) is left to the quotes source.
+    /// a fetch returns a completed, sane candle, or when the cache already holds what a fetch made today stored (fix round 1, 4a).
+    /// Otherwise it is retried at most every 15 minutes and the source fails with a message naming the symbols (4b), so its alert
+    /// is raised once per streak; a symbol still waiting out its 15 minutes keeps the streak open (fix round 1, item 1). An
+    /// exchange that cannot be built (REALE without keys) is left to the quotes source.
     /// </summary>
     async Task<bool> CryptoCandlesAsync(AppConfig cfg, CancellationToken ct)
     {
@@ -130,12 +132,19 @@ public sealed class MarketRefresher
         catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { return false; }
         var now = _clock.UtcNow;
         var day = DateOnly.FromDateTime(now.UtcDateTime);
+        string Key(string symbol) => $"{ex.ExchangeId}|{symbol}";
         var worked = false;
-        Exception? first = null;
+        var failures = new List<string>();
         foreach (var symbol in symbols)
         {
-            var key = $"{ex.ExchangeId}|{symbol}";
+            var key = Key(symbol);
             if (_candlesDone.TryGetValue(key, out var done) && done == day) continue;
+            if (HoldsTodaysFetch(ex.ExchangeId, symbol, now))
+            {
+                _candlesDone[key] = day;
+                worked |= _candlesFailedAt.Remove(key);                        // a failing symbol filled by someone else has recovered
+                continue;
+            }
             if (_candlesFailedAt.TryGetValue(key, out var failedAt) && now - failedAt < CandlesRetry) continue;
             worked = true;
             try
@@ -144,18 +153,32 @@ public sealed class MarketRefresher
                 if (candles.Count > 0) _repo.Candles.Upsert(ex.ExchangeId, symbol, candles);
                 // completed and sane, as the bot reads them (P31)
                 if (!candles.Any(k => k.Time.AddDays(1) <= now && k.Open > 0 && k.High > 0 && k.Low > 0 && k.Close > 0))
-                    throw new InvalidOperationException($"candele giornaliere mancanti per {symbol}");
+                    throw new InvalidOperationException("nessuna candela giornaliera completa");
                 _candlesDone[key] = day;
                 _candlesFailedAt.Remove(key);
             }
             catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
             {
                 _candlesFailedAt[key] = now;
-                first ??= e;
+                failures.Add($"{symbol} ({e.Message})");
             }
         }
-        if (first is not null) ExceptionDispatchInfo.Capture(first).Throw();
+        if (failures.Count > 0) throw new InvalidOperationException(string.Join(", ", failures));
+        // a symbol skipped during its 15-minute wait has not recovered: the streak neither ends nor extends
+        if (symbols.Any(s => _candlesFailedAt.ContainsKey(Key(s)))) return false;
         return worked;
+    }
+
+    /// <summary>
+    /// Fix round 1 (4a): the cache holds yesterday's final candle when a fetch made today stored it. A stored candle for yesterday
+    /// alone proves nothing (every fetch also stores the day in progress, so yesterday's row may date from before midnight); the
+    /// same fetch's row for today does. True after the running bot's first fetch of the day, a backtest today or an engine restart.
+    /// </summary>
+    bool HoldsTodaysFetch(string source, string symbol, DateTimeOffset now)
+    {
+        var today = new DateTimeOffset(now.UtcDateTime.Date, TimeSpan.Zero);
+        var stored = _repo!.Candles.Get(source, symbol, today.AddDays(-1));
+        return stored.Any(k => k.Time == today.AddDays(-1) && k.Open > 0 && k.High > 0 && k.Low > 0 && k.Close > 0) && stored.Any(k => k.Time >= today);
     }
 
     // The StockAdvisor's and the HUD's spelling (watchlist, then positions; trimmed, first spelling wins). Ruling P59: a symbol

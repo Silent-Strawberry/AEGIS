@@ -121,3 +121,13 @@ test('css: the sticky Stime banner is opaque, with the tint as an image layer (U
   const rule = /\.view > \.banner-info \{([^}]*)\}/.exec(css)?.[1] ?? '';
   assert.match(rule, /position: sticky/); assert.match(rule, /background-color: var\(--bg-1\)/); assert.match(rule, /background-image: linear-gradient\(/);
 });
+
+test('loadInto: an outdated run that fails before render never removes what the view wrote itself (fix round 1)', async () => {
+  const t = new FakeNode('div');
+  let fail; const slow = new Promise((_, reject) => { fail = reject; });
+  const first = loadInto(t, () => slow, () => 'vecchio');
+  await loadInto(t, async () => 'b', () => new FakeNode('nuovo'));
+  t.replaceChildren(new FakeNode('ridisegno'));                                      // the view repaints the target itself (Diario SSE)
+  fail(new Error('timeout')); await first;
+  assert.deepEqual(t.children.map(c => c.tag), ['ridisegno']);
+});

@@ -88,6 +88,18 @@ const LAN_MODAL = {
   text: "La pagina sarà raggiungibile dagli altri dispositivi della rete con la password dell'app. Senza HTTPS la password viaggia in chiaro: senza HTTPS usa una VPN per collegarti da fuori casa.",
 };
 const mark = ok => (ok ? '✔' : '✖');
+/**
+ * Fix round 1 (4c): where the interface answers. `sec` is the /api/settings/security payload (null when it could not be read).
+ * LAN access is configured there and applies from the next engine start.
+ */
+export function addressText(port, sec) {
+  const local = `127.0.0.1:${Number.isInteger(port) ? port : DASH}`;
+  if (!sec) return `Interfaccia su ${local}.`;
+  if (sec.lanEnabled) {
+    return `Interfaccia raggiungibile dalla rete su http://<nome-del-PC>:${Number.isInteger(sec.lanPort) ? sec.lanPort : DASH} e da questo PC su ${local} (l'accesso da rete vale dal prossimo riavvio del motore).`;
+  }
+  return `Interfaccia solo locale su ${local} finché non attivi l'accesso da rete.`;
+}
 /** E4: the backup folder inside the engine's data folder (EnginePaths.Backups). */
 export const backupFolderOf = dataFolder => (dataFolder ? `${dataFolder.replace(/[\\/]+$/, '')}\\backups` : DASH);
 
@@ -262,7 +274,7 @@ export async function mount(root, { signal } = {}) {
           res = await put('/api/settings/security', { lanEnabled: false }, { quiet: true, signal });
         }
         toast(res?.message ?? 'Riavvia il motore per applicare', 'warn');
-        loadSecurity();
+        loadSecurity(); loadAbout();
       } catch (e) {
         lan.input.checked = !wanted;
         if (e.code !== 'unauthorized' && e.code !== 'aborted') { lanErr.textContent = securityError(e); toast(securityError(e), 'error'); }
@@ -301,11 +313,15 @@ export async function mount(root, { signal } = {}) {
 
   // ---------------- informazioni ----------------
   // E4: the engine's real loopback port and data folder (from /api/status), also used by the Backup hint
-  const loadAbout = () => loadInto(aboutCard.body, async () => currentStatus() ?? await get('/api/status', opts), s => {
+  const loadAbout = () => loadInto(aboutCard.body, async () => {
+    const [s, sec] = await Promise.all([currentStatus() ?? get('/api/status', opts),
+      get('/api/settings/security', opts).catch(e => { if (e.code === 'aborted') throw e; return null; })]);
+    return { s, sec };
+  }, ({ s, sec }) => {
     backupHint.textContent = `Cartella: ${backupFolderOf(s.dataFolder)} (ultimi 14 giornalieri).`;
     return [
       h('div', { class: 'kpi-value', text: `Bot Mercati ${s.version ?? DASH}` }),
-      h('div', { class: 'hint', text: `Interfaccia solo locale su 127.0.0.1:${Number.isInteger(s.port) ? s.port : DASH} finché non attivi l'accesso da rete.` }),
+      h('div', { class: 'hint', text: addressText(s.port, sec) }),
       h('div', { class: 'hint', text: `Cartella dei dati: ${s.dataFolder || DASH}` }),
     ];
   }, { signal });

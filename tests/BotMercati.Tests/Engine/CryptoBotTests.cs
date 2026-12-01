@@ -70,6 +70,17 @@ public class CryptoBotTests
         await bot.RunCycleAsync(default);
         Assert.Equal(OrderPurpose.Entry, Assert.Single(f.Ex.Placed).Purpose);                        // the postponed decision runs on fresh data
     }
+    [Fact] public async Task CryptoShareAlert_UsesTheArticleOfTheSpokenPercentage()                     // UIP fix round 1 (4i)
+    {
+        using var f = new EngineFixture(T0);
+        f.Config.Tax.DeclaredWealthEur = 1000m;
+        f.Config.Risk = f.Config.Risk with { MaxCryptoShareOfWealth = 0.08m };
+        f.SeedPosition(new PositionState("BTC/EUR", 1m, 100m, 110m, 0m, 0, "manual", true));
+        f.Quote("BTC/EUR", 110m);                                                                     // 110 € of 1.000 €: 11 % > 8 %
+        await f.NewBot(_ => S((s, p) => None(s))).RunCycleAsync(default);
+        Assert.Contains("Le crypto valgono 110,00 €, l'11,0% del patrimonio dichiarato: oltre l'8,0% (solo un avviso)",
+            f.Repo.Journal.Query(kind: "alert").Select(a => a.Message));
+    }
     [Fact] public async Task Stop_CancelsEntriesKeepsEmergencyStops()
     {
         using var f = new EngineFixture(T0, live: true);

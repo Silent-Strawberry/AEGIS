@@ -18,15 +18,18 @@ public sealed class EngineTestHost : IAsyncDisposable
     public HttpClient Client { get; }
     public string Token { get; }
     public string Home { get; }
+    public int Port { get; }
 
-    EngineTestHost(TempDir dir, WebApplication app)
+    EngineTestHost(TempDir dir, WebApplication app, int port)
     {
-        _dir = dir; App = app; Home = dir.Path;
+        _dir = dir; App = app; Home = dir.Path; Port = port;
         Client = app.GetTestClient();
         Token = app.Services.GetRequiredService<SessionToken>().Value;
     }
 
-    public static async Task<EngineTestHost> StartAsync(Action<AppConfig>? config = null, Action<WebApplicationBuilder>? builder = null, Action<WebApplication>? app = null)
+    /// <param name="port">The engine's loopback port (EngineOptions.Port); requests default to Host 127.0.0.1:{port}.</param>
+    public static async Task<EngineTestHost> StartAsync(Action<AppConfig>? config = null, Action<WebApplicationBuilder>? builder = null, Action<WebApplication>? app = null,
+        int port = 8790)
     {
         var dir = new TempDir();
         WebApplication? wa = null;
@@ -36,7 +39,7 @@ public sealed class EngineTestHost : IAsyncDisposable
             var cfg = store.Load();
             config?.Invoke(cfg);
             store.Save(cfg);
-            wa = EngineHost.Build(new EngineOptions(Headless: true, Port: 8790, Home: dir.Path), b =>
+            wa = EngineHost.Build(new EngineOptions(Headless: true, Port: port, Home: dir.Path), b =>
             {
                 b.WebHost.UseTestServer();
                 b.Services.AddSingleton<IStartupFilter, TestRemoteIpFilter>();
@@ -44,7 +47,7 @@ public sealed class EngineTestHost : IAsyncDisposable
             });
             app?.Invoke(wa);
             await wa.StartAsync();
-            return new EngineTestHost(dir, wa);
+            return new EngineTestHost(dir, wa, port);
         }
         catch
         {
@@ -54,8 +57,9 @@ public sealed class EngineTestHost : IAsyncDisposable
         }
     }
 
-    public HttpRequestMessage Req(HttpMethod method, string path, bool withToken = true, string host = "127.0.0.1:8790", string? remoteIp = null, string? origin = SameOrigin)
+    public HttpRequestMessage Req(HttpMethod method, string path, bool withToken = true, string? host = null, string? remoteIp = null, string? origin = SameOrigin)
     {
+        host ??= $"127.0.0.1:{Port}";
         var r = new HttpRequestMessage(method, $"http://{host}{path}");
         if (withToken) r.Headers.Add("X-BM-Token", Token);
         if (remoteIp is not null) r.Headers.Add("X-Test-Remote-Ip", remoteIp);

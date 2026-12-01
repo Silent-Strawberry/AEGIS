@@ -31,6 +31,11 @@ public class ItalianNumberTests
     [InlineData("90,0%", "del 90,0%")] [InlineData("100,0%", "del 100,0%")] [InlineData("111,0%", "del 111,0%")]
     [InlineData("1000,0%", "del 1000,0%")] [InlineData("1.100,0%", "del 1.100,0%")] [InlineData("2.000%", "del 2.000%")]
     public void WithDel_ArticleFollowsTheSpokenNumber(string shown, string expected) => Assert.Equal(expected, ItalianNumber.WithDel(shown));
+    [Theory]                                                                                        // fix round 1 (4i): il / l' / lo
+    [InlineData("8%", "l'8%")] [InlineData("8,0%", "l'8,0%")] [InlineData("11%", "l'11%")] [InlineData("80,5%", "l'80,5%")] [InlineData("1,0%", "l'1,0%")]
+    [InlineData("0%", "lo 0%")] [InlineData("0,5%", "lo 0,5%")]
+    [InlineData("20%", "il 20%")] [InlineData("20,0%", "il 20,0%")] [InlineData("18%", "il 18%")] [InlineData("100,0%", "il 100,0%")]
+    public void WithIl_ArticleFollowsTheSpokenNumber(string shown, string expected) => Assert.Equal(expected, ItalianNumber.WithIl(shown));
     [Fact]
     public void Format_ItalianStyle_RoundTrips()
     {

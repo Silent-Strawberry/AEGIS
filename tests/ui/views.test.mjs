@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RISK_DEFAULTS, riskToForm, formToRisk, lossesFromForm, AUTOSTART_STATES, securityError, splitExpiredLosses, EXPIRED_LOSS, backupFolderOf }
+import { RISK_DEFAULTS, riskToForm, formToRisk, lossesFromForm, AUTOSTART_STATES, securityError, splitExpiredLosses, EXPIRED_LOSS, backupFolderOf, addressText }
   from '../../src/BotMercati.Engine/wwwroot/views/impostazioni.js';
 import { journalQuery, hasMore, dataLines } from '../../src/BotMercati.Engine/wwwroot/views/diario.js';
-import { splitIndexOf, marketOf, addYears, backtestDateErrors } from '../../src/BotMercati.Engine/wwwroot/views/simulazioni.js';
+import { splitIndexOf, marketOf, addYears, backtestDateErrors, paperEurBalance } from '../../src/BotMercati.Engine/wwwroot/views/simulazioni.js';
 import { sortAlerts } from '../../src/BotMercati.Engine/wwwroot/views/pannello.js';
 import { trendText } from '../../src/BotMercati.Engine/wwwroot/views/stime.js';
 test('risk limits convert between fractions and the percent form', () => {
@@ -81,7 +81,22 @@ test('Fisco: expired stored losses are split off and never validated or sent (U8
 });
 test('Diario: "Carica altri" follows the last page count; data as key: value lines (U9)', () => {
   assert.equal(hasMore(200, 200), true); assert.equal(hasMore(150, 200), false); assert.equal(hasMore(2000, 2000), false);
-  assert.deepEqual(dataLines({ clientOrderId: 'abc', qty: 0.5, ok: true, nested: { a: 1 }, none: null }),
-    ['clientOrderId: abc', 'qty: 0.5', 'ok: true', 'nested: {"a":1}', 'none: null']);
-  assert.deepEqual(dataLines([1, 2]), ['[1,2]']); assert.deepEqual(dataLines(null), []);
+  // fix round 1 (4f): it-IT numbers, sì/no, — for null; nested values stay JSON
+  assert.deepEqual(dataLines({ clientOrderId: 'abc', qty: 0.5, equityEur: 10234.5, ok: true, previousClean: false, nested: { a: 1 }, none: null }),
+    ['clientOrderId: abc', 'qty: 0,5', 'equityEur: 10.234,5', 'ok: sì', 'previousClean: no', 'nested: {"a":1}', 'none: —']);
+  assert.deepEqual(dataLines([1, 2]), ['[1,2]']); assert.deepEqual(dataLines(1500), ['1.500']); assert.deepEqual(dataLines(null), []);
+});
+test('Informazioni: the address follows the LAN setting (fix round 1, 4c)', () => {
+  assert.equal(addressText(8790, { lanEnabled: false, lanPort: 8791 }), "Interfaccia solo locale su 127.0.0.1:8790 finché non attivi l'accesso da rete.");
+  assert.equal(addressText(8795, { lanEnabled: true, lanPort: 8791 }),
+    "Interfaccia raggiungibile dalla rete su http://<nome-del-PC>:8791 e da questo PC su 127.0.0.1:8795 (l'accesso da rete vale dal prossimo riavvio del motore).");
+  assert.equal(addressText(8790, null), 'Interfaccia su 127.0.0.1:8790.');
+  assert.equal(addressText(undefined, { lanEnabled: false }), "Interfaccia solo locale su 127.0.0.1:— finché non attivi l'accesso da rete.");
+});
+test('paper card EUR balance: 0 without an EUR row, — only when the call failed (fix round 1, 4e)', () => {
+  assert.equal(paperEurBalance({ asOf: null, items: [{ asset: 'BTC', total: 1 }, { asset: 'EUR', total: 10000 }] }), 10000);
+  assert.equal(paperEurBalance({ asOf: null, items: [{ asset: 'BTC', total: 1 }] }), 0);
+  assert.equal(paperEurBalance({ asOf: null, items: [] }), 0);
+  assert.equal(paperEurBalance(null), null);
+  assert.equal(paperEurBalance({ asOf: null, items: [], message: 'exchange non raggiungibile' }), null);
 });

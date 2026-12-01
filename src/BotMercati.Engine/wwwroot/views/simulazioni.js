@@ -26,6 +26,15 @@ export function addYears(day, n) {
   const last = new Date(Date.UTC(y + n, m, 0)).getUTCDate();
   return new Date(Date.UTC(y + n, m - 1, Math.min(d, last))).toISOString().slice(0, 10);
 }
+/**
+ * U11, fix round 1 (4e): the simulated exchange's EUR balance from /api/crypto/balances: null (shown as —) only when the call
+ * failed or the exchange could not be read (`message`); a missing EUR row is 0.
+ */
+export function paperEurBalance(balances) {
+  if (!balances || balances.message) return null;
+  const total = (balances.items ?? []).find(b => b.asset === 'EUR')?.total;
+  return typeof total === 'number' ? total : 0;
+}
 /** U7: the server's date rules, checked before sending, with its Italian messages. Days are 'YYYY-MM-DD', `today` in Rome. */
 export function backtestDateErrors(from, to, today) {
   if (!from || !to || from >= to) return ['La data iniziale deve precedere quella finale.'];
@@ -217,18 +226,21 @@ export async function mount(root, { signal } = {}) {
     h('div', { class: 'form-grid' }, field('Saldo virtuale iniziale (€)', initial)),
     resetErr,
     h('div', { class: 'form-actions' }, btn('Azzera simulazione', reset, 'btn-danger')));
-  let shown = null;
+  let shown = null; let failed = false;   // fix round 1 (4d): after a failed load, the next status event or reconnect retries
   const loadPaper = () => loadInto(paperInfo, async () => {
-    const status = currentStatus() ?? await refreshStatus();
-    const paper = status?.mode !== 'live';
-    const [hud, elig, balances] = await Promise.all([get('/api/hud', opts), get('/api/crypto/live-eligibility', opts),
-      paper ? get('/api/crypto/balances', opts).catch(e => { if (e.code === 'aborted') throw e; return null; }) : null]);   // U11: '—' when unavailable
-    return { status, hud, elig, balances };
+    failed = false;
+    try {
+      const status = currentStatus() ?? await refreshStatus();
+      const paper = status?.mode !== 'live';
+      const [hud, elig, balances] = await Promise.all([get('/api/hud', opts), get('/api/crypto/live-eligibility', opts),
+        paper ? get('/api/crypto/balances', opts).catch(e => { if (e.code === 'aborted') throw e; return null; }) : null]);   // U11: '—' when unavailable
+      return { status, hud, elig, balances };
+    } catch (e) { if (e?.code !== 'aborted') failed = true; throw e; }
   }, ({ status, hud, elig, balances }) => {
     shown = status;
     const live = status?.mode === 'live';
     const days = (elig?.checks ?? []).find(c => c.id === 'paper7d');
-    const eurBalance = (balances?.items ?? []).find(b => b.asset === 'EUR')?.total;
+    const eurBalance = paperEurBalance(balances);
     return [
       h('div', { class: 'inline-row' },
         h('span', { class: `pill ${live ? 'pill-live' : 'pill-paper'}`, text: live ? 'REALE' : 'SIMULAZIONE' }),
@@ -241,7 +253,8 @@ export async function mount(root, { signal } = {}) {
   }, { signal });
   on('reconnect', () => loadPaper(), signal);
   on('status', s => {
-    if (shown && s && (s.mode !== shown.mode || s.running !== shown.running || s.startedAt !== shown.startedAt)) loadPaper();
+    if (!s) return;
+    if (failed || (shown && (s.mode !== shown.mode || s.running !== shown.running || s.startedAt !== shown.startedAt))) loadPaper();
   }, signal);
 
   await Promise.all([loadForm(), loadHistory(), loadPaper()]);

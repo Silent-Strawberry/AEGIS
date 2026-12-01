@@ -105,6 +105,9 @@ export function btn(text, onClick, cls = '') {
 
 // Per target: the newest load's generation and the nodes it put there (null while its render runs). A result from an older
 // load is dropped (tab switches, reloads), and anything an older async render writes after a newer load took over is removed.
+// loadInto manages only what its own runs write: content a view writes into the target outside it (e.g. the Diario's SSE
+// repaint) is never cleaned by it. The one exception is the instant an outdated run that entered render resolves: nodes the
+// newest load does not own are then taken for that render's late output.
 const loads = new WeakMap();
 export async function loadInto(target, fetcher, render, { isEmpty, emptyText = 'Nessun dato.', signal } = {}) {
   // Contract: render(data, target) either returns a Node / string / array (appended; null, undefined and false are skipped)
@@ -113,11 +116,12 @@ export async function loadInto(target, fetcher, render, { isEmpty, emptyText = '
     const gen = (loads.get(target)?.gen ?? 0) + 1;
     loads.set(target, { gen, owned: null });
     const outdated = () => loads.get(target)?.gen !== gen;
+    let rendering = false;                           // only a run that entered render can leave late output
     const show = (...nodes) => { target.replaceChildren(...nodes); claim(); };
     const claim = () => { if (!outdated()) loads.get(target).owned = new Set(target.childNodes); };
     // late output: nodes an outdated render added. Only when the newest load is not inside its own render (owned == null).
     const dropLate = () => {
-      const owned = loads.get(target)?.owned;
+      const owned = rendering ? loads.get(target)?.owned : null;
       if (owned) for (const n of [...target.childNodes]) if (!owned.has(n)) target.removeChild(n);
     };
     show(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Caricamento…'));
@@ -134,6 +138,7 @@ export async function loadInto(target, fetcher, render, { isEmpty, emptyText = '
       target.replaceChildren();
       loads.get(target).owned = null;                // rendering: its nodes are not known until it returns
       if (signal?.aborted || outdated()) return;     // the generation is checked right before render…
+      rendering = true;
       const out = await render(data, target);
       if (signal?.aborted || outdated()) { dropLate(); return; }   // …and right after it
       appendAll(target, [out]);

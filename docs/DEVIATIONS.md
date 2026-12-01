@@ -912,7 +912,7 @@ Done: also `splitIndexOf` (simulazioni.js), `AUTOSTART_STATES` and `securityErro
 ## UI polish — crypto candles while the bot is stopped (controller ruling)
 Plan: the crypto daily-candle cache was filled only by the crypto cycle or a backtest (Pannello and the live column showed `—` and no sparks with the bot stopped, live check V1).
 Reality: the HUD reads the cache whatever the bot state.
-Done: `MarketRefresher` refreshes the crypto watchlist's daily candles once per UTC day per symbol through the current mode's exchange (source = exchange id, `now − 400 d`, as P31), retrying a failed symbol at most every 15 minutes. A fetch without a completed, sane candle counts as a failure ("candele giornaliere mancanti per {symbol}"). Failures raise the source's alert once per streak. Only the watchlist is refreshed, as ruled (a held position outside the watchlist gets its candles from the bot's cycle).
+Done: `MarketRefresher` refreshes the crypto watchlist's daily candles once per UTC day per symbol through the current mode's exchange (source = exchange id, `now − 400 d`, as P31), retrying a failed symbol at most every 15 minutes. A fetch without a completed, sane candle counts as a failure ("nessuna candela giornaliera completa"). Failures raise the source's alert once per streak, naming the symbols (fix round 1). Only the watchlist is refreshed, as ruled (a held position outside the watchlist gets its candles from the bot's cycle).
 
 ## UI polish — `aboveSma200` with insufficient history (controller ruling)
 Plan: `Estimate.AboveSma200` was `bool`, false with fewer than 200 candles, so Stime said "Sotto la media…".
@@ -964,3 +964,18 @@ Done: `ItalianNumber.WithDel` (Core) gives `dello 0,3%`, `dell'1,0%`, `dell'8,2%
 
 ## UI polish — small cleanups (controller ruling)
 Done: one `btn` (ui.js) and one `toPercent`/`toFraction` pair (format.js) replace the copies in strategy.js, simulazioni.js and impostazioni.js; `marketOf` uses strategy.js `symbolTokens`, the tokenizer of `parseSymbols`. `loadInto` checks the generation right before and after `render` and removes what an outdated async render left in the target. Router Riprova re-imports the view as `./views/{name}.js?r={n}` (kept for later visits), so a failed module is not reused from the browser's module cache. New node tests cover the async render cases.
+
+## UI polish — candle refresh: open streak, skip, symbol names (controller ruling, fix round 1)
+Plan: a pass where a failing symbol waited out its 15 minutes while another symbol succeeded ended the alert streak, so a pair that kept failing alerted again (every UTC day, on watchlist edits, on restarts).
+Done: a pass with no failed fetch returns "no work" while any current watchlist symbol is still in its 15-minute wait, so the streak neither ends nor extends. The alert names the failing symbols: `Errore nell'aggiornamento delle candele giornaliere crypto: BTC/EUR (timeout), ETH/EUR (nessuna candela giornaliera completa)`. A symbol is skipped (done for the day) when the cache already holds yesterday's final candle, which is when it holds both yesterday's and today's rows (one fetch made today stores both; a row for yesterday alone may be the one stored before midnight, still open). This avoids a second fetch after the running bot's daily fetch, a backtest or an engine restart. A failing symbol filled that way counts as recovered.
+
+## UI polish — loadInto and view-written content (controller ruling, fix round 1)
+Plan: an outdated run that failed before render (e.g. a timed-out fetch) removed every node the newest load did not own, including a Diario SSE repaint.
+Done: only a run that entered render drops late output. Content a view writes into the target outside `loadInto` is never cleaned by it (the comment in ui.js says so; the one case it cannot tell apart is an outdated async render resolving at that moment).
+
+## UI polish — Informazioni, paper card, Diario values (controller ruling, fix round 1)
+Done: Informazioni reads `/api/settings/security` too. With LAN access on, it reads `Interfaccia raggiungibile dalla rete su http://<nome-del-PC>:{lanPort} e da questo PC su 127.0.0.1:{port} (l'accesso da rete vale dal prossimo riavvio del motore).` With it off, it reads `Interfaccia solo locale su 127.0.0.1:{port} finché non attivi l'accesso da rete.` Without the payload it reads `Interfaccia su 127.0.0.1:{port}.` It reloads after the LAN switch. After a failed paper-card load, the next SSE status or `reconnect` reloads it. The simulated EUR balance shows `0,00 €` when the balances call succeeded without an EUR row, and `—` only when the call failed or the exchange could not be read (`message`). In the Diario "Dettagli", numbers are formatted it-IT (`qty`), booleans read `sì`/`no` and null reads `—`.
+
+## UI polish — il/l'/lo in the crypto-share alert (controller ruling, fix round 1)
+Plan: `Le crypto valgono …, il {pct} del patrimonio dichiarato: oltre il {pct} (solo un avviso)`.
+Done: `ItalianNumber.WithIl` (same rule as `WithDel`): `l'11,0%`, `l'8,0%`, `lo 0,5%`, `il 18,0%`, `il 20,0%`. The alert reads e.g. `…, l'11,0% del patrimonio dichiarato: oltre l'8,0% (solo un avviso)`.

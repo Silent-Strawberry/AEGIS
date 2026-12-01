@@ -201,7 +201,8 @@ public sealed class CryptoBot
             {
                 _repo.Kv.Set(key, Inv(positionsEur));
                 var share = (double)(positionsEur / cfg.Tax.DeclaredWealthEur);
-                _journal.Write("alert", $"Le crypto valgono {ItalianNumber.FormatEur(positionsEur)}, il {ItalianNumber.FormatPercent(share)} del patrimonio dichiarato: oltre il {ItalianNumber.FormatPercent((double)cfg.Risk.MaxCryptoShareOfWealth)} (solo un avviso)",
+                // UIP fix round 1 (4i): the article follows the spoken number ("l'11,0%", "il 20,0%")
+                _journal.Write("alert", $"Le crypto valgono {ItalianNumber.FormatEur(positionsEur)}, {ItalianNumber.WithIl(ItalianNumber.FormatPercent(share))} del patrimonio dichiarato: oltre {ItalianNumber.WithIl(ItalianNumber.FormatPercent((double)cfg.Risk.MaxCryptoShareOfWealth))} (solo un avviso)",
                     MarketKind.Crypto, null, new { positionsEur, declaredWealthEur = cfg.Tax.DeclaredWealthEur });
             }
         }

@@ -47,15 +47,20 @@ public static class ItalianNumber
     /// Italian reads the number: "dello 0,3%" (zero), "dell'8,2%" (otto; also uno, undici, ottanta…, ottocento…, ottomila…),
     /// "del 18,0%" (diciotto) otherwise. The integer part decides; a leading sign reads "più"/"meno", so it takes "del".
     /// </summary>
-    public static string WithDel(string shown)
+    public static string WithDel(string shown) => WithArticle(shown, "del ", "dell'", "dello ");
+
+    /// <summary>UI polish fix round 1 (4i): the same rule for the definite article: "lo 0%", "l'8%", "l'11%", "il 18%", "il 20%".</summary>
+    public static string WithIl(string shown) => WithArticle(shown, "il ", "l'", "lo ");
+
+    static string WithArticle(string? shown, string consonant, string vowel, string zero)
     {
         var s = shown ?? "";
         var end = 0;
         while (end < s.Length && (char.IsAsciiDigit(s[end]) || s[end] == '.')) end++;
         var digits = s[..end].Replace(".", "", StringComparison.Ordinal);
-        if (digits.Length == 0 || !long.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var n)) return "del " + s;
-        if (n == 0) return "dello " + s;
-        return StartsWithVowelSound(n) ? "dell'" + s : "del " + s;
+        if (digits.Length == 0 || !long.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var n)) return consonant + s;
+        if (n == 0) return zero + s;
+        return (StartsWithVowelSound(n) ? vowel : consonant) + s;
     }
 
     // n ≥ 1, by its Italian words: uno, otto, undici, ottanta…, ottocento…, ottomila…, undicimila…, un milione, un miliardo

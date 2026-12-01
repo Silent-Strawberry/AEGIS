@@ -26,15 +26,19 @@ public partial class ApiRulingsTests
         Assert.All(fng.Requests, r => Assert.Equal("api.alternative.me", r.RequestUri!.Host));
     }
 
-    [Fact] public async Task HudTaxYear_IsTheServerYear_StatusCarriesPortAndDataFolder()                        // E3, E4 (live check V3)
+    [Fact] public async Task HudTaxYear_IsTheServerYear()                                                         // E3
     {
         await using var c = await Start();
         Assert.Equal(2026, (await c.Read("/api/hud")).GetProperty("taxYear").GetProperty("year").GetInt32());
         c.Clock.Set(new DateTimeOffset(2026, 12, 31, 23, 30, 0, TimeSpan.Zero));                                   // 00:30 in Rome: already 2027
         Assert.Equal(2027, (await c.Read("/api/hud")).GetProperty("taxYear").GetProperty("year").GetInt32());
+    }
 
-        var status = await c.Read("/api/status");
-        Assert.Equal(8790, status.GetProperty("port").GetInt32());
-        Assert.Equal(Path.Combine(c.H.Home, "data"), status.GetProperty("dataFolder").GetString());
+    [Fact] public async Task Status_CarriesTheEnginePortAndDataFolder()                                         // E4 (live check V3); fix round 1 (4g)
+    {
+        await using var h = await EngineTestHost.StartAsync(port: 8795);                                           // not the default: proves the wiring
+        var status = Parse(await (await h.Client.SendAsync(h.Req(Get, "/api/status"))).Content.ReadAsStringAsync());
+        Assert.Equal(8795, status.GetProperty("port").GetInt32());
+        Assert.Equal(Path.Combine(h.Home, "data"), status.GetProperty("dataFolder").GetString());
     }
 }

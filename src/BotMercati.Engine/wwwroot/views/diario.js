@@ -1,7 +1,7 @@
 // Diario: the journal with filters, live append over SSE and CSV export.
 import { get, on, downloadUrl } from '../api.js';
 import { h, card, loadInto, field, select, textInput } from '../ui.js';
-import { date, time, label, romeMidnightUtc } from '../format.js';
+import { date, time, label, romeMidnightUtc, qty, DASH } from '../format.js';
 
 export const title = 'Diario';
 
@@ -24,11 +24,15 @@ export function journalQuery({ kind, from, to, limit }) {
 /** U9: "Carica altri" only when the last page request came back full (live SSE rows do not count). */
 export const hasMore = (lastCount, limit, max = MAX) => lastCount >= limit && limit < max;
 
-/** U9: an entry's `data` as "chiave: valore" lines for its Dettagli box; nested values stay JSON. */
+/** U9: an entry's `data` as "chiave: valore" lines for its Dettagli box. Fix round 1 (4f): numbers in it-IT, booleans sì/no, null —; nested values stay JSON. */
+const dataValue = v => (v === null || v === undefined ? DASH
+  : typeof v === 'number' ? qty(v)
+    : typeof v === 'boolean' ? (v ? 'sì' : 'no')
+      : typeof v === 'object' ? JSON.stringify(v) : String(v));
 export function dataLines(data) {
   if (data === null || data === undefined) return [];
-  if (typeof data !== 'object' || Array.isArray(data)) return [JSON.stringify(data)];
-  return Object.entries(data).map(([k, v]) => `${k}: ${v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v)}`);
+  if (typeof data !== 'object' || Array.isArray(data)) return [dataValue(data)];
+  return Object.entries(data).map(([k, v]) => `${k}: ${dataValue(v)}`);
 }
 
 export async function mount(root, { signal } = {}) {

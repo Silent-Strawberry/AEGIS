@@ -276,7 +276,7 @@ public class BotRunnerTests
         f.Clock.Set(new DateTimeOffset(2026, 12, 2, 0, 0, 20, TimeSpan.Zero)); FailOnce();               // the next UTC day: fails
         await r.RefreshAsync(default);
         Assert.Equal(2, calls);
-        Assert.Equal(["Errore nell'aggiornamento delle candele giornaliere crypto: timeout"], Alerts());
+        Assert.Equal(["Errore nell'aggiornamento delle candele giornaliere crypto: BTC/EUR (timeout)"], Alerts());   // fix round 1 (4b): names the symbol
         f.Clock.Advance(TimeSpan.FromMinutes(14)); await r.RefreshAsync(default);
         Assert.Equal(2, calls);                                                                            // a failed symbol waits 15 minutes
         f.Clock.Advance(TimeSpan.FromMinutes(1)); FailOnce(); await r.RefreshAsync(default);
@@ -289,7 +289,52 @@ public class BotRunnerTests
         f.Ex.Candles["BTC/EUR"] = [];                                                                      // no completed candle: a failure (a new streak)
         await r.RefreshAsync(default);
         Assert.Equal((5, 2), (calls, Alerts().Length));
-        Assert.Equal("Errore nell'aggiornamento delle candele giornaliere crypto: candele giornaliere mancanti per BTC/EUR", Alerts()[0]);
+        Assert.Equal("Errore nell'aggiornamento delle candele giornaliere crypto: BTC/EUR (nessuna candela giornaliera completa)", Alerts()[0]);
+    }
+    static MarketRefresher CandleRefresher(EngineFixture f) => new(_ => f.Ex, f.State, f.StockData, _ => Task.FromResult<FearGreedReading?>(null),
+        _ => Task.FromResult(true), f.Hub, () => f.Config, f.Clock, f.Repo, null, f.Journal);
+    static string[] CandleAlerts(EngineFixture f) => f.Repo.Journal.Query(kind: "alert").Select(a => a.Message)
+        .Where(m => m.StartsWith("Errore nell'aggiornamento delle candele giornaliere crypto", StringComparison.Ordinal)).ToArray();
+    static Func<int> CandleCalls(EngineFixture f)
+    {
+        var calls = 0;
+        f.Ex.BeforeAsync = name => { if (name == nameof(ICryptoExchange.GetDailyCandlesAsync)) calls++; return Task.CompletedTask; };
+        return () => calls;
+    }
+    static void CandlesFailOnce(EngineFixture f) => f.Ex.FailNext(nameof(ICryptoExchange.GetDailyCandlesAsync), new ExchangeException("timeout", transient: true));
+
+    [Fact] public async Task MarketRefresher_CryptoCandles_SymbolInBackoff_KeepsTheStreakOpen()                // UIP fix round 1 (1)
+    {
+        using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 23, 50, 0, TimeSpan.Zero));
+        f.Config.Stocks.Watchlist = []; f.Config.Crypto.Watchlist = ["BTC/EUR", "ETH/EUR"];
+        f.State.Running = false; f.State.Save(f.Repo);
+        f.Quote("BTC/EUR", 100m); f.Quote("ETH/EUR", 50m);
+        var r = CandleRefresher(f);
+        CandlesFailOnce(f); await r.RefreshAsync(default);                                                // 23:50: BTC/EUR (fetched first) fails, ETH/EUR succeeds
+        f.Clock.Set(new DateTimeOffset(2026, 12, 2, 0, 0, 20, TimeSpan.Zero)); await r.RefreshAsync(default);   // BTC/EUR waits, ETH/EUR is due and succeeds
+        f.Clock.Set(new DateTimeOffset(2026, 12, 2, 0, 5, 0, TimeSpan.Zero)); CandlesFailOnce(f); await r.RefreshAsync(default);   // BTC/EUR fails again
+        Assert.Equal(["Errore nell'aggiornamento delle candele giornaliere crypto: BTC/EUR (timeout)"], CandleAlerts(f));   // one streak, one alert
+        f.Clock.Advance(TimeSpan.FromMinutes(15)); await r.RefreshAsync(default);                         // BTC/EUR recovers: the streak ends
+        f.Clock.Set(new DateTimeOffset(2026, 12, 3, 0, 0, 20, TimeSpan.Zero)); CandlesFailOnce(f); await r.RefreshAsync(default);
+        Assert.Equal(2, CandleAlerts(f).Length);                                                          // a new streak alerts again
+    }
+    [Fact] public async Task MarketRefresher_CryptoCandles_SkippedWhenAFetchMadeTodayIsStored()                // UIP fix round 1 (4a)
+    {
+        using var f = new EngineFixture(T0);                                                              // the fixture's candles run to 1 Dec (today)
+        f.Config.Stocks.Watchlist = [];
+        var calls = CandleCalls(f);
+        await CandleRefresher(f).RefreshAsync(default);
+        Assert.Equal(1, calls());
+        await CandleRefresher(f).RefreshAsync(default);                                                   // a restart the same day: no refetch
+        Assert.Equal(1, calls());
+        f.Repo.Candles.Upsert("fake", "ETH/EUR", f.Ex.Candles["ETH/EUR"]);                                // the running bot fetched ETH/EUR today
+        f.Config.Crypto.Watchlist = ["BTC/EUR", "ETH/EUR"];
+        var r = CandleRefresher(f);
+        await r.RefreshAsync(default);
+        Assert.Equal(1, calls());                                                                         // no duplicate of the bot's fetch
+        f.Clock.Set(new DateTimeOffset(2026, 12, 2, 0, 0, 20, TimeSpan.Zero));                           // yesterday's candle was stored before it closed
+        await r.RefreshAsync(default);
+        Assert.Equal(3, calls());
     }
     [Fact] public async Task RestartMidTrading_StartupAppliesFillsBeforeAnyOrder_NoDuplicate()            // Review Focus 1, end to end
     {
