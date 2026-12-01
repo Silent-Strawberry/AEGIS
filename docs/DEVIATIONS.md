@@ -1052,3 +1052,23 @@ Done:
 - README "Disinstallazione":
   - Before uninstalling after using REALE: press STOP, remove the emergency stops, close the positions on the exchange (or keep them knowing nobody watches them) and return to SIMULAZIONE.
   - Afterwards, `Remove-NetFirewallRule -DisplayName "Bot Mercati LAN"` if the LAN rule was created.
+
+## Task 29 — GUI steps through the API (Phase 1, controller instruction)
+Plan: Steps 3, 4, 10 and 11 click the window and the tray menu (Impostazioni → Sicurezza, Crypto → Salva / `Avvia bot`, tray `Esci` → `Sì`) and read the tray tooltip.
+Reality: the verification ran without anyone at the screen, so nothing could be clicked.
+Done: each click used its documented API equivalent with the token from the `bm-token` meta and `Origin: http://127.0.0.1:8790`, and the log marks it "equivalente API":
+- password: `PUT /api/settings/security`;
+- crypto rules: `PUT /api/crypto/settings` with the password;
+- start: `POST /api/bot/start`;
+- `Esci` → `Sì`: `Stop-Process` of the desktop, then `POST /api/engine/shutdown` (202), with the engine's exit code checked.
+The tooltip text is derived from `/api/status` through `TrayText.Tooltip`. `08-tray.png` waits for the user.
+
+## Task 29 — screenshots through the DevTools protocol (Step 7)
+Plan: `brave.exe --headless=new … --timeout=12000 --screenshot=… http://127.0.0.1:8790/#/<view>`, one call per view.
+Reality: Brave 158 headless never wrote the PNG for the app pages and did not exit, `--timeout` included (the same command on `/api/health` finished in 0,6 s). The app keeps an SSE stream open. Without a click, Simulazioni could not show the Step 6 result either.
+Done: the same headless Brave, with the same throw-away `--user-data-dir=%TEMP%\bm-shots`, was driven through `--remote-debugging-port=9333` on 127.0.0.1:
+- each view loads fresh at 1440×900 and gets 9 s to load its data;
+- Simulazioni opens the newest Storico row;
+- the viewport then grows to the height of the scrolling `.view` (at most 4000 px), so each PNG shows the whole view, for example the risk limits in Impostazioni;
+- `Page.captureScreenshot` writes the PNG;
+- only that instance's process tree is stopped, never the user's Brave.
