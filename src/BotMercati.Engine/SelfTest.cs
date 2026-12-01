@@ -34,6 +34,23 @@ public sealed class SelfTest
         _paths = paths; _http = http; _exchangeServerTimeMs = exchangeServerTimeMs; _clock = clock; _port = port;
     }
 
+    /// <summary>The configuration check 1 read (null when it failed); the clock check runs after it.</summary>
+    internal AppConfig? LoadedConfig { get; private set; }
+
+    /// <summary>
+    /// <c>Program</c>'s <c>--selftest</c> (fix round 1): nothing is loaded before check 1, so a corrupt or unreadable config.json
+    /// is reported by the check itself. The clock check gets the exchange id of the configuration check 1 read (the default
+    /// exchange when it failed).
+    /// </summary>
+    internal static Task<int> RunForEngineAsync(EngineOptions options, HttpMessageHandler http, Func<string, CancellationToken, Task<long>> serverTimeFor,
+        IClock clock, TextWriter output, CancellationToken ct)
+    {
+        var paths = options.Home is null ? AppPaths.Current : new EnginePaths(options.Home);
+        SelfTest? test = null;
+        test = new SelfTest(paths, http, c => serverTimeFor((test!.LoadedConfig ?? new AppConfig()).Crypto.ExchangeId, c), clock, options.Port);
+        return test.RunAsync(output, ct);
+    }
+
     public async Task<int> RunAsync(TextWriter output, CancellationToken ct)
     {
         var errors = 0;
@@ -50,7 +67,7 @@ public sealed class SelfTest
         {
             var existed = File.Exists(_paths.ConfigFile);
             var store = new ConfigStore(_paths.ConfigFile);
-            store.Load();
+            LoadedConfig = store.Load();
             if (store.LoadWarning is { } warning) Warn(warning);
             else if (!existed) Ok("Configurazione predefinita (config.json non ancora creato)");
             else Ok("Configurazione letta");

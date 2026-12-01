@@ -170,7 +170,7 @@ public static class ServiceSetup
             return new MarketRefresher(sp.GetRequiredService<Func<BotMode, ICryptoExchange>>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<IStockData>(),
                 fearGreed.GetAsync, ct => fx is EcbFx ecb ? ecb.RefreshAsync(ct) : Task.FromResult(true),   // only the ECB client has rates to refresh
                 sp.GetRequiredService<MarketDataHub>(), sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<IClock>(),
-                sp.GetRequiredService<Repositories>(), symbol => yahoo?.LastError(symbol));
+                sp.GetRequiredService<Repositories>(), symbol => yahoo?.LastError(symbol), sp.GetRequiredService<Journal>());
         });
         services.AddSingleton(sp =>
         {
@@ -185,6 +185,17 @@ public static class ServiceSetup
                 sp.GetRequiredService<NotificationHub>(), sp.GetRequiredService<IClock>(), refresher.RefreshAsync, telegram.PollOnceAsync, backup.RunIfDue,
                 sse.Publish, () => views.Status(), warnings);
         });
+        return services;
+    }
+
+    /// <summary>
+    /// Hosts the 24/7 <see cref="BotRunner"/> with a 15 s shutdown timeout (a cycle can finish before exit). Only
+    /// <c>Program.Main</c> calls it, so <c>EngineTestHost</c> never starts the loops; the hosted-runner test calls it too (fix round 1).
+    /// </summary>
+    public static IServiceCollection AddBotRunner(this IServiceCollection services)
+    {
+        services.AddHostedService<BotRunner>();
+        services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(15));
         return services;
     }
 

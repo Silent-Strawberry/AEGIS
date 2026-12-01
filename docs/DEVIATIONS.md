@@ -747,3 +747,20 @@ Reality and Done:
 - SelfTest exchange-time check: it has the same 10 s timeout as the sources.
 - SelfTest requests carry the engine's User-Agent.
 - SelfTest: a failed exchange-time check prints its reason in brackets.
+
+## Task 22 — fix round 1 (controller rulings)
+Plan: Task 22 as first committed.
+Reality: the review found five problems.
+- `--selftest` loaded config.json before the selftest. A corrupt file was renamed away and then reported as "[OK] Configurazione predefinita"; an IO error crashed the process.
+- Alerts named loops in English.
+- A timed-out shutdown was marked clean.
+- The runner could start before Kestrel bound the port, so a busy port wrote a restart row on every scheduled retry.
+- A failing market source backed off the whole quotes loop.
+Done:
+- **Selftest.** `Program` loads nothing. The new `SelfTest.RunForEngineAsync(options, http, serverTimeFor, clock, output, ct)` is shared by `Program` and the tests. It hands the exchange id that check 1 read (the default when that read failed) to the clock check. A corrupt file is warned by the check, and an IO error is `[ERRORE] Configurazione non leggibile` with exit 1.
+- **Italian alert labels.** Loop names in alerts: quotes → quotazioni, stocks → azioni, daily → attività giornaliere, telegram → Telegram, notify → notifiche; crypto unchanged. The logs keep the ids. No pinned test used the English names. The notification hub now runs as a guarded `notify` loop, still hosted once.
+- **Clean-shutdown mark.** `StopAsync` marks it only when this run claimed the flag (startup ran) and its task has completed without a fault.
+- **Wait for the host.** `BotRunner` gains an optional constructor parameter, `IHostApplicationLifetime? lifetime` (the container injects it). It awaits `ApplicationStarted` (honouring the stopping token) before `StartupAsync`. A host that never starts writes nothing and reconciles nothing.
+- **Market sources.** `MarketRefresher` gains a third optional parameter, `Journal? journal`. Each source journals `"Errore nell'aggiornamento {fonte}: {msg}"` once per failure streak; a source with nothing due neither ends nor extends a streak. `RefreshAsync` no longer rethrows, so the quotes loop keeps its 20 s cadence.
+- **Startup resilience.** The end of `StartupAsync` is guarded: the restart and warning journal writes, the notification and `Publish("status")` each log their own failure. A failed startup reconcile marks the crypto loop as failing, so the first failing cycle of the same outage does not alert again.
+- **Shared registration.** The new `ServiceSetup.AddBotRunner()` (hosted `BotRunner` plus a 15 s `ShutdownTimeout`) is called by both `Program` and the hosted-runner test.

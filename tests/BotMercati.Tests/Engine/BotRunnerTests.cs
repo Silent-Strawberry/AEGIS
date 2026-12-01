@@ -1,6 +1,7 @@
 using BotMercati.Core.Model;
 using BotMercati.Core.Strategies;
 using BotMercati.Core.Time;
+using BotMercati.Engine;
 using BotMercati.Engine.Bot;
 using BotMercati.Engine.Data;
 using BotMercati.Engine.Exchange;
@@ -10,6 +11,7 @@ using BotMercati.Tests.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace BotMercati.Tests.Engine;
 
@@ -93,15 +95,34 @@ public class BotRunnerTests
 
     /// <summary>Like <see cref="Build"/>, with the pieces a test needs to replace. Each call is an engine restart on the same database.</summary>
     static Rig Make(EngineFixture f, Func<string, IStrategy>? crypto = null, StockAdvisor? advisor = null, Func<string?>? backup = null,
-        Func<CancellationToken, Task>? refresh = null, Func<CancellationToken, Task>? poll = null, IReadOnlyList<string>? warnings = null)
+        Func<CancellationToken, Task>? refresh = null, Func<CancellationToken, Task>? poll = null, IReadOnlyList<string>? warnings = null,
+        Action<string, object>? publish = null, IHostApplicationLifetime? lifetime = null)
     {
         var bot = f.NewBot(crypto ?? (_ => new ScriptedStrategy((s, p) => NoSignal(s))));
         var sent = new ListNotifier(); var hub = new NotificationHub([sent], f.Clock);
         var published = new List<(string Event, object Data)>();
         var deps = new BotRunnerDeps(f.Repo, f.Journal, f.State, f.Reconciler!, bot, advisor ?? f.Advisor(), new LiveGate(f.Repo, f.Journal, f.State, () => f.Config, f.Clock),
             hub, f.Clock, refresh ?? (_ => Task.CompletedTask), poll ?? (_ => Task.CompletedTask), backup ?? (() => null),
-            (e, d) => { lock (published) published.Add((e, d)); }, () => "stato", warnings ?? []);
-        return new Rig(new BotRunner(deps, NullLogger<BotRunner>.Instance), bot, sent, hub, published);
+            publish ?? ((e, d) => { lock (published) published.Add((e, d)); }), () => "stato", warnings ?? []);
+        return new Rig(new BotRunner(deps, NullLogger<BotRunner>.Instance, lifetime), bot, sent, hub, published);
+    }
+
+    /// <summary>A host lifetime the test drives: <c>ApplicationStarted</c> fires only on <see cref="SignalStarted"/>.</summary>
+    sealed class FakeLifetime : IHostApplicationLifetime
+    {
+        readonly CancellationTokenSource _started = new(), _stopping = new(), _stopped = new();
+        public CancellationToken ApplicationStarted => _started.Token;
+        public CancellationToken ApplicationStopping => _stopping.Token;
+        public CancellationToken ApplicationStopped => _stopped.Token;
+        public void StopApplication() => _stopping.Cancel();
+        public void SignalStarted() => _started.Cancel();
+    }
+
+    static async Task Until(Func<bool> condition)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!condition() && sw.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
+        Assert.True(condition());
     }
 
     [Fact] public async Task Startup_ReconcilesInsideTheCycleGate()                                       // carry-over 1
@@ -135,10 +156,99 @@ public class BotRunnerTests
         Assert.Equal(("status", (object)"stato"), Assert.Single(rig.Published));
         Assert.False(await rig.Runner.RunGuardedAsync("crypto", rig.Runner.CryptoOnceAsync, default));  // still failing: no order, no paper clock
         Assert.Null(f.Repo.Kv.Get("paper.since"));
+        Assert.Equal(2, f.Repo.Journal.Query(kind: "alert").Count);                                        // fix round 1 (2e): the same outage alerts once
         f.Ex.FailAlways = null; f.Quote("BTC/EUR", 100m);
         Assert.True(await rig.Runner.RunGuardedAsync("crypto", rig.Runner.CryptoOnceAsync, default));
         Assert.True(f.Reconciler.Reconciled);
         Assert.NotNull(f.Repo.Kv.Get("paper.since"));                                                     // carry-over 2: a successful paper cycle counts
+        f.Ex.FailAlways = new ExchangeException("exchange non raggiungibile", transient: true);
+        Assert.False(await rig.Runner.RunGuardedAsync("crypto", rig.Runner.CryptoOnceAsync, default));  // a new outage: a new alert
+        Assert.Equal("Errore nel ciclo crypto: exchange non raggiungibile", f.Repo.Journal.Query(kind: "alert")[0].Message);
+        Assert.Equal(3, f.Repo.Journal.Query(kind: "alert").Count);
+    }
+    [Fact] public async Task StartupNotificationOrPublishFault_DoesNotStopTheRunner()                     // fix round 1 (2e)
+    {
+        using var f = new EngineFixture(T0);
+        var rig = Make(f, publish: (_, _) => throw new InvalidOperationException("SSE non disponibile"));
+        await rig.Runner.StartupAsync(default);
+        Assert.True(f.Reconciler!.Reconciled);
+        await rig.Hub.FlushAsync(default);
+        Assert.Equal("Bot avviato alle 10:00", Assert.Single(rig.Sent.Texts));
+        Assert.Equal("0", f.Repo.Kv.Get("clean_shutdown"));
+    }
+    [Fact] public async Task HostNeverStarted_NoRestartRow_NoReconcile_NoCleanMark()                       // fix round 1 (2c): e.g. port 8790 busy
+    {
+        using var f = new EngineFixture(T0);
+        var rig = Make(f, lifetime: new FakeLifetime());
+        await rig.Runner.StartAsync(default);
+        await Task.Delay(300);
+        Assert.Empty(f.Repo.Journal.Query(kind: "restart")); Assert.False(f.Reconciler!.Reconciled); Assert.Null(f.Repo.Kv.Get("clean_shutdown"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await rig.Runner.StopAsync(timeout.Token);
+        Assert.True(rig.Runner.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.Empty(f.Repo.Journal.Query()); Assert.Null(f.Repo.Kv.Get("clean_shutdown"));                 // nothing at all was written
+        Assert.Empty(rig.Sent.Texts);
+    }
+    [Fact] public async Task HostStarted_ThenStartupRuns()                                                  // fix round 1 (2c)
+    {
+        using var f = new EngineFixture(T0);
+        var lifetime = new FakeLifetime();
+        var rig = Make(f, lifetime: lifetime);
+        await rig.Runner.StartAsync(default);
+        await Task.Delay(200);
+        Assert.Empty(f.Repo.Journal.Query(kind: "restart"));
+        lifetime.SignalStarted();
+        await Until(() => f.Reconciler!.Reconciled && f.Repo.Journal.Query(kind: "restart").Count == 1);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await rig.Runner.StopAsync(timeout.Token);
+        Assert.Equal(("1", "Motore arrestato regolarmente"), (f.Repo.Kv.Get("clean_shutdown"), f.Repo.Journal.Query(kind: "restart")[0].Message));
+    }
+    [Fact] public async Task StopTimedOut_NotMarkedClean()                                                  // fix round 1 (2b)
+    {
+        using var f = new EngineFixture(T0);
+        var stuck = new TaskCompletionSource();
+        var rig = Make(f, poll: _ => stuck.Task);                                                          // a Telegram poll that ignores cancellation
+        await rig.Runner.StartAsync(default);
+        await Until(() => f.Repo.Journal.Query(kind: "restart").Count == 1);
+        using (var shortStop = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
+            await rig.Runner.StopAsync(shortStop.Token);                                                    // the host's shutdown timeout expires
+        Assert.False(rig.Runner.ExecuteTask!.IsCompleted);
+        Assert.Equal("0", f.Repo.Kv.Get("clean_shutdown"));                                                 // the next start reports "arresto imprevisto"
+        Assert.Single(f.Repo.Journal.Query(kind: "restart"));
+        stuck.SetResult();
+        await rig.Runner.ExecuteTask.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+    [Fact] public async Task LoopAlerts_UseItalianNames()                                                   // fix round 1 (2a)
+    {
+        using var f = new EngineFixture(T0);
+        var rig = Make(f);
+        foreach (var loop in new[] { "quotes", "crypto", "stocks", "daily", "telegram", "notify" })
+            Assert.False(await rig.Runner.RunGuardedAsync(loop, _ => throw new InvalidOperationException("x"), default));
+        Assert.Equal(new[] { "quotazioni", "crypto", "azioni", "attività giornaliere", "Telegram", "notifiche" }.Select(n => $"Errore nel ciclo {n}: x").Order(),
+            f.Repo.Journal.Query(kind: "alert").Select(a => a.Message).Order());
+    }
+    [Fact] public async Task MarketRefresher_FailingSource_OneAlertPerStreak_QuotesLoopKeepsCadence()      // fix round 1 (2d)
+    {
+        using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 15, 40, 0, TimeSpan.Zero));        // 16:40 Rome: the ECB refresh is due
+        f.Config.Stocks.Watchlist = [];
+        var ecbFails = true; var ecbCalls = 0;
+        var r = new MarketRefresher(_ => f.Ex, f.State, f.StockData, _ => Task.FromResult<FearGreedReading?>(null),
+            _ => { ecbCalls++; return ecbFails ? throw new InvalidOperationException("BCE non raggiungibile") : Task.FromResult(true); },
+            f.Hub, () => f.Config, f.Clock, f.Repo, null, f.Journal);
+        var rig = Make(f, refresh: r.RefreshAsync);
+        foreach (var (advance, last) in new[] { (TimeSpan.Zero, 100m), (TimeSpan.FromSeconds(20), 101m), (TimeSpan.FromHours(1), 102m) })
+        {
+            f.Clock.Advance(advance); f.Quote("BTC/EUR", last);
+            Assert.True(await rig.Runner.RunGuardedAsync("quotes", rig.Runner.QuotesOnceAsync, default));  // no backoff for the whole loop
+            Assert.Equal(last, f.Hub.GetQuote("BTC/EUR").Value!.Last);                                    // the healthy source keeps its cadence
+        }
+        Assert.Equal(2, ecbCalls);                                                                         // retried an hour later, still failing
+        Assert.Equal("Errore nell'aggiornamento dei cambi BCE: BCE non raggiungibile", Assert.Single(f.Repo.Journal.Query(kind: "alert")).Message);
+        Assert.Equal(3, rig.Published.Count);
+        ecbFails = false; f.Clock.Advance(TimeSpan.FromHours(1)); await r.RefreshAsync(default);            // recovered: the streak ends
+        ecbFails = true; f.Clock.Set(new DateTimeOffset(2026, 12, 2, 15, 40, 0, TimeSpan.Zero)); f.Quote("BTC/EUR", 103m);
+        await r.RefreshAsync(default);                                                                     // a new streak the next day
+        Assert.Equal(2, f.Repo.Journal.Query(kind: "alert").Count(a => a.Message.StartsWith("Errore nell'aggiornamento dei cambi BCE")));
     }
     [Fact] public async Task RestartMidTrading_StartupAppliesFillsBeforeAnyOrder_NoDuplicate()            // Review Focus 1, end to end
     {
@@ -217,7 +327,7 @@ public class BotRunnerTests
         using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 20, 0, 0, TimeSpan.Zero));        // 21:00 Rome
         var rig = Make(f, backup: () => throw new IOException("disco pieno"));
         Assert.False(await rig.Runner.RunGuardedAsync("daily", rig.Runner.DailyOnceAsync, default));
-        Assert.Contains("Errore nel ciclo daily: disco pieno", Assert.Single(f.Repo.Journal.Query(kind: "alert")).Message);
+        Assert.Contains("Errore nel ciclo attività giornaliere: disco pieno", Assert.Single(f.Repo.Journal.Query(kind: "alert")).Message);
         await rig.Hub.FlushAsync(default);
         Assert.StartsWith("Riepilogo del giorno 01/12/2026", Assert.Single(rig.Sent.Texts));
     }
@@ -293,12 +403,12 @@ public class BotRunnerTests
             b.Services.AddSingleton<IStockData>(new ScriptedStockData());
             b.Services.AddSingleton<IFxRates>(new FixedFxRates());
             b.Services.AddSingleton(new FearGreedClient(new HttpClient(fng)));
-            b.Services.AddHostedService<BotRunner>();                                                      // as Program.Main does
-            b.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(15));
+            b.Services.AddBotRunner();                                                                     // the same helper Program.Main calls
         });
         var sp = h.App.Services;
         var repo = sp.GetRequiredService<Repositories>(); var hub = sp.GetRequiredService<MarketDataHub>();
         Assert.Single(sp.GetServices<IHostedService>(), s => s is BotRunner);
+        Assert.Equal(TimeSpan.FromSeconds(15), sp.GetRequiredService<IOptions<HostOptions>>().Value.ShutdownTimeout);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while ((hub.GetQuote("BTC/EUR").Value is null || hub.FearGreed.AsOf is null) && sw.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
         Assert.Equal(100m, hub.GetQuote("BTC/EUR").Value!.Last);                                         // the quotes loop runs

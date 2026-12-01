@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using BotMercati.Core.Time;
 using BotMercati.Engine;
+using BotMercati.Engine.Config;
 using Microsoft.Data.Sqlite;
 
 namespace BotMercati.Tests.Engine;
@@ -72,4 +73,47 @@ public class SelfTestTests : IDisposable
     }
 
     static int FreePort() { var l = new TcpListener(IPAddress.Loopback, 0); l.Start(); var p = ((IPEndPoint)l.LocalEndpoint).Port; l.Stop(); return p; }
+
+    // ---- fix round 1: Program's path (SelfTest.RunForEngineAsync) loads nothing before check 1 ----
+
+    async Task<(int Code, string Report, List<string> Exchanges)> RunAsProgram()
+    {
+        var exchanges = new List<string>();
+        var sw = new StringWriter();
+        var code = await SelfTest.RunForEngineAsync(new EngineOptions(SelfTest: true, Port: FreePort(), Home: _dir.Path),
+            new FakeHttpHandler(_ => FakeHttpHandler.Text("{\"ok\":true}")),
+            (exchangeId, _) => { exchanges.Add(exchangeId); return Task.FromResult(_clock.UtcNow.ToUnixTimeMilliseconds()); }, _clock, sw, default);
+        return (code, sw.ToString(), exchanges);
+    }
+    [Fact] public async Task ProgramPath_CorruptConfig_WarnedByTheCheck_DefaultExchangeForTheClock()
+    {
+        var paths = new EnginePaths(_dir.Path); paths.EnsureCreated();
+        File.WriteAllText(paths.ConfigFile, "{ non json");
+        var (code, report, exchanges) = await RunAsProgram();
+        Assert.Equal(0, code);
+        Assert.Contains("[ATTENZIONE] Configurazione danneggiata", report);
+        Assert.DoesNotContain("Configurazione predefinita", report);                                       // not renamed away before the check
+        Assert.Equal(["bitvavo"], exchanges);
+    }
+    [Fact] public async Task ProgramPath_ExchangeIdHandedOverFromCheck1()
+    {
+        var paths = new EnginePaths(_dir.Path); paths.EnsureCreated();
+        var store = new ConfigStore(paths.ConfigFile); var cfg = store.Load(); cfg.Crypto.ExchangeId = "kraken"; store.Save(cfg);
+        var (code, report, exchanges) = await RunAsProgram();
+        Assert.Equal(0, code);
+        Assert.Contains("[OK] Configurazione letta", report);
+        Assert.Equal(["kraken"], exchanges);
+    }
+    [Fact] public async Task ProgramPath_UnreadableConfig_Error_ExitCode1()
+    {
+        var paths = new EnginePaths(_dir.Path); paths.EnsureCreated();
+        File.WriteAllText(paths.ConfigFile, "{}");
+        (int Code, string Report, List<string> Exchanges) result;
+        using (new FileStream(paths.ConfigFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))   // a persistent IO error
+            result = await RunAsProgram();
+        Assert.Equal(1, result.Code);
+        Assert.Contains("[ERRORE] Configurazione non leggibile", result.Report);
+        Assert.Contains("Autotest fallito: 1 errore/i.", result.Report);
+        Assert.Equal(["bitvavo"], result.Exchanges);                                                       // the other checks still ran
+    }
 }

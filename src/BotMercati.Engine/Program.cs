@@ -1,8 +1,6 @@
 using System.Text;
 using BotMercati.Core.Time;
 using BotMercati.Engine;
-using BotMercati.Engine.Bot;
-using BotMercati.Engine.Config;
 using BotMercati.Engine.Exchange;
 
 internal static class Program
@@ -30,12 +28,8 @@ internal static class Program
         // Process-lifetime exclusivity is all that is needed; the handle closes at exit.
         try
         {
-            // Only the real engine hosts the loops (EngineTestHost never starts them); 15 s lets a cycle finish before exit.
-            var app = EngineHost.Build(options, b =>
-            {
-                b.Services.AddHostedService<BotRunner>();
-                b.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(15));
-            });
+            // Only the real engine hosts the loops (EngineTestHost never starts them).
+            var app = EngineHost.Build(options, b => b.Services.AddBotRunner());
             await app.RunAsync();
             return 0;
         }
@@ -46,14 +40,13 @@ internal static class Program
         }
     }
 
+    // Fix round 1: nothing is loaded here; the selftest's own check 1 reads (and reports) config.json.
     static async Task<int> SelfTestAsync(EngineOptions options)
     {
         Console.OutputEncoding = Encoding.UTF8;
-        var paths = options.Home is null ? AppPaths.Current : new EnginePaths(options.Home);
-        var cfg = new ConfigStore(paths.ConfigFile).Load();
         using var http = new SocketsHttpHandler();
-        return await new SelfTest(paths, http,
-            ct => new CcxtExchangeAdapter(cfg.Crypto.ExchangeId, null, null, new SystemClock()).GetServerTimeMsAsync(ct),   // public data only, no keys
-            new SystemClock(), options.Port).RunAsync(Console.Out, default);
+        return await SelfTest.RunForEngineAsync(options, http,
+            (exchangeId, ct) => new CcxtExchangeAdapter(exchangeId, null, null, new SystemClock()).GetServerTimeMsAsync(ct),   // public data only, no keys
+            new SystemClock(), Console.Out, default);
     }
 }

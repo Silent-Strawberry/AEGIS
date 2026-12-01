@@ -17,8 +17,8 @@ namespace BotMercati.Engine.Bot;
 /// <summary>
 /// Feeds the <see cref="MarketDataHub"/> every 20 s (spec 9.1): crypto quotes (in SIMULAZIONE the same call fills paper
 /// orders), stock quotes at most once per 60 s per symbol, Fear &amp; Greed hourly, the ECB rates once per Rome day after
-/// 16:30, then the staleness check. Each source has its own try/catch; an unexpected exception is rethrown after the
-/// others ran, so the runner raises its single alert. Called from one loop only.
+/// 16:30, then the staleness check. Each source has its own try/catch and its own alert, once per failure streak; nothing is
+/// rethrown, so one failing source never slows the loop for the others (fix round 1). Called from one loop only.
 /// </summary>
 public sealed class MarketRefresher
 {
@@ -39,49 +39,64 @@ public sealed class MarketRefresher
     readonly IClock _clock;
     readonly Repositories? _repo;
     readonly Func<string, string?>? _stockError;
+    readonly Journal? _journal;
     readonly Dictionary<string, DateTimeOffset> _stockFetched = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> _failingSources = new(StringComparer.Ordinal);
     DateTimeOffset? _fearGreedAt, _ecbAttemptAt;
     string? _ecbDoneDay;
 
     /// <param name="repo">Optional (carry-over 4): crypto positions of the current account and every stock position are fed too.</param>
     /// <param name="stockError">Optional (carry-over 4): the reason a stock quote is missing (the engine passes <see cref="YahooStockData.LastError"/>).</param>
+    /// <param name="journal">Optional (fix round 1): one alert per source and failure streak.</param>
     public MarketRefresher(Func<BotMode, ICryptoExchange> exchangeFor, BotState state, IStockData stocks,
         Func<CancellationToken, Task<FearGreedReading?>> fearGreed, Func<CancellationToken, Task<bool>> ecbRefresh, MarketDataHub hub, Func<AppConfig> config, IClock clock,
-        Repositories? repo = null, Func<string, string?>? stockError = null)
+        Repositories? repo = null, Func<string, string?>? stockError = null, Journal? journal = null)
     {
         _exchangeFor = exchangeFor; _state = state; _stocks = stocks; _fearGreed = fearGreed; _ecbRefresh = ecbRefresh; _hub = hub; _config = config; _clock = clock;
-        _repo = repo; _stockError = stockError;
+        _repo = repo; _stockError = stockError; _journal = journal;
     }
 
+    /// <summary>
+    /// Never throws but for cancellation (fix round 1): a failing source raises its own alert, once per failure streak, and the
+    /// quotes loop keeps its 20 s cadence for the healthy ones.
+    /// </summary>
     public async Task RefreshAsync(CancellationToken ct)
     {
         var cfg = _config();
-        Exception? first = null;
-        async Task Source(Func<Task> run)
+        await SourceAsync("delle quotazioni crypto", () => CryptoAsync(cfg, ct), ct).ConfigureAwait(false);
+        await SourceAsync("delle quotazioni azionarie", () => StocksAsync(cfg, ct), ct).ConfigureAwait(false);
+        await SourceAsync("dell'indice Fear & Greed", () => FearGreedAsync(ct), ct).ConfigureAwait(false);
+        await SourceAsync("dei cambi BCE", () => EcbAsync(ct), ct).ConfigureAwait(false);
+        await SourceAsync("dello stato dei dati", () => { _hub.EvaluateStaleness(); return Task.FromResult(true); }, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>A source returns whether it did any work: a source with nothing due neither ends nor extends a failure streak.</summary>
+    async Task SourceAsync(string label, Func<Task<bool>> run, CancellationToken ct)
+    {
+        try
         {
-            try { await run().ConfigureAwait(false); }
-            catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { first ??= e; }
+            if (await run().ConfigureAwait(false)) _failingSources.Remove(label);
         }
-        await Source(() => CryptoAsync(cfg, ct)).ConfigureAwait(false);
-        await Source(() => StocksAsync(cfg, ct)).ConfigureAwait(false);
-        await Source(() => FearGreedAsync(ct)).ConfigureAwait(false);
-        await Source(() => EcbAsync(ct)).ConfigureAwait(false);
-        await Source(() => { _hub.EvaluateStaleness(); return Task.CompletedTask; }).ConfigureAwait(false);
-        if (first is not null) ExceptionDispatchInfo.Capture(first).Throw();
+        catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
+        {
+            if (!_failingSources.Add(label) || _journal is null) return;
+            try { _journal.Write("alert", $"Errore nell'aggiornamento {label}: {e.Message}"); }
+            catch (Exception) { /* the journal itself failing must not stop the other sources */ }
+        }
     }
 
     // The CryptoBot's symbol spelling (watchlist, then the current account's positions), so both write the same hub entries.
-    async Task CryptoAsync(AppConfig cfg, CancellationToken ct)
+    async Task<bool> CryptoAsync(AppConfig cfg, CancellationToken ct)
     {
         var positions = _repo?.Positions.All(_state.IsPaper).Select(p => p.Symbol) ?? [];
         var symbols = cfg.Crypto.Watchlist.Concat(positions).Distinct(StringComparer.Ordinal).ToList();
-        if (symbols.Count == 0) return;
+        if (symbols.Count == 0) return false;
         ICryptoExchange ex;
         try { ex = _exchangeFor(_state.Mode); }
         catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
         {
             foreach (var s in symbols) _hub.UpdateQuote(MarketKind.Crypto, s, null, e.Message);   // e.g. REALE without keys
-            return;
+            return true;
         }
         foreach (var symbol in symbols)
         {
@@ -90,49 +105,55 @@ public sealed class MarketRefresher
             catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { error = e.Message; }
             _hub.UpdateQuote(MarketKind.Crypto, symbol, quote, error);
         }
+        return true;
     }
 
     // The StockAdvisor's and the HUD's spelling (watchlist, then positions; trimmed, first spelling wins). Ruling P59: a symbol
     // without a value is fetched whatever the session phase; one with a value only while its venue is not closed.
-    async Task StocksAsync(AppConfig cfg, CancellationToken ct)
+    async Task<bool> StocksAsync(AppConfig cfg, CancellationToken ct)
     {
         var now = _clock.UtcNow;
         var positions = _repo?.StockPositions.All().Select(p => p.Symbol) ?? [];
         var symbols = cfg.Stocks.Watchlist.Concat(positions).Select(s => s.Trim()).Where(s => s.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var fetched = false;
         foreach (var symbol in symbols)
         {
             var known = _hub.GetQuote(symbol).Value is not null;
             if (known && MarketCalendar.GetPhase(StockSymbols.VenueFor(symbol), now) == SessionPhase.Closed) continue;
             if (_stockFetched.TryGetValue(symbol, out var at) && now - at < StockEvery) continue;
             _stockFetched[symbol] = now;
+            fetched = true;
             Quote? quote = null; string? error = null;
             try { quote = await _stocks.GetQuoteAsync(symbol, ct).ConfigureAwait(false); }
             catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { error = e.Message; }
             if (quote is null) error ??= _stockError?.Invoke(symbol) ?? NoStockQuote;
             _hub.UpdateQuote(MarketKind.Stock, symbol, quote, error);
         }
+        return fetched;
     }
 
-    async Task FearGreedAsync(CancellationToken ct)
+    async Task<bool> FearGreedAsync(CancellationToken ct)
     {
         var now = _clock.UtcNow;
-        if (_fearGreedAt is { } at && now - at < FearGreedEvery) return;
+        if (_fearGreedAt is { } at && now - at < FearGreedEvery) return false;
         _fearGreedAt = now;
         FearGreedReading? reading = null; string? error = null;
         try { reading = await _fearGreed(ct).ConfigureAwait(false); }
         catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { error = e.Message; }
         _hub.UpdateFearGreed(reading, reading is null ? error ?? NoFearGreed : null);
+        return true;
     }
 
     // The ECB publishes around 16:00 CET; a failed refresh is retried hourly the same evening (the client logs why).
-    async Task EcbAsync(CancellationToken ct)
+    async Task<bool> EcbAsync(CancellationToken ct)
     {
         var now = _clock.UtcNow;
-        if (!BotRunner.IsDailyDue(now, EcbAfter, _ecbDoneDay)) return;
-        if (_ecbAttemptAt is { } at && now - at < EcbRetry) return;
+        if (!BotRunner.IsDailyDue(now, EcbAfter, _ecbDoneDay)) return false;
+        if (_ecbAttemptAt is { } at && now - at < EcbRetry) return false;
         _ecbAttemptAt = now;
         if (await _ecbRefresh(ct).ConfigureAwait(false)) _ecbDoneDay = BotRunner.RomeDateText(now);
+        return true;
     }
 }
 
@@ -142,7 +163,7 @@ public sealed record BotRunnerDeps(Repositories Repo, Journal Journal, BotState 
 
 /// <summary>
 /// The 24/7 engine loop (spec 9, 17): startup (restart report, reconcile inside the crypto cycle gate before anything trades),
-/// then the notification hub and five guarded loops: quotes 20 s, crypto 60 s, stocks 60 s, daily jobs 30 s, Telegram 1 s.
+/// once the host has started, then six guarded loops: notifications, quotes 20 s, crypto 60 s, stocks 60 s, daily jobs 30 s, Telegram 1 s.
 /// A failing loop backs off (up to 5 minutes) and raises one alert per failure streak; a graceful stop marks the clean shutdown.
 /// </summary>
 public sealed class BotRunner : BackgroundService
@@ -153,24 +174,28 @@ public sealed class BotRunner : BackgroundService
 
     readonly BotRunnerDeps _d;
     readonly ILogger<BotRunner> _log;
+    readonly IHostApplicationLifetime? _lifetime;
     readonly ConcurrentDictionary<string, bool> _failing = new(StringComparer.Ordinal);
+    volatile bool _claimed;                                                    // this run set clean_shutdown to "0"
 
-    public BotRunner(BotRunnerDeps d, ILogger<BotRunner> log) { _d = d; _log = log; }
+    /// <param name="lifetime">Optional (fix round 1; the container passes it): the loops wait for <c>ApplicationStarted</c>.</param>
+    public BotRunner(BotRunnerDeps d, ILogger<BotRunner> log, IHostApplicationLifetime? lifetime = null) { _d = d; _log = log; _lifetime = lifetime; }
 
     public async Task StartupAsync(CancellationToken ct)
     {
         var kv = _d.Repo.Kv;
         var prev = kv.Get(CleanShutdownKey);
         kv.Set(CleanShutdownKey, "0");                                         // a crash from here on is reported at the next start
+        _claimed = true;
         bool? previousClean = prev is null ? null : prev == "1";
-        _d.Journal.Write("restart", previousClean switch
+        Guarded("il riavvio nel diario", () => _d.Journal.Write("restart", previousClean switch
         {
             null => "Primo avvio del motore",
             true => "Motore avviato (arresto precedente regolare)",
             false => "Motore avviato dopo un arresto imprevisto",
-        }, data: new { previousClean });
+        }, data: new { previousClean }));
 
-        foreach (var warning in _d.StartupWarnings) _d.Journal.Write("alert", warning);
+        foreach (var warning in _d.StartupWarnings) Guarded("un avviso di avvio", () => _d.Journal.Write("alert", warning));
 
         // Review Focus 1: orders, fills and balances are brought in line before any loop runs, under the cycle gate (carry-over 1)
         try
@@ -182,24 +207,49 @@ public sealed class BotRunner : BackgroundService
         catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested))
         {
             _log.LogWarning(e, "Riconciliazione all'avvio non riuscita");
-            _d.Journal.Write("alert", $"Riconciliazione non riuscita: {e.Message}. Nessun nuovo ordine finché non riesce.", MarketKind.Crypto);
+            _failing.TryAdd("crypto", true);                                   // fix round 1: the first failing cycle of this outage alerts no second time
+            Guarded("l'avviso di riconciliazione", () =>
+                _d.Journal.Write("alert", $"Riconciliazione non riuscita: {e.Message}. Nessun nuovo ordine finché non riesce.", MarketKind.Crypto));
         }
 
-        _d.Notify.Enqueue(NotificationHub.RestartText(_d.Clock.UtcNow, previousClean));
-        _d.Publish("status", _d.Status());
+        // fix round 1: a notification or SSE fault never stops the runner
+        Guarded("la notifica di avvio", () => _d.Notify.Enqueue(NotificationHub.RestartText(_d.Clock.UtcNow, previousClean)));
+        Guarded("lo stato all'interfaccia", () => _d.Publish("status", _d.Status()));
+    }
+
+    void Guarded(string what, Action step)
+    {
+        try { step(); }
+        catch (Exception e) { _log.LogError(e, "Avvio: non riuscito {What}", what); }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await Task.Yield();                                                    // the host (and Kestrel) start without waiting for the reconcile
-        await StartupAsync(stoppingToken).ConfigureAwait(false);
+        await Task.Yield();                                                    // StartAsync returns at once
+        // fix round 1: nothing before Kestrel has bound the port. A start that fails (port busy) writes no restart row and reconciles nothing.
+        if (!await HostStartedAsync(stoppingToken).ConfigureAwait(false)) return;
+        try { await StartupAsync(stoppingToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
         await Task.WhenAll(
-            _d.Notify.RunAsync(stoppingToken),
+            LoopAsync("notify", TimeSpan.FromSeconds(1), _d.Notify.RunAsync, stoppingToken),   // the hub's queue, restarted if it ever faults
             LoopAsync("quotes", TimeSpan.FromSeconds(20), QuotesOnceAsync, stoppingToken),
             LoopAsync("crypto", TimeSpan.FromSeconds(60), CryptoOnceAsync, stoppingToken),
             LoopAsync("stocks", TimeSpan.FromSeconds(60), StocksOnceAsync, stoppingToken),
             LoopAsync("daily", TimeSpan.FromSeconds(30), DailyOnceAsync, stoppingToken),
             LoopAsync("telegram", TimeSpan.FromSeconds(1), _d.PollTelegram, stoppingToken)).ConfigureAwait(false);
+    }
+
+    /// <summary>True once the host has started (all hosted services, Kestrel bound); false when it stops first. No lifetime: true.</summary>
+    async Task<bool> HostStartedAsync(CancellationToken stoppingToken)
+    {
+        if (_lifetime is null) return true;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (_lifetime.ApplicationStarted.Register(() => started.TrySetResult()))
+        using (stoppingToken.Register(() => started.TrySetCanceled(stoppingToken)))
+        {
+            try { await started.Task.ConfigureAwait(false); return true; }
+            catch (OperationCanceledException) { return false; }
+        }
     }
 
     async Task LoopAsync(string name, TimeSpan interval, Func<CancellationToken, Task> body, CancellationToken ct)
@@ -216,12 +266,15 @@ public sealed class BotRunner : BackgroundService
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    /// <summary>Graceful stop (Ctrl+C, StopApplication, Task 27's /api/engine/shutdown): the loops end, then the clean shutdown is marked.</summary>
+    /// <summary>
+    /// Graceful stop (Ctrl+C, StopApplication, Task 27's /api/engine/shutdown): the loops end, then the clean shutdown is marked.
+    /// Fix round 1: only when this run started and its task has completed without a fault. A stop that timed out (a cycle still
+    /// running), a crashed runner or a host that never started is not marked.
+    /// </summary>
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         await base.StopAsync(cancellationToken).ConfigureAwait(false);
-        if (ExecuteTask is { IsFaulted: true }) return;                       // a runner that crashed did not stop cleanly
-        MarkCleanShutdown();
+        if (_claimed && ExecuteTask is { IsCompleted: true, IsFaulted: false }) MarkCleanShutdown();
     }
 
     public void MarkCleanShutdown()
@@ -298,12 +351,23 @@ public sealed class BotRunner : BackgroundService
             else _log.LogWarning("Errore nel ciclo {Loop}: {Message}", loop, e.Message);
             if (first)
             {
-                try { _d.Journal.Write("alert", $"Errore nel ciclo {loop}: {e.Message}"); }
+                try { _d.Journal.Write("alert", $"Errore nel ciclo {LoopLabel(loop)}: {e.Message}"); }
                 catch (Exception je) { _log.LogError(je, "Avviso del ciclo {Loop} non registrato nel diario", loop); }   // the loop itself keeps running
             }
             return false;
         }
     }
+
+    /// <summary>Fix round 1: the Italian name of a loop in user-facing alerts (the logs keep the loop id).</summary>
+    internal static string LoopLabel(string loop) => loop switch
+    {
+        "quotes" => "quotazioni",
+        "stocks" => "azioni",
+        "daily" => "attività giornaliere",
+        "telegram" => "Telegram",
+        "notify" => "notifiche",
+        _ => loop,                                                             // "crypto"
+    };
 
     public static TimeSpan NextDelay(TimeSpan interval, int consecutiveFailures)
     {
