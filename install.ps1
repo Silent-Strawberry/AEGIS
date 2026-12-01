@@ -214,7 +214,13 @@ try {
             $from = Join-Path $OldRoot $name
             $to = Join-Path $Root $name
             if ($PSCmdlet.ShouldProcess($from, "Sposta in $to")) {
-                if ((Test-Path -LiteralPath $from) -and -not $keepBoth -and -not (Test-Path -LiteralPath $to)) { Move-Item -LiteralPath $from -Destination $to }
+                if ((Test-Path -LiteralPath $from) -and -not $keepBoth -and -not (Test-Path -LiteralPath $to)) {
+                    # webview2 is only the browser cache: a file still held by a closing WebView2 process must not stop the install.
+                    if ($name -eq 'webview2') {
+                        try { Move-Item -LiteralPath $from -Destination $to }
+                        catch { Write-Warning "Cache del browser non spostata ($($_.Exception.Message)): ne verrà creata una nuova; puoi eliminare $from." }
+                    } else { Move-Item -LiteralPath $from -Destination $to }
+                }
             }
         }
         $oldApp = Join-Path $OldRoot 'app'
