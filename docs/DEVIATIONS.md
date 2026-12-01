@@ -509,3 +509,128 @@ Done: the per-symbol body is in try/catch (one `decision` "errore nel ciclo per 
 Plan: `BotCommands.StatusTextAsync` built its own status lines; `EmailNotifier(Func<EmailSettings>, Func<string?>)`; exceptions passed through as thrown.
 Reality: the daily summary (Task 22) needs the same three lines; SMTP cannot be contacted in tests; HttpClient/SMTP exception messages can carry the bot URL (token) or the password.
 Done: `BotCommands.SummaryLines(state, equityEur, todayEur, pendingSuggestions)` is public static and `/stato` uses it (texts unchanged). `EmailNotifier` has an optional third constructor parameter (a send delegate, default `SmtpClient`). Telegram and email failures are rethrown as new exceptions without inner exception and with a scrubbed message (a timeout becomes a fixed Italian message; a caller's own cancellation is rethrown unchanged). Email sends are bounded by a 60 s timeout and the hub delivers to all channels at once, each bounded by 90 s (both injectable); a text is marked as sent only after at least one channel delivered it. The Telegram long poll needs an HttpClient with a timeout above 35 s (the named "market" client has 15 s): Task 21/22 wiring must give it its own client.
+
+## Task 21 — strategy validated before any write, fetch or run (ruling P06)
+Plan: settings PUTs and the backtest used the strategy as sent.
+Reality: `StrategyFactory.Create` now throws `ArgumentException` (Italian message) for out-of-range parameters.
+Done: `PUT /api/crypto/settings`, `PUT /api/stocks/settings` and `POST /api/sim/backtest` call it first (after the password check) and answer 422 `invalid_request` with its message; a missing strategy is 422 too.
+
+## Task 21 — crypto watchlist is EUR-only (ruling P17)
+Plan: `*/EUR` unless `AllowNonEurPairs`.
+Reality: paper, risk, equity and tax assume EUR pairs.
+Done: every symbol, trimmed and upper-cased, must match `^[A-Z0-9]{2,10}/EUR$`, else 422 "solo coppie in EUR", whatever the flag says; duplicates are dropped.
+
+## Task 21 — a missing ECB rate degrades (ruling P22)
+Plan: the fx call could throw out of the endpoints.
+Reality: `EurPerUnitAsync` throws `InvalidOperationException` when no rate is within 7 days.
+Done: `POST /api/stocks/portfolio` and `…/executed` map the `ArgumentException` from Task 19 to 422; `GET /api/stocks/portfolio` catches per row (value and P&L null); the HUD turns the stock totals null (P57).
+
+## Task 21 — per-symbol stock tax category (ruling P39)
+Plan: no tax category in the stock settings.
+Reality: ETFs/funds and government bonds are taxed differently.
+Done: `GET`/`PUT /api/stocks/settings` round-trip `taxCategories` (`financial`, `govBond`, `fund`); other values, crypto keys or unsupported symbols are 422; a fresh dictionary with upper-case keys is stored. Backtests and estimates build stock instruments with `TaxCategoryFor(symbol)`.
+
+## Task 21 — holdings carry their source (ruling P41)
+Plan: `AddHoldingAsync` without a source.
+Reality: the contract signature has `string source`.
+Done: `POST /api/stocks/portfolio` passes "manual", the CSV import passes "csv".
+
+## Task 21 — crypto year-end deadline is Rome midnight (ruling P43)
+Plan: "crypto 31/12 (ora UTC dell'exchange)".
+Reality: the ledger dates crypto by Rome time.
+Done: HUD alert `year-end` (info, from 1 December): "… crypto 31/12 entro le 23:00 UTC (mezzanotte a Roma)".
+
+## Task 21 — expiring-loss alert names the realization year (ruling P44)
+Plan: "minusvalenze {year} scadono il 31/12".
+Reality: expiring entries were realized in year − 4.
+Done: one warn alert `losses-expiring` "minusvalenze {year − 4} scadono il 31/12" (link `#/impostazioni`) when the live crypto or the stock ledger has losses expiring this Rome year.
+
+## Task 21 — no phantom stop (ruling P45)
+Plan: `stopPrice` from `ExitRules.StopPrice`, emergency stop from the open order or `ExitRules.EmergencyStopPrice`.
+Reality: positions without a stop distance (assigned, PAC) would show a stop that does not exist.
+Done: `hasStop = StrategyId == "trend" && InitialStopDistance > 0`; `stopPrice` and the computed emergency price only with `hasStop`; an open EmergencyStop order's `StopPrice` always wins.
+
+## Task 21 — one DTO shape for REST and SSE (ruling P46)
+Plan: SSE carried raw objects (DataPoint, journal entry with a JSON string).
+Reality: the UI merges SSE items into REST lists.
+Done: `ApiViews.BuildQuoteDto(symbol, dataPoint, withSpark)` (spark omitted on SSE); `AlertDto(Id, Level, Text, Link)` with fixed ids and `j{id}` for journal alerts; `JournalDto.Data` is a JSON object or null (the CSV keeps the raw string); `balancesPreview` is `[{asset, total}]`, EUR first, at most 5.
+
+## Task 21 — autostart read through the COM Task Scheduler (ruling P47)
+Plan: `schtasks /Query /FO LIST /V`.
+Reality: localized output on an it-IT machine; `/XML` has no runtime state.
+Done: `IAutostartProbe` (tests use a fake); `WindowsAutostartProbe` reads `Schedule.Service` read-only via `dynamic` inside `Task.Run(...).WaitAsync(5 s)` with `FinalReleaseComObject`; the pure `AutostartMapping` gives `notRegistered`/`disabled`/`ready`/`running`/`unknown` and `lastRunAt` (null before 2000 or for result 0x41303). The HKCU Run value is only read. Nothing creates, changes or deletes a task, Run value or shortcut.
+
+## Task 21 — backtest results round-trip from Storico (ruling P48)
+Plan: `BacktestResult` + `id`.
+Reality: Storico loads had no in-sample fraction and no pinned shape.
+Done: `BacktestDto` = result members + `Id` + `InSampleFraction`; `ResultJson` is that dto (id 0) serialized with the HTTP options; `GET /api/sim/backtests/{id}` sets `id` on the stored JSON through `JsonNode` (404 `not_found` when missing).
+
+## Task 21 — SSE streams end on shutdown (ruling P49)
+Plan: the stream loop ended only on `RequestAborted`.
+Reality: open UIs held a graceful stop for the 15 s shutdown timeout.
+Done: the loop uses `RequestAborted` linked with `ApplicationStopping`; cancellation returns normally and the client is removed in `finally`.
+
+## Task 21 — assigned holdings change live positions by the delta (ruling P50)
+Plan: each assigned holding saved as a new live `PositionState`.
+Reality: the UI resends the full list on every save.
+Done: per asset (case-insensitive) `delta = new − old`: 0 leaves the position alone; > 0 creates it or raises quantity and weighted average; < 0 lowers it and at 0 deletes it with kv `crypto.review:live:{symbol}`. Highest price, stop distance, steps and strategy are kept.
+
+## Task 21 — mode live can answer 409 (ruling P51)
+Plan: `Activate` alone decided the error.
+Reality: `Activate` cannot produce `password_not_set`.
+Done: confirm (400) → missing or empty hash (409) → `Activate` (422 `live_not_allowed` with `checks`, 401 `wrong_password`). Back to paper: `StopAsync("mode")` while still live, then `SwitchToPaper("ui")`; paper → paper is a no-op returning the status.
+
+## Task 21 — Telegram has its own client and honours Enabled (ruling P52)
+Plan: the notifier could use the shared "market" client.
+Reality: its 15 s timeout cancels the 25 s long poll; `Enabled` had no effect.
+Done: one `TelegramNotifier` (also the hub's notifier) with `new HttpClient { Timeout = 40 s }`; its chat id func (`ServiceSetup.TelegramChatId`) is null when Telegram is disabled. `POST /api/notify/test` answers "Non configurato" without calling `TestAsync` when Telegram is disabled or token/chat id is missing.
+
+## Task 21 — SSE uses the HTTP JSON options (ruling P53)
+Plan: unspecified serializer.
+Reality: `ConfigStore.JsonOptions` is indented and the default options are PascalCase.
+Done: `SseHub(JsonSerializerOptions, IHostApplicationLifetime)` gets the `IOptions<JsonOptions>` serializer (camelCase, string enums, not indented, NaN → null); one `data:` line per frame.
+
+## Task 21 — exchange capabilities stored in kv (ruling P54)
+Plan: no task wrote `crypto.capabilities`.
+Reality: the UI capability rows and the stop-limit warning need them.
+Done: a successful connection test stores them, `PUT /api/crypto/connection` deletes them, `GET /api/crypto/connection` returns them (null when absent), and the HUD adds `no-stop-limit` when stored caps have `StopLimit == false`.
+
+## Task 21 — changing exchange resets SIMULAZIONE (ruling P55)
+Plan: `PUT /api/crypto/connection` only stored keys.
+Reality: DB rows are keyed only by `is_paper`.
+Done: a different exchange id is refused (422) in REALE or with live open orders or positions; otherwise the bot is stopped (outside the lock), keys and id are saved, the shared `PaperReset.RunAsync(skipStop: true)` runs and the journal says "Exchange cambiato da {old} a {new}: SIMULAZIONE azzerata". `POST /api/sim/paper/reset` uses the same steps.
+
+## Task 21 — missing Fear & Greed is null (ruling P56)
+Plan: `DataPoint<int>` value 0 when missing.
+Reality: the UI would show "Fear & Greed 0".
+Done: `FearGreedDto` value and label are null while `AsOf` is null.
+
+## Task 21 — HUD portfolio formulas (ruling P57)
+Plan: totals not pinned.
+Reality: crypto, stocks and P&L needed one definition; a missing stock value must show `—`.
+Done: crypto from `GetEquity()`, stocks from the portfolio helper; `pnlTotalEur` subtracts the budget and, in REALE, the assigned holdings' cost; any held stock without an EUR value makes `stocksEur`, `totalEur` and `pnlTotalEur` null.
+
+## Task 21 — config writes replace collections (ruling P58)
+Plan: mutate `store.Current`.
+Reality: the 24/7 loops read config collections without the lock.
+Done: under `lock (store)` every endpoint assigns fresh lists/dictionaries/settings objects (watchlists, assigned holdings, opening losses, tax categories, Telegram/email settings), then `store.Save`, then journals `config` (never secret values).
+
+## Task 21 — tax summary year range (ruling P72)
+Plan: any year.
+Reality: `TaxForYear(huge)` loops without end.
+Done: `year` outside 2020..(current Rome year + 1) or not a number → 422 `invalid_request`; missing → current year.
+
+## Task 21 — SSE Cache-Control is no-store
+Plan: `Cache-Control: no-cache` on `/api/stream`.
+Reality: Task 13's `SecurityMiddleware` sets `no-store` on every `/api` response in an `OnStarting` callback that runs after the handler's header (ruling P19).
+Done: the handler sets `no-cache`, the client receives the stricter `no-store`; the middleware is unchanged.
+
+## Task 21 — request bodies, error filter and shared builders
+Plan: minimal-API body binding; endpoint files only.
+Reality: binding failures answer an empty 400 and an unexpected exception an empty 500, against "every error carries an Italian message".
+Done: handlers read JSON bodies themselves (malformed → 422 `invalid_request`; empty → no body, so a password route without a body answers 409/401). A group filter maps an escaped `ArgumentException` to 422 and anything else to 500 `{ error: "internal_error", message }` with secrets scrubbed. Shared helpers live in `Api/EndpointsCommon.cs` (matches `Api/Endpoints*.cs`): `ApiHelpers` and the `ApiViews` singleton (status, quote, order, journal, alert, suggestion and stock-row builders; Task 22 uses `Status()` and `BuildQuoteDto`). `ExchangeProvider` has an internal constructor with public/live adapter factories for tests.
+
+## Task 21 — details the brief left open
+Plan: unspecified.
+Reality: each needed a choice.
+Done: the paper reset also deletes kv `bot.peak:paper` and today's `bot.daystart:paper:*` (an old peak would halt the new portfolio for drawdown at once); a failed connection test records `LastTestOk = false` with `LastTestAt`; the stock-symbol rule (.MI or a plain US ticker) also applies to manual holdings, CSV rows (per-row error), tax-category keys, backtest and estimate symbols; backtests and estimates use only completed candles with positive prices (crypto cached under the paper adapter's exchange id, which is the configured id in production); `PUT /api/settings/risk` rejects non-positive limits and fractions above 1 (422); HUD stale alerts cover only shown symbols the hub has data for; the journal CSV keeps raw kind and market values, newest first; `GET /api/journal` caps `limit` at 5000.

@@ -1,0 +1,147 @@
+using System.Globalization;
+using BotMercati.Core.Calendar;
+using BotMercati.Core.Model;
+using BotMercati.Core.Tax;
+using BotMercati.Core.Time;
+using BotMercati.Engine.Bot;
+using BotMercati.Engine.Config;
+using BotMercati.Engine.Data;
+using BotMercati.Engine.Exchange;
+using BotMercati.Engine.Market;
+
+namespace BotMercati.Engine.Api;
+
+/// <summary>Status, start/stop, halt, HUD (spec 13 Pannello).</summary>
+internal static class EndpointsBot
+{
+    public static void MapBotEndpoints(this RouteGroupBuilder api)
+    {
+        api.MapGet("/status", (ApiViews views) => Results.Ok(views.Status()));
+
+        api.MapPost("/bot/start", (CryptoBot bot, ApiViews views, SseHub sse) =>
+        {
+            bot.Start("ui");
+            return StatusChanged(views, sse);
+        });
+
+        api.MapPost("/bot/stop", async (CryptoBot bot, ApiViews views, SseHub sse) =>
+        {
+            await bot.StopAsync("ui", CancellationToken.None);                  // a closed browser never cancels a STOP
+            return StatusChanged(views, sse);
+        });
+
+        api.MapPost("/bot/unhalt", async (HttpContext ctx, ConfigStore store, CryptoBot bot, ApiViews views, SseHub sse) =>
+        {
+            var (body, err) = await ApiHelpers.ReadJsonAsync<PasswordBody>(ctx);
+            if (err is not null) return err;
+            if (ApiHelpers.RequirePassword(store.Current, body?.Password) is { } denied) return denied;
+            bot.Unhalt("ui");
+            return StatusChanged(views, sse);
+        });
+
+        api.MapPost("/bot/remove-emergency-stops", async (HttpContext ctx, ConfigStore store, CryptoBot bot, ApiViews views, SseHub sse) =>
+        {
+            var (body, err) = await ApiHelpers.ReadJsonAsync<PasswordBody>(ctx);
+            if (err is not null) return err;
+            if (ApiHelpers.RequirePassword(store.Current, body?.Password) is { } denied) return denied;
+            var n = await bot.RemoveEmergencyStopsAsync(CancellationToken.None);
+            sse.Publish("status", views.Status());
+            return Results.Ok(new CancelledDto(n));
+        });
+
+        api.MapGet("/hud", Hud);
+    }
+
+    public static IResult StatusChanged(ApiViews views, SseHub sse)
+    {
+        var status = views.Status();
+        sse.Publish("status", status);
+        return Results.Ok(status);
+    }
+
+    static async Task<IResult> Hud(HttpContext ctx, ConfigStore store, SecretStore secrets, BotState state, CryptoBot crypto, StockAdvisor stocks, Reconciler reconciler,
+        Repositories repo, MarketDataHub hub, ApiViews views, IClock clock)
+    {
+        var cfg = store.Current;
+        var now = clock.UtcNow;
+        var year = MarketCalendar.LocalDate(Venue.Crypto, now).Year;
+
+        // ruling P57: crypto from GetEquity (current mode), stocks from the portfolio helper; one missing stock value makes the totals null
+        var eq = crypto.GetEquity();
+        var rows = await views.StockRowsAsync(ctx.RequestAborted);
+        decimal? stocksEur = rows.Any(r => r.ValueEur is null) ? null : rows.Sum(r => r.ValueEur!.Value);
+        var assignedCost = state.Mode == BotMode.Live ? cfg.Crypto.AssignedHoldings.Sum(h => h.Quantity * h.UnitCostEur) : 0m;
+        decimal? pnlTotal = stocksEur is null ? null
+            : eq.EquityEur - cfg.Crypto.BudgetEur - assignedCost + rows.Sum(r => r.ValueEur!.Value - r.Position.Quantity * r.Position.AverageCostEur);
+        var portfolio = new PortfolioDto(stocksEur is null ? null : eq.EquityEur + stocksEur, eq.EquityEur, stocksEur, eq.CashEur, eq.EquityEur - eq.DayStartEquityEur, pnlTotal);
+
+        // quotes: watchlists and positions of both markets
+        var symbols = cfg.Crypto.Watchlist
+            .Concat(repo.Positions.All(state.IsPaper).Select(p => p.Symbol))
+            .Concat(cfg.Stocks.Watchlist)
+            .Concat(rows.Select(r => r.Position.Symbol))
+            .Select(s => s.Trim()).Where(s => s.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var quotes = symbols.Select(s => views.BuildQuoteDto(s, hub.GetQuote(s), withSpark: true)).ToList();
+
+        // ruling P56: a missing Fear & Greed reading is null, not 0
+        var fg = hub.FearGreed;
+        var fearGreed = new FearGreedDto(fg.AsOf is null ? null : fg.Value, fg.AsOf is null ? null : hub.FearGreedLabel, fg.AsOf, fg.Stale);
+
+        var cryptoLedger = reconciler.LedgerFor(false);
+        var stockLedger = stocks.StocksLedger();
+        var alerts = Alerts(store, secrets, state, repo, hub, symbols, now, year, cryptoLedger, stockLedger);
+
+        var tax = TaxSummaryBuilder.Build(year, [cryptoLedger, stockLedger], 0m, 0m);
+        return Results.Ok(new HudDto(portfolio, quotes, fearGreed, alerts, new TaxYearDto(tax.TaxEur, tax.SetAsideEur)));
+    }
+
+    static List<AlertDto> Alerts(ConfigStore store, SecretStore secrets, BotState state, Repositories repo, MarketDataHub hub, IReadOnlyList<string> shown,
+        DateTimeOffset now, int year, TaxLedger cryptoLedger, TaxLedger stockLedger)
+    {
+        var alerts = new List<AlertDto>();
+        var pending = repo.Suggestions.List(SuggestionState.Pending, 1000).Count;
+        if (pending > 0) alerts.Add(new AlertDto("pending-suggestions", "warn", $"{pending} ordini azioni da confermare", "#/azioni"));
+
+        if (state.Halted)
+            alerts.Add(new AlertDto("halted", "danger",
+                $"Bot bloccato: {state.HaltReason ?? "limite di rischio raggiunto"}. Nuovi ingressi rifiutati; uscite protettive e stop di emergenza restano attivi.", "#/crypto"));
+
+        // only symbols the HUD shows and the hub has data for: a symbol dropped from a watchlist never alerts forever
+        var known = hub.Symbols.ToHashSet(StringComparer.Ordinal);
+        foreach (var symbol in shown.Where(known.Contains))
+        {
+            var p = hub.GetQuote(symbol);
+            if (!p.Stale) continue;
+            var text = p.AsOf is { } at
+                ? $"Dati non aggiornati per {symbol}: ultimo dato delle {TimeZoneInfo.ConvertTime(at, MarketCalendar.TimeZoneFor(Venue.BorsaItaliana)).ToString("HH:mm", CultureInfo.InvariantCulture)} (ora italiana)"
+                : $"Dati non disponibili per {symbol}";
+            alerts.Add(new AlertDto($"stale:{symbol}", "warn", text, null));
+        }
+
+        // ruling P44: one alert, naming the realization year (every expiring entry has YearRealized = year − 4)
+        if (cryptoLedger.ExpiringAtEndOf(year).Count + stockLedger.ExpiringAtEndOf(year).Count > 0)
+            alerts.Add(new AlertDto("losses-expiring", "warn", $"minusvalenze {year - 4} scadono il 31/12", "#/impostazioni"));
+
+        // spec 10 + ruling P43: from 1 December, the last trade dates settling this year
+        if (MarketCalendar.LocalDate(Venue.Crypto, now).Month == 12)
+        {
+            var milan = MarketCalendar.LastTradeDateSettlingInYear(Venue.BorsaItaliana, year);
+            var nyse = MarketCalendar.LastTradeDateSettlingInYear(Venue.Nyse, year);
+            alerts.Add(new AlertDto("year-end", "info",
+                $"Fine anno: ultimo giorno per vendere con regolamento nel {year}: Milano {milan.ToString("dd/MM", CultureInfo.InvariantCulture)}, NYSE {nyse.ToString("dd/MM", CultureInfo.InvariantCulture)}, crypto 31/12 entro le 23:00 UTC (mezzanotte a Roma)",
+                "#/impostazioni"));
+        }
+
+        // ruling P54: only when a connection test stored capabilities without stop-limit
+        ExchangeCapabilities? caps = null;
+        try { caps = repo.Kv.GetJson<ExchangeCapabilities>("crypto.capabilities"); } catch (System.Text.Json.JsonException) { }
+        if (caps is { StopLimit: false })
+            alerts.Add(new AlertDto("no-stop-limit", "warn",
+                "Senza stop-limit gli stop di emergenza non sono possibili: le posizioni sono protette solo mentre NERV è acceso.", "#/crypto"));
+
+        if (store.LoadWarning is { } cw) alerts.Add(new AlertDto("config-warning", "danger", cw, "#/impostazioni"));
+        if (secrets.LoadWarning is { } sw) alerts.Add(new AlertDto("secrets-warning", "danger", sw, "#/crypto"));
+        return alerts;
+    }
+}

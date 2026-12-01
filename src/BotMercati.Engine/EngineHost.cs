@@ -102,6 +102,8 @@ public static class EngineHost
         var endpoints = ListenEndpoints(options, cfg.Security);   // LAN changes apply at the next engine start
         builder.WebHost.ConfigureKestrel(k => { foreach (var ep in endpoints) k.Listen(ep.Address, ep.Port); });
 
+        builder.Services.AddBotMercati();   // before configure: test overrides registered later win
+
         configure?.Invoke(builder);
 
         var app = builder.Build();
@@ -110,6 +112,7 @@ public static class EngineHost
         app.UseRouting();
         app.UseStaticFiles();   // after routing so the "/index.html" endpoint wins over the raw file
         app.MapSecurityEndpoints();
+        app.MapBotMercatiApi();
         var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Engine");
         if (configStore.LoadWarning is { } cw) log.LogWarning("{Warning}", cw);
         if (secrets.LoadWarning is { } sw) log.LogWarning("{Warning}", sw);

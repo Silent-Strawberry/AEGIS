@@ -1,0 +1,213 @@
+using System.Text;
+using System.Text.Json;
+using BotMercati.Core.Time;
+using BotMercati.Engine.Api;
+using BotMercati.Engine.Bot;
+using BotMercati.Engine.Config;
+using BotMercati.Engine.Data;
+using BotMercati.Engine.Exchange;
+using BotMercati.Engine.Market;
+using BotMercati.Engine.Notify;
+using Microsoft.Extensions.Options;
+using HttpJsonOptions = Microsoft.AspNetCore.Http.Json.JsonOptions;
+
+namespace BotMercati.Engine;
+
+/// <summary>
+/// The exchange adapters of the connected exchange: REALE (keyed ccxt adapter) and SIMULAZIONE (paper adapter over the
+/// exchange's public data, spec 17.7). <see cref="PublicFor"/> gives keyless public data of any catalog exchange
+/// (paper quotes, backtest history from another exchange, spec 18.6).
+/// </summary>
+public sealed class ExchangeProvider
+{
+    readonly Func<AppConfig> _config;
+    readonly SecretStore _secrets;
+    readonly Repositories _repo;
+    readonly IClock _clock;
+    readonly Func<string, ICryptoExchange> _publicFactory;
+    readonly Func<string, ExchangeCredentials?, ICryptoExchange> _liveFactory;
+    readonly object _gate = new();
+    readonly Dictionary<string, ICryptoExchange> _public = new(StringComparer.OrdinalIgnoreCase);
+    ICryptoExchange? _live;
+    string? _liveId;
+    PaperExchangeAdapter? _paper;
+    string? _paperId;
+
+    public ExchangeProvider(Func<AppConfig> config, SecretStore secrets, Repositories repo, IClock clock)
+        : this(config, secrets, repo, clock, null, null) { }
+
+    /// <summary>Test seam: factories for the keyless public adapters and the keyed REALE adapter.</summary>
+    internal ExchangeProvider(Func<AppConfig> config, SecretStore secrets, Repositories repo, IClock clock,
+        Func<string, ICryptoExchange>? publicFactory, Func<string, ExchangeCredentials?, ICryptoExchange>? liveFactory)
+    {
+        _config = config; _secrets = secrets; _repo = repo; _clock = clock;
+        _publicFactory = publicFactory ?? (id => new CcxtExchangeAdapter(id, null, null, clock));
+        _liveFactory = liveFactory ?? ((id, creds) => new CcxtExchangeAdapter(id, creds, repo.Orders, clock));
+    }
+
+    public ICryptoExchange For(BotMode mode)
+    {
+        var cfg = _config();
+        var id = cfg.Crypto.ExchangeId;
+        lock (_gate)
+        {
+            if (mode == BotMode.Live)
+            {
+                if (_live is null || _liveId != id) { _live = _liveFactory(id, Credentials()); _liveId = id; }
+                return _live;
+            }
+            return Paper(cfg);
+        }
+    }
+
+    PaperExchangeAdapter Paper(AppConfig cfg)
+    {
+        var id = cfg.Crypto.ExchangeId;
+        if (_paper is null || _paperId != id) { _paper = new PaperExchangeAdapter(PublicFor(id), _repo.Kv, _clock, cfg.Paper.InitialEur); _paperId = id; }
+        return _paper;
+    }
+
+    public ICryptoExchange PublicFor(string exchangeId)
+    {
+        lock (_gate)
+        {
+            if (!_public.TryGetValue(exchangeId, out var ex)) _public[exchangeId] = ex = _publicFactory(exchangeId);
+            return ex;
+        }
+    }
+
+    /// <summary>Drops the keyed and paper adapters (new keys or a new exchange); the next <see cref="For"/> builds them again.</summary>
+    public void Reset()
+    {
+        lock (_gate) { _live = null; _liveId = null; _paper = null; _paperId = null; }
+    }
+
+    /// <summary>A new simulated portfolio of <paramref name="initialEur"/> on the connected exchange.</summary>
+    public void ResetPaper(decimal initialEur)
+    {
+        lock (_gate) Paper(_config()).Reset(initialEur);
+    }
+
+    ExchangeCredentials? Credentials()
+    {
+        var key = _secrets.Get(SecretNames.ExchangeApiKey);
+        var secret = _secrets.Get(SecretNames.ExchangeSecret);
+        if (string.IsNullOrEmpty(key) || string.IsNullOrEmpty(secret)) return null;
+        var pass = _secrets.Get(SecretNames.ExchangePassphrase);
+        return new ExchangeCredentials(key, secret, string.IsNullOrEmpty(pass) ? null : pass);
+    }
+}
+
+/// <summary>DI wiring of the bot, the notifiers and the HTTP API (Task 21).</summary>
+public static class ServiceSetup
+{
+    /// <summary>
+    /// Registers every singleton through a factory, so test overrides of <see cref="IClock"/>, <see cref="IStockData"/>,
+    /// <see cref="IFxRates"/> and <c>Func&lt;BotMode, ICryptoExchange&gt;</c> registered later apply.
+    /// </summary>
+    public static IServiceCollection AddBotMercati(this IServiceCollection services)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);          // Windows-1252 fallback of the CSV import
+        services.ConfigureHttpJsonOptions(o => ConfigureJson(o.SerializerOptions));
+
+        services.AddSingleton<Func<AppConfig>>(sp => { var store = sp.GetRequiredService<ConfigStore>(); return () => store.Current; });
+        services.AddSingleton(sp => BotState.Load(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
+        services.AddSingleton(sp => new Journal(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
+        services.AddSingleton(sp => new ExchangeProvider(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<SecretStore>(),
+            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
+        services.AddSingleton<Func<BotMode, ICryptoExchange>>(sp => sp.GetRequiredService<ExchangeProvider>().For);
+        services.AddSingleton(sp => new Reconciler(sp.GetRequiredService<Func<BotMode, ICryptoExchange>>(), sp.GetRequiredService<Repositories>(),
+            sp.GetRequiredService<Journal>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<IClock>()));
+        services.AddSingleton(sp => new CryptoBot(sp.GetRequiredService<Func<BotMode, ICryptoExchange>>(), sp.GetRequiredService<Reconciler>(),
+            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<Journal>(), sp.GetRequiredService<MarketDataHub>(), sp.GetRequiredService<BotState>(),
+            sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<IClock>()));
+        services.AddSingleton(sp => new LiveGate(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<Journal>(), sp.GetRequiredService<BotState>(),
+            sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<IClock>()));
+        services.AddSingleton(sp => new StockAdvisor(sp.GetRequiredService<IStockData>(), sp.GetRequiredService<IFxRates>(), sp.GetRequiredService<MarketDataHub>(),
+            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<Journal>(), sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<IClock>()));
+        services.AddSingleton(sp => new BotCommands(sp.GetRequiredService<CryptoBot>(), sp.GetRequiredService<StockAdvisor>(), sp.GetRequiredService<Repositories>(),
+            sp.GetRequiredService<BotState>(), sp.GetRequiredService<IClock>()));
+
+        // Ruling P52: one TelegramNotifier with its own client (the 25 s long poll needs more than the "market" client's 15 s);
+        // disabled Telegram = not configured (sends nothing, the poll waits).
+        services.AddSingleton(sp =>
+        {
+            var secrets = sp.GetRequiredService<SecretStore>();
+            var config = sp.GetRequiredService<Func<AppConfig>>();
+            var http = new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) }) { Timeout = TimeSpan.FromSeconds(40) };
+            return new TelegramNotifier(http, () => secrets.Get(SecretNames.TelegramToken), TelegramChatId(config),
+                sp.GetRequiredService<BotCommands>(), sp.GetService<ILogger<TelegramNotifier>>());
+        });
+        services.AddSingleton(sp =>
+        {
+            var secrets = sp.GetRequiredService<SecretStore>();
+            var config = sp.GetRequiredService<Func<AppConfig>>();
+            return new EmailNotifier(() => config().Notify.Email, () => secrets.Get(SecretNames.SmtpPassword));
+        });
+        services.AddSingleton(sp => new NotificationHub(new INotifier[] { sp.GetRequiredService<TelegramNotifier>(), sp.GetRequiredService<EmailNotifier>() },
+            sp.GetRequiredService<IClock>(), sp.GetService<ILogger<NotificationHub>>()));
+
+        services.AddSingleton(sp => new SseHub(sp.GetRequiredService<IOptions<HttpJsonOptions>>().Value.SerializerOptions, sp.GetRequiredService<IHostApplicationLifetime>()));
+        services.AddSingleton(sp => new ApiViews(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<MarketDataHub>(),
+            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetRequiredService<IFxRates>()));
+        services.AddSingleton<IAutostartProbe>(_ => new WindowsAutostartProbe());
+        return services;
+    }
+
+    /// <summary>Ruling P52: the configured chat id only while Telegram is enabled; null makes the notifier "not configured".</summary>
+    internal static Func<string?> TelegramChatId(Func<AppConfig> config) => () =>
+    {
+        var t = config().Notify.Telegram;
+        return t.Enabled && !string.IsNullOrWhiteSpace(t.ChatId) ? t.ChatId.Trim() : null;
+    };
+
+    /// <summary>The HTTP JSON conventions: <see cref="ConfigStore.JsonOptions"/> (web defaults, camelCase string enums) without indentation, NaN/±∞ as null.</summary>
+    internal static void ConfigureJson(JsonSerializerOptions o)
+    {
+        var source = ConfigStore.JsonOptions;
+        o.PropertyNamingPolicy = source.PropertyNamingPolicy;
+        o.PropertyNameCaseInsensitive = source.PropertyNameCaseInsensitive;
+        o.NumberHandling = source.NumberHandling;
+        o.WriteIndented = false;
+        foreach (var c in source.Converters) o.Converters.Add(c);
+        o.Converters.Add(new NanAsNullDoubleConverter());
+    }
+
+    /// <summary>Event wiring (journal, alerts, suggestions → SSE and notifications) and every Task 21 route.</summary>
+    public static WebApplication MapBotMercatiApi(this WebApplication app)
+    {
+        var sp = app.Services;
+        var journal = sp.GetRequiredService<Journal>();
+        var sse = sp.GetRequiredService<SseHub>();
+        var repo = sp.GetRequiredService<Repositories>();
+        var state = sp.GetRequiredService<BotState>();
+        var notify = sp.GetRequiredService<NotificationHub>();
+        var stocks = sp.GetRequiredService<StockAdvisor>();
+
+        journal.Written += e =>
+        {
+            sse.Publish("journal", ApiViews.Journal(e));
+            if (e.Kind is "order" or "fill" && ApiViews.ClientOrderIdOf(e) is { } id && repo.Orders.GetByClientId(id) is { } order)
+                sse.Publish("order", ApiViews.Order(order));
+            if (e.Kind == "alert") sse.Publish("alert", ApiViews.JournalAlert(e));
+        };
+        stocks.SuggestionCreated += s =>
+        {
+            sse.Publish("suggestion", ApiViews.Suggestion(s));
+            notify.NotifySuggestion(s);
+        };
+        notify.AttachJournal(journal, () => state.Mode);
+        journal.AttachMarketAlerts(sp.GetRequiredService<MarketDataHub>());
+
+        app.MapGet("/api/stream", (HttpContext ctx) => sse.HandleAsync(ctx));   // a raw RequestDelegate: no filter around the long-lived stream
+
+        var api = app.MapGroup("/api");
+        api.AddEndpointFilter<ApiErrorFilter>();
+        api.MapBotEndpoints();
+        api.MapCryptoEndpoints();
+        api.MapStockEndpoints();
+        api.MapSimEndpoints();
+        api.MapSettingsEndpoints();
+        return app;
+    }
+}
