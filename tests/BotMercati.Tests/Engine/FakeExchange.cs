@@ -46,6 +46,8 @@ public sealed class FakeExchange : ICryptoExchange
     public int? FillsPageSize { get; set; }
     /// <summary>Awaited at the start of <see cref="GetDailyCandlesAsync"/> and <see cref="GetBalancesAsync"/> with the method name (tests of API edits racing a cycle).</summary>
     public Func<string, Task>? BeforeAsync { get; set; }
+    /// <summary>Final review F24: daily candles come back as a <see cref="TruncatedCandles"/> page (the adapter hit its page cap).</summary>
+    public bool TruncateCandles { get; set; }
 
     /// <summary>Time = clock.UtcNow; <paramref name="last"/> defaults to (bid + ask) / 2.</summary>
     public void SetQuote(string symbol, decimal bid, decimal ask, decimal? last = null)
@@ -107,7 +109,10 @@ public sealed class FakeExchange : ICryptoExchange
     {
         if (BeforeAsync is { } before) await before(nameof(GetDailyCandlesAsync));
         return await Run<IReadOnlyList<Candle>>(nameof(GetDailyCandlesAsync), () =>
-            Candles.TryGetValue(symbol, out var list) ? list.Where(c => c.Time >= since).OrderBy(c => c.Time).ToList() : new List<Candle>());
+        {
+            var list = Candles.TryGetValue(symbol, out var l) ? l.Where(c => c.Time >= since).OrderBy(c => c.Time).ToList() : new List<Candle>();
+            return TruncateCandles ? new TruncatedCandles(list) : list;
+        });
     }
 
     public async Task<IReadOnlyDictionary<string, decimal>> GetBalancesAsync(CancellationToken ct)

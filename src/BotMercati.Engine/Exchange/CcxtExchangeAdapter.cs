@@ -122,6 +122,7 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
         var nowMs = _clock.UtcNow.ToUnixTimeMilliseconds();
         var sinceMs = since.ToUnixTimeMilliseconds();
         var byTime = new SortedDictionary<DateTimeOffset, Candle>();
+        var capped = true;
         for (var page = 0; page < MaxCandlePages; page++)
         {
             var from = sinceMs;
@@ -131,15 +132,18 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
             if (candles.Count == 0)
             {
                 var windowEnd = sinceMs + limit * DayMs;
-                if (byTime.Count > 0 || windowEnd > nowMs) break;
+                if (byTime.Count > 0 || windowEnd > nowMs) { capped = false; break; }
                 sinceMs = windowEnd;
                 continue;
             }
             var next = candles.Max(c => c.Time).ToUnixTimeMilliseconds() + DayMs;
-            if (next > nowMs || next <= sinceMs) break;
+            if (next > nowMs || next <= sinceMs) { capped = false; break; }
             sinceMs = next;
         }
-        return byTime.Values.ToList();
+        if (!capped) return byTime.Values.ToList();
+        // final review F24: the page cap cut the history short; the backtest loader turns this into a warning
+        _log?.LogWarning("{Exchange} {Symbol}: storico giornaliero troncato dopo {Pages} pagine", ExchangeId, symbol, MaxCandlePages);
+        return new TruncatedCandles(byTime.Values);
     }
 
     public async Task<IReadOnlyDictionary<string, decimal>> GetBalancesAsync(CancellationToken ct) =>

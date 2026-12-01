@@ -1246,3 +1246,9 @@ Tests: `StockAdvisorTests.ManagedPositionsDown4PctOfTheBudget_Halt_NoBuys_SalesC
 
 ## Final review — execution modal currency and date (M20, done with group C)
 Done: the Eseguito modal (shared with the F21 correction) labels the price `Prezzo (€)` or `Prezzo (USD)` from the symbol (`format.currencyOf`, also used by `format.price`), adds `Data esecuzione` (default today in Rome, or the validity day of an expired order) and sends `executedAt` as 12:00 Rome of that day when it is not today. The CSV hint already says `Prezzo medio` in € (group B).
+
+## Final review — holes in the backtest candle cache (F24)
+Plan: the loader took the cache as complete when its first and last candles were within 4 days of the period's ends.
+Reality: a cache holding 2019–2021 plus the bot's last 400 days passed the check, and the backtest (which counts toward the REALE gate) ran across a multi-year hole; the adapter's page cap cut history silently; the e2e note that such a hole heals itself was wrong.
+Done: the cache also needs no two consecutive candles more than 2 days apart (crypto) or 7 calendar days (stocks: Easter and Christmas pass); a hole falls through to the download (still at most once per source, symbol and UTC day). After the last read every remaining hole is a warning `Mancano candele di {symbol} dal {a} al {b}: risultati non affidabili`. When the ccxt adapter hits `MaxCandlePages` it logs it and returns a `TruncatedCandles` list (it passes through the paper adapter unchanged), which the loader turns into the warning `Storico di {symbol} da {source} incompleto: …`. `docs/verification/e2e-nerv.md` (Punti aperti 1) is corrected.
+Tests: ApiRulingsTests `BacktestOverACacheWithAHole_Downloads_AndWarnsWhenTheHoleStays`, `TruncatedHistory_Warned`, `StockBacktest_AcrossEaster_NoFalseHole`; `CcxtExchangeAdapterTests.DailyCandles_PageCapHit_ReturnedAsTruncated`.

@@ -186,6 +186,8 @@ internal static class EndpointsSim
         ILogger log, SecretStore secrets)
     {
         static readonly TimeSpan Tolerance = TimeSpan.FromDays(4);   // weekends and holidays
+        // final review F24: the widest gap two consecutive cached candles may have (crypto trades every day; stocks: Easter, Christmas)
+        static readonly TimeSpan CryptoMaxGap = TimeSpan.FromDays(2), StockMaxGap = TimeSpan.FromDays(7);
         readonly Dictionary<string, string> _errors = new(StringComparer.Ordinal);
 
         /// <summary>The scrubbed cause of the last failed download for <paramref name="symbol"/>, if any.</summary>
@@ -198,7 +200,7 @@ internal static class EndpointsSim
             if (inst.Market == MarketKind.Stock)
             {
                 var today = MarketCalendar.LocalDate(inst.Venue, now);
-                return await CachedAsync(StockSource, inst.Symbol, fromT, toT, today,
+                return await CachedAsync(StockSource, inst.Symbol, fromT, toT, today, StockMaxGap, warnings,
                     () => stockData.GetDailyAsync(inst.Symbol, from, ct), ct);
             }
 
@@ -206,14 +208,14 @@ internal static class EndpointsSim
             ICryptoExchange ex;
             try { ex = exchangeFor(BotMode.Paper); }
             catch (Exception e) when (e is not OperationCanceledException) { Failed(inst.Symbol, "exchange", e); return []; }
-            var main = await CachedAsync(ex.ExchangeId, inst.Symbol, fromT, toT, utcToday,
+            var main = await CachedAsync(ex.ExchangeId, inst.Symbol, fromT, toT, utcToday, CryptoMaxGap, warnings,
                 () => ex.GetDailyCandlesAsync(inst.Symbol, fromT, ct), ct);
             var first = main.Count > 0 ? main[0].Time : (DateTimeOffset?)null;
             if (first is { } f && f <= fromT.AddDays(7)) return main;
             if (string.Equals(ex.ExchangeId, CoinbaseId, StringComparison.OrdinalIgnoreCase)) return main;
 
             var until = first ?? toT.AddDays(1);
-            var cb = await CachedAsync(CoinbaseId, inst.Symbol, fromT, until.AddDays(-1), utcToday,
+            var cb = await CachedAsync(CoinbaseId, inst.Symbol, fromT, until.AddDays(-1), utcToday, CryptoMaxGap, warnings,
                 () => provider.PublicFor(CoinbaseId).GetDailyCandlesAsync(inst.Symbol, fromT, ct), ct);
             var extra = cb.Where(k => k.Time < until).ToList();
             if (extra.Count == 0) return main;
@@ -222,8 +224,8 @@ internal static class EndpointsSim
             return extra.Concat(main).ToList();
         }
 
-        async Task<IReadOnlyList<Candle>> CachedAsync(string source, string symbol, DateTimeOffset fromT, DateTimeOffset toT, DateOnly today,
-            Func<Task<IReadOnlyList<Candle>>> fetch, CancellationToken ct)
+        async Task<IReadOnlyList<Candle>> CachedAsync(string source, string symbol, DateTimeOffset fromT, DateTimeOffset toT, DateOnly today, TimeSpan maxGap,
+            List<string> warnings, Func<Task<IReadOnlyList<Candle>>> fetch, CancellationToken ct)
         {
             List<Candle> Read() => repo.Candles.Get(source, symbol, fromT, toT)
                 .Where(k => DateOnly.FromDateTime(k.Time.UtcDateTime) < today && k.Open > 0 && k.High > 0 && k.Low > 0 && k.Close > 0)
@@ -231,22 +233,44 @@ internal static class EndpointsSim
 
             var cached = Read();
             var lastExpected = Min(toT, Utc(today).AddDays(-1));
-            var complete = cached.Count > 0 && cached[0].Time <= fromT + Tolerance && cached[^1].Time >= lastExpected - Tolerance;
+            var complete = cached.Count > 0 && cached[0].Time <= fromT + Tolerance && cached[^1].Time >= lastExpected - Tolerance
+                && Holes(cached, maxGap).Count == 0;                                   // final review F24: the inside counts too
             if (complete) return cached;
 
             // fix round 1 (R13): one successful download per source, symbol and UTC day (unless an earlier start is asked)
             var memoKey = $"candles.fetched:{source}:{symbol}";
             var utcDay = DateOnly.FromDateTime(now.UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var start = fromT.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            if (repo.Kv.Get(memoKey)?.Split('|') is [var day, var memoFrom] && day == utcDay && string.CompareOrdinal(memoFrom, start) <= 0) return cached;
+            if (repo.Kv.Get(memoKey)?.Split('|') is [var day, var memoFrom] && day == utcDay && string.CompareOrdinal(memoFrom, start) <= 0)
+                return Warned(cached);
             try
             {
                 var fetched = await fetch();
                 if (fetched.Count > 0) repo.Candles.Upsert(source, symbol, fetched);
                 repo.Kv.Set(memoKey, $"{utcDay}|{start}");
+                if (fetched is TruncatedCandles)
+                    warnings.Add($"Storico di {symbol} da {source} incompleto: l'exchange ha restituito troppe pagine, risultati non affidabili");
             }
             catch (Exception e) when (!(e is OperationCanceledException && ct.IsCancellationRequested)) { Failed(symbol, source, e); }   // keep what the cache has
-            return Read();
+            return Warned(Read());
+
+            // final review F24: every hole left after the download is named
+            List<Candle> Warned(List<Candle> candles)
+            {
+                foreach (var (a, b) in Holes(candles, maxGap))
+                    warnings.Add($"Mancano candele di {symbol} dal {a.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)} al {b.ToString("dd/MM/yyyy", CultureInfo.InvariantCulture)}: risultati non affidabili");
+                return candles;
+            }
+        }
+
+        /// <summary>The missing days between consecutive candles more than <paramref name="maxGap"/> apart (first and last missing day).</summary>
+        static List<(DateOnly From, DateOnly To)> Holes(IReadOnlyList<Candle> candles, TimeSpan maxGap)
+        {
+            var holes = new List<(DateOnly, DateOnly)>();
+            for (var i = 1; i < candles.Count; i++)
+                if (candles[i].Time - candles[i - 1].Time > maxGap)
+                    holes.Add((DateOnly.FromDateTime(candles[i - 1].Time.UtcDateTime).AddDays(1), DateOnly.FromDateTime(candles[i].Time.UtcDateTime).AddDays(-1)));
+            return holes;
         }
 
         void Failed(string symbol, string source, Exception e)

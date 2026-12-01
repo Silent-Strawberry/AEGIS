@@ -318,6 +318,7 @@ The test classes above all exist and pass in the 489-test suite.
 
 1. **Step 6, KO in run 1, fixed.** Commit `ec34078`, test `CcxtExchangeAdapterTests.DailyCandles_WindowStartingBeforeListing_PagesOnToToday`; run 2 is OK.
    - A data folder that already holds such a hole keeps it until a backtest asks for an earlier start, or the next UTC day: the loader's once-per-day download memo (R13) and its check of the cache ends only.
+   - Correction (final review F24): the line above was wrong. The loader checked only the ends of the cache, so such a hole would have stayed for good, also on later days. Since F24 the loader also requires no gap of more than 2 days (crypto) or 7 calendar days (stocks) between cached candles, downloads again on a hole (at most once per UTC day), and the backtest warns `Mancano candele di {symbol} dal … al …: risultati non affidabili` for every hole that remains; a history cut by the adapter's page cap is warned too.
    - No real data folder exists yet, so nothing to repair.
 2. **Step 7 `08-tray.png`.** IN ATTESA (serve l'utente): tray tooltip and open menu.
 3. **Step 7 method.** The brief's `brave --screenshot` command hangs on the app pages (Brave 158, SSE stream). The screenshots were taken through the DevTools protocol instead (DEVIATIONS `Task 29 — screenshots through the DevTools protocol`). Retake Step 7 the same way if needed.

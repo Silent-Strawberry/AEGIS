@@ -4,6 +4,7 @@ using BotMercati.Engine.Bot;
 using BotMercati.Engine.Config;
 using BotMercati.Engine.Data;
 using BotMercati.Engine.Exchange;
+using BotMercati.Tests.Core;
 
 namespace BotMercati.Tests.Engine;
 
@@ -145,6 +146,49 @@ public partial class ApiRulingsTests
         Assert.Contains((await c.Read("/api/hud")).GetProperty("alerts").EnumerateArray(), a => a.GetProperty("id").GetString() == "stocks-halted");
         var j = await Expect(c.Send(Post, "/api/bot/unhalt", new { password = Pw }), 200);
         Assert.False(j.GetProperty("stocksHalted").GetBoolean());
+    }
+
+    // ---- F24: holes in the candle cache ----
+
+    static object Backtest(string symbol, string from, string to) => new { symbols = new[] { symbol }, from, to, strategy = new { kind = "trend" },
+        initialCapitalEur = 10_000, feeRate = 0.0025, slippageRate = 0.001, applyTaxes = false, regime = "amministrato", inSampleFraction = 1.0 };
+    static List<Candle> Daily(DateTimeOffset from, DateTimeOffset to) => SyntheticCandles.FromCloses(Enumerable.Repeat(100m, (int)(to - from).TotalDays + 1), from);
+
+    [Fact] public async Task BacktestOverACacheWithAHole_Downloads_AndWarnsWhenTheHoleStays()
+    {
+        await using var c = await Start();
+        var y2019 = new DateTimeOffset(2019, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var full = Daily(y2019, new DateTimeOffset(2026, 11, 30, 0, 0, 0, TimeSpan.Zero));
+        c.Repo.Candles.Upsert("kraken", "BTC/EUR", full.Where(k => k.Time.Year <= 2021 || k.Time >= new DateTimeOffset(2025, 10, 27, 0, 0, 0, TimeSpan.Zero)));
+        c.Ex.Candles["BTC/EUR"] = full;
+        var calls = 0;
+        c.Ex.BeforeAsync = op => { if (op == nameof(ICryptoExchange.GetDailyCandlesAsync)) calls++; return Task.CompletedTask; };
+        c.Ex.FailNext(nameof(ICryptoExchange.GetDailyCandlesAsync), new ExchangeException("timeout", transient: true));
+        var j = await Expect(c.Send(Post, "/api/sim/backtest", Backtest("BTC/EUR", "2019-01-01", "2026-11-30")), 200);
+        Assert.Equal(1, calls);                                                                              // the hole made the loader download
+        Assert.Contains("Mancano candele di BTC/EUR dal 01/01/2022 al 26/10/2025: risultati non affidabili", j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()));
+        c.Clock.Advance(TimeSpan.FromDays(1));                                                               // the next UTC day: downloaded again, now complete
+        j = await Expect(c.Send(Post, "/api/sim/backtest", Backtest("BTC/EUR", "2019-01-01", "2026-11-30")), 200);
+        Assert.Equal(2, calls);
+        Assert.DoesNotContain(j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()), w => w!.StartsWith("Mancano candele"));
+    }
+    [Fact] public async Task TruncatedHistory_Warned()
+    {
+        await using var c = await Start();
+        c.Ex.TruncateCandles = true;
+        var j = await Expect(c.Send(Post, "/api/sim/backtest", Backtest("BTC/EUR", "2025-10-27", "2026-11-30")), 200);
+        Assert.Contains("Storico di BTC/EUR da kraken incompleto: l'exchange ha restituito troppe pagine, risultati non affidabili",
+            j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()));
+    }
+    [Fact] public async Task StockBacktest_AcrossEaster_NoFalseHole()
+    {
+        await using var c = await Start();
+        var days = new List<DateTimeOffset>();
+        for (var d = new DateTimeOffset(2025, 11, 3, 0, 0, 0, TimeSpan.Zero); d <= new DateTimeOffset(2026, 11, 27, 0, 0, 0, TimeSpan.Zero); d = d.AddDays(1))
+            if (d.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday) && d.Month * 100 + d.Day is not (1225 or 1226 or 101 or 403 or 406)) days.Add(d);
+        c.Stocks.SetDaily("ENI.MI", days.Select(d => new Candle(d, 14m, 14.2m, 13.8m, 14m, 1000m)).ToList());
+        var j = await Expect(c.Send(Post, "/api/sim/backtest", Backtest("ENI.MI", "2025-11-03", "2026-11-27")), 200);
+        Assert.DoesNotContain(j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()), w => w!.StartsWith("Mancano candele"));
     }
 
     // ---- F8: budget and assigned-holding edits are deposits or withdrawals ----

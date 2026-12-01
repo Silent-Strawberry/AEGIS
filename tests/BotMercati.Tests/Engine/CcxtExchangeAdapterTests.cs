@@ -244,6 +244,19 @@ public class CcxtExchangeAdapterTests
     // Task 29 e2e Step 6: ccxt asks Bitvavo for the window [since, since + limit days). A backtest from 01/01/2019 got a short
     // first page (08/03/2019 → 10/12/2022, Bitvavo's history starts later) and paging stopped there: a 3-year hole up to the
     // bot's cached last 400 days. A page that ends before today is not the end of the history.
+    [Fact] public async Task DailyCandles_PageCapHit_ReturnedAsTruncated()                                             // final review F24
+    {
+        List<Cx.OHLCV> Ten(long? since, long? limit)                                            // a stingy exchange: 10 days per page, whatever the limit
+        {
+            var first = (since!.Value + 86_400_000L - 1) / 86_400_000L * 86_400_000L;
+            return Enumerable.Range(0, 10).Select(i => new Cx.OHLCV { timestamp = first + i * 86_400_000L, open = 1, high = 2, low = 0.5, close = 1.5, volume = 10 }).ToList();
+        }
+        var a = new CcxtExchangeAdapter("bitvavo", new ScriptedCcxt { OnOhlcv = Ten }, null, null, Clock);
+        var long_ = await a.GetDailyCandlesAsync("BTC/EUR", Clock.UtcNow.AddDays(-1000), default);
+        Assert.IsType<TruncatedCandles>(long_);
+        Assert.Equal(200, long_.Count);                                                          // 20 pages of 10
+        Assert.IsNotType<TruncatedCandles>(await a.GetDailyCandlesAsync("BTC/EUR", Clock.UtcNow.AddDays(-30), default));
+    }
     [Fact] public async Task DailyCandles_WindowStartingBeforeListing_PagesOnToToday()
     {
         var listing = new DateTimeOffset(2019, 3, 8, 0, 0, 0, TimeSpan.Zero);

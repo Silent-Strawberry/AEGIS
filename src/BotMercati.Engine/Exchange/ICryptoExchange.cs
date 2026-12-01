@@ -42,6 +42,12 @@ public sealed record ExchangeCredentials(string ApiKey, string Secret, string? P
     public override string ToString() => "ExchangeCredentials(****)";
 }
 
+/// <summary>
+/// Final review F24: daily candles an adapter returned after hitting its page cap (the history is cut short). It passes through the
+/// paper adapter unchanged, so the backtest loader can warn.
+/// </summary>
+public sealed class TruncatedCandles(IEnumerable<Candle> candles) : List<Candle>(candles);
+
 public sealed class ExchangeException : Exception
 {
     public ExchangeException(string message, bool transient, Exception? inner = null) : base(message, inner) { Transient = transient; }
