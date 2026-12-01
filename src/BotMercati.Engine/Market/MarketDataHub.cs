@@ -65,6 +65,20 @@ public sealed class MarketDataHub
         Deliver([(symbol, point, alert)]);
     }
 
+    /// <summary>
+    /// Final review F26: silently forgets the <paramref name="market"/> entries not in <paramref name="tracked"/> (a symbol removed from
+    /// the watchlist, a closed position): no alert and no event, so it never turns stale. Stock symbols match case-insensitively.
+    /// </summary>
+    public void Retain(MarketKind market, IReadOnlyCollection<string> tracked)
+    {
+        lock (_gate)
+        {
+            var keep = new HashSet<string>(tracked, market == MarketKind.Stock ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            foreach (var symbol in _entries.Where(kv => kv.Value.Market == market && !keep.Contains(kv.Key)).Select(kv => kv.Key).ToList())
+                _entries.Remove(symbol);
+        }
+    }
+
     public void EvaluateStaleness()
     {
         var raised = new List<(string Symbol, DataPoint<Quote> Point, MarketAlert? Alert)>();

@@ -9,10 +9,26 @@ using Microsoft.Extensions.Logging;
 
 namespace BotMercati.Engine.Notify;
 
-/// <summary>Routes journal alerts, suggestions and live fills to every channel; identical texts are sent at most once per 10 minutes.</summary>
+/// <summary>
+/// Routes journal alerts, suggestions and live fills to every channel; identical texts are sent at most once per 10 minutes.
+/// Final review F25: a channel that fails gets the text again later (30 s, doubling up to 15 min, for at most 24 h); only that
+/// channel is retried.
+/// </summary>
 public sealed class NotificationHub
 {
     static readonly TimeSpan DedupeWindow = TimeSpan.FromMinutes(10);
+    static readonly TimeSpan FirstBackoff = TimeSpan.FromSeconds(30), MaxBackoff = TimeSpan.FromMinutes(15), GiveUpAfter = TimeSpan.FromHours(24);
+    static readonly TimeSpan RetryPoll = TimeSpan.FromSeconds(5);
+
+    sealed class Retry
+    {
+        public required string Text;
+        public IReadOnlyList<(string Label, string Data)>? Buttons;
+        public required INotifier Channel;
+        public int Failures;
+        public DateTimeOffset FirstAt, NextAt;
+    }
+    readonly List<Retry> _retries = new();
 
     readonly IReadOnlyList<INotifier> _notifiers;
     readonly IClock _clock;
@@ -36,8 +52,49 @@ public sealed class NotificationHub
         }
         // All channels at once, each bounded: a stalled channel never blocks the others or the queue.
         var results = await Task.WhenAll(_notifiers.Select(n => TrySendAsync(n, text, buttons, ct))).ConfigureAwait(false);
-        if (results.Length == 0 || results.Any(r => r))
-            lock (_gate) _sent[text] = _clock.UtcNow;                   // a text no channel delivered is not suppressed
+        lock (_gate)
+        {
+            var now = _clock.UtcNow;
+            if (results.Length == 0 || results.Any(r => r)) _sent[text] = now;   // a text no channel delivered is not suppressed
+            for (var i = 0; i < _notifiers.Count; i++)
+            {
+                var n = _notifiers[i];
+                if (results[i]) _retries.RemoveAll(r => ReferenceEquals(r.Channel, n) && r.Text == text);   // delivered now: an older failure is done
+                else if (!_retries.Any(r => ReferenceEquals(r.Channel, n) && r.Text == text))
+                    _retries.Add(new Retry { Text = text, Buttons = buttons, Channel = n, Failures = 1, FirstAt = now, NextAt = now + FirstBackoff });
+            }
+        }
+    }
+
+    /// <summary>Texts waiting to be sent again to a channel that failed.</summary>
+    public int PendingRetries { get { lock (_gate) return _retries.Count; } }
+
+    /// <summary>Final review F25: sends again the failed texts whose backoff has passed, each to the channel that failed only.</summary>
+    public async Task RetryDueAsync(CancellationToken ct)
+    {
+        List<Retry> due;
+        lock (_gate)
+        {
+            var now = _clock.UtcNow;
+            foreach (var old in _retries.Where(r => now - r.FirstAt > GiveUpAfter).ToList())
+            {
+                _retries.Remove(old);
+                _log?.LogWarning("Notifica abbandonata dopo 24 ore di tentativi ({Channel}): {Text}", old.Channel.GetType().Name, old.Text);
+            }
+            due = _retries.Where(r => r.NextAt <= now).ToList();
+        }
+        foreach (var r in due)
+        {
+            var ok = await TrySendAsync(r.Channel, r.Text, r.Buttons, ct).ConfigureAwait(false);
+            lock (_gate)
+            {
+                var now = _clock.UtcNow;
+                if (ok) { _retries.Remove(r); _sent[r.Text] = now; continue; }
+                r.Failures++;
+                var backoff = TimeSpan.FromTicks(FirstBackoff.Ticks * (1L << Math.Min(r.Failures - 1, 10)));
+                r.NextAt = now + (backoff < MaxBackoff ? backoff : MaxBackoff);
+            }
+        }
     }
 
     async Task<bool> TrySendAsync(INotifier n, string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
@@ -53,8 +110,20 @@ public sealed class NotificationHub
     {
         try
         {
-            await foreach (var (text, buttons) in _queue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
-                await NotifyAsync(text, buttons, ct).ConfigureAwait(false);
+            while (!ct.IsCancellationRequested)
+            {
+                using (var tick = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    tick.CancelAfter(RetryPoll);                                     // the retries are checked every few seconds
+                    try
+                    {
+                        if (await _queue.Reader.WaitToReadAsync(tick.Token).ConfigureAwait(false))
+                            while (_queue.Reader.TryRead(out var item)) await NotifyAsync(item.Text, item.Buttons, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                }
+                await RetryDueAsync(ct).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) { }
     }

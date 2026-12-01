@@ -67,6 +67,38 @@ public class NotificationHubTests
         var flaky = new FlakyNotifier(); var hub2 = new NotificationHub([flaky], clock);
         await hub2.NotifyAsync("x", null, default); await hub2.NotifyAsync("x", null, default); await hub2.NotifyAsync("x", null, default);
         Assert.Equal(new[] { "x", "x" }, flaky.Texts);                 // first failed (not suppressed), second delivered, third suppressed
+        // final review F25 (pinned test extended): the delivered text is not retried; the stalled channel's copy is
+        clock.Advance(TimeSpan.FromSeconds(30)); await hub2.RetryDueAsync(default);
+        Assert.Equal(new[] { "x", "x" }, flaky.Texts);
+        Assert.Equal(1, hub.PendingRetries);
+    }
+    [Fact] public async Task FailedTwiceThenDelivered_OnceAfterTheBackoff()                       // final review F25
+    {
+        var clock = new FakeClock(T0); var n = new CountingNotifier(failures: 3);
+        var hub = new NotificationHub([n], clock);
+        await hub.NotifyAsync("Bot riavviato alle 10:00", null, default);                            // attempt 1 fails
+        clock.Advance(TimeSpan.FromSeconds(29)); await hub.RetryDueAsync(default);
+        Assert.Equal(1, n.Attempts);                                                                 // not due before 30 s
+        clock.Advance(TimeSpan.FromSeconds(1)); await hub.RetryDueAsync(default);                    // attempt 2 fails: next in 60 s
+        clock.Advance(TimeSpan.FromSeconds(59)); await hub.RetryDueAsync(default);
+        Assert.Equal(2, n.Attempts);
+        clock.Advance(TimeSpan.FromSeconds(1)); await hub.RetryDueAsync(default);                    // attempt 3 fails: next in 120 s
+        clock.Advance(TimeSpan.FromSeconds(120)); await hub.RetryDueAsync(default);                  // attempt 4 delivered
+        clock.Advance(TimeSpan.FromMinutes(20)); await hub.RetryDueAsync(default);
+        Assert.Equal((4, 1), (n.Attempts, n.Delivered.Count));
+        Assert.Equal(0, hub.PendingRetries);
+    }
+    [Fact] public async Task TwoChannels_OnlyTheFailedOneIsRetried_GivesUpAfter24Hours()          // final review F25
+    {
+        var clock = new FakeClock(T0); var good = new ListNotifier(); var bad = new CountingNotifier(failures: int.MaxValue);
+        var hub = new NotificationHub([good, bad], clock);
+        await hub.NotifyAsync("Blocco di rischio", null, default);
+        await hub.NotifyAsync("Blocco di rischio", null, default);                                   // the 10-minute dedupe still holds
+        for (var i = 0; i < 5; i++) { clock.Advance(TimeSpan.FromMinutes(16)); await hub.RetryDueAsync(default); }
+        Assert.Equal(new[] { "Blocco di rischio" }, good.Texts);
+        Assert.Equal(6, bad.Attempts);
+        clock.Advance(TimeSpan.FromHours(24)); await hub.RetryDueAsync(default);
+        Assert.Equal(0, hub.PendingRetries);
     }
     [Fact] public async Task Email_StalledServer_FailsWithinTimeout_Scrubbed()
     {
@@ -82,6 +114,12 @@ public class NotificationHubTests
         public List<string> Texts { get; } = new(); int _n;
         public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
         { Texts.Add(text); return ++_n == 1 ? throw new IOException("giù") : Task.CompletedTask; }
+    }
+    sealed class CountingNotifier(int failures) : INotifier
+    {
+        public int Attempts; public List<string> Delivered { get; } = new();
+        public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
+        { if (++Attempts <= failures) throw new IOException("rete giù"); Delivered.Add(text); return Task.CompletedTask; }
     }
     sealed class ThrowingNotifier : INotifier
     { public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct) => throw new IOException("giù"); }

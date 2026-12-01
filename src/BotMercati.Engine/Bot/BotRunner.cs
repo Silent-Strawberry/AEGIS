@@ -72,8 +72,26 @@ public sealed class MarketRefresher
         await SourceAsync("dell'indice Fear & Greed", () => FearGreedAsync(ct), ct).ConfigureAwait(false);
         await SourceAsync("dei cambi BCE", () => EcbAsync(ct), ct).ConfigureAwait(false);
         await SourceAsync("delle candele giornaliere crypto", () => CryptoCandlesAsync(cfg, ct), ct).ConfigureAwait(false);
-        await SourceAsync("dello stato dei dati", () => { _hub.EvaluateStaleness(); return Task.FromResult(true); }, ct).ConfigureAwait(false);
+        await SourceAsync("dello stato dei dati", () =>
+        {
+            // final review F26: what is no longer refreshed is forgotten first, so it never raises a false "Dati non aggiornati"
+            _hub.Retain(MarketKind.Crypto, TrackedCrypto(cfg));
+            _hub.Retain(MarketKind.Stock, TrackedStocks(cfg));
+            _hub.EvaluateStaleness();
+            return Task.FromResult(true);
+        }, ct).ConfigureAwait(false);
     }
+
+    /// <summary>The CryptoBot's symbols: the watchlist and the current account's positions, plus the live positions while F12's live sync runs.</summary>
+    List<string> TrackedCrypto(AppConfig cfg)
+    {
+        var positions = _repo?.Positions.All(_state.IsPaper).Select(p => p.Symbol) ?? [];
+        var live = _repo is not null && _state.IsPaper ? _repo.Positions.All(false).Select(p => p.Symbol) : [];
+        return cfg.Crypto.Watchlist.Concat(positions).Concat(live).Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    List<string> TrackedStocks(AppConfig cfg) => cfg.Stocks.Watchlist.Concat(_repo?.StockPositions.All().Select(p => p.Symbol) ?? [])
+        .Select(s => s.Trim()).Where(s => s.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
     /// <summary>A source returns whether it did any work: a source with nothing due neither ends nor extends a failure streak.</summary>
     async Task SourceAsync(string label, Func<Task<bool>> run, CancellationToken ct)
@@ -347,6 +365,14 @@ public sealed class BotRunner : BackgroundService
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        // final review F25: what is still queued (an alert, a REALE fill) goes out before the engine stops, for at most 5 s
+        using (var flush = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            flush.CancelAfter(TimeSpan.FromSeconds(5));
+            try { await _d.Notify.FlushAsync(flush.Token).ConfigureAwait(false); await _d.Notify.RetryDueAsync(flush.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            catch (Exception e) { _log.LogWarning(e, "Notifiche in coda non inviate all'arresto"); }
+        }
         if (_claimed && ExecuteTask is { IsCompleted: true, IsFaulted: false }) MarkCleanShutdown();
     }
 

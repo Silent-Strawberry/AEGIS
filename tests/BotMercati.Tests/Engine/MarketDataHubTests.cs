@@ -10,6 +10,20 @@ namespace BotMercati.Tests.Engine;
 public class MarketDataHubTests
 {
     static DateTimeOffset T(string s) => DateTimeOffset.Parse(s, CultureInfo.InvariantCulture);
+    [Fact] public void Retain_ForgetsUntrackedSymbolsSilently_TrackedOnesStillAlert()                       // final review F26
+    {
+        var clock = new FakeClock(T("2026-12-01T09:00:00Z"));
+        var hub = new MarketDataHub(clock); var alerts = new List<MarketAlert>(); hub.Alert += alerts.Add;
+        var changes = 0; hub.QuoteChanged += (_, _) => changes++;
+        foreach (var s in new[] { "BTC/EUR", "SOL/EUR" }) hub.UpdateQuote(MarketKind.Crypto, s, new Quote(s, 99m, 101m, 100m, clock.UtcNow), null);
+        hub.UpdateQuote(MarketKind.Stock, "ENI.MI", new Quote("ENI.MI", 14m, 14m, 14m, clock.UtcNow), null);
+        var before = changes;
+        hub.Retain(MarketKind.Crypto, ["BTC/EUR"]);                                                           // SOL/EUR left the watchlist
+        Assert.Equal(before, changes);                                                                        // no event, no alert
+        Assert.Equal(new[] { "BTC/EUR", "ENI.MI" }, hub.Symbols.Order());                                      // the other market is untouched
+        clock.Advance(TimeSpan.FromSeconds(121)); hub.EvaluateStaleness();
+        Assert.Equal("BTC/EUR", Assert.Single(alerts).Symbol);                                               // only the tracked one alerts
+    }
     [Fact] public async Task Yahoo429_ReturnsStaleNotThrow()
     {
         var clock = new FakeClock(T("2026-11-27T14:00:00Z"));                                    // 15:00 in Rome: continuous trading

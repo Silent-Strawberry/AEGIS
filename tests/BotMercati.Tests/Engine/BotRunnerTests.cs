@@ -230,6 +230,19 @@ public class BotRunnerTests
         Assert.Equal(new[] { "quotazioni", "crypto", "azioni", "attività giornaliere", "Telegram", "notifiche" }.Select(n => $"Errore nel ciclo {n}: x").Order(),
             f.Repo.Journal.Query(kind: "alert").Select(a => a.Message).Order());
     }
+    [Fact] public async Task MarketRefresher_SymbolDroppedFromTheWatchlist_NoFalseStaleAlert()             // final review F26
+    {
+        using var f = new EngineFixture(T0);
+        f.Config.Crypto.Watchlist = ["BTC/EUR", "ETH/EUR"]; f.Config.Stocks.Watchlist = [];
+        f.Quote("BTC/EUR", 100m); f.Quote("ETH/EUR", 50m);
+        var r = new MarketRefresher(_ => f.Ex, f.State, f.StockData, _ => Task.FromResult<FearGreedReading?>(null), _ => Task.FromResult(true),
+            f.Hub, () => f.Config, f.Clock, f.Repo, null, f.Journal);
+        await r.RefreshAsync(default);
+        f.Config.Crypto.Watchlist = ["BTC/EUR"];                                                              // ETH/EUR removed
+        for (var i = 0; i < 8; i++) { f.Clock.Advance(TimeSpan.FromSeconds(20)); f.Quote("BTC/EUR", 100m); await r.RefreshAsync(default); }
+        Assert.DoesNotContain(f.Repo.Journal.Query(kind: "alert"), a => a.Message.Contains("ETH/EUR"));
+        Assert.DoesNotContain("ETH/EUR", f.Hub.Symbols);
+    }
     [Fact] public async Task MarketRefresher_FailingSource_OneAlertPerStreak_QuotesLoopKeepsCadence()      // fix round 1 (2d)
     {
         using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 15, 40, 0, TimeSpan.Zero));        // 16:40 Rome: the ECB refresh is due
@@ -442,6 +455,19 @@ public class BotRunnerTests
         var last = f.Repo.Journal.Query(kind: "restart")[0];
         Assert.Equal(("Motore arrestato regolarmente", "{\"clean\":true}"), (last.Message, last.DataJson));
         Assert.Contains("Bot avviato alle 10:00", rig.Sent.Texts);                                         // the hub ran inside the runner
+    }
+    [Fact] public async Task GracefulStop_FlushesTheQueuedNotifications()                              // final review F25
+    {
+        using var f = new EngineFixture(T0);
+        var rig = Make(f);
+        await rig.Runner.StartAsync(default);
+        await Until(() => rig.Sent.Texts.Contains("Bot avviato alle 10:00"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var stop = rig.Runner.StopAsync(timeout.Token);
+        rig.Hub.Enqueue("Blocco di rischio: drawdown");                                                    // queued while the loops end
+        await stop;
+        Assert.Contains("Blocco di rischio: drawdown", rig.Sent.Texts);
+        Assert.Equal("1", f.Repo.Kv.Get("clean_shutdown"));
     }
     [Fact] public async Task MarketRefresher_MissingStockFetchedOutsideSession_PositionsFed_ErrorText()   // ruling P59, carry-over 4
     {
