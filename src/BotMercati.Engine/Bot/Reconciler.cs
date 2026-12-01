@@ -29,6 +29,16 @@ internal static class CryptoAccount
         : string.Equals(f.FeeCurrency, BaseOf(f.Symbol), StringComparison.OrdinalIgnoreCase) ? f.Fee * f.Price
         : 0m;
 
+    static bool FeeInBase(Fill f) => string.Equals(f.FeeCurrency, BaseOf(f.Symbol), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Coins a fill adds: a buy whose fee is charged in the base asset credits quantity − fee (fix round 1, B2).</summary>
+    public static decimal BoughtQuantity(Fill f) => f.Side == OrderSide.Buy && FeeInBase(f) ? f.Quantity - f.Fee : f.Quantity;
+
+    /// <summary>Cash a fill moves: a buy fee paid in coins is not paid in cash (it is already out of <see cref="BoughtQuantity"/>).</summary>
+    public static decimal CashDelta(Fill f) => f.Side == OrderSide.Sell
+        ? f.Quantity * f.Price - FeeEur(f)
+        : -(f.Quantity * f.Price + (FeeInBase(f) ? 0m : FeeEur(f)));
+
     public static DateTimeOffset? PaperResetAt(KvRepository kv) =>
         DateTimeOffset.TryParse(kv.Get("paper.reset_at"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var t) ? t : null;
 
@@ -44,6 +54,8 @@ public sealed class Reconciler
 {
     static readonly TimeSpan Grace = TimeSpan.FromSeconds(60);       // lets the exchange list an order that was just placed
     const int MaxFillPages = 20;
+    const int IncompleteLookupRows = 50;
+    static readonly TimeSpan IncompleteLookback = TimeSpan.FromDays(7);
     const string FillTimeRejection = "saldo insufficiente al momento dell'esecuzione";
 
     readonly Func<BotMode, ICryptoExchange> _exchangeFor;
@@ -124,7 +136,14 @@ public sealed class Reconciler
 
         // 1. fills, oldest first; pages while a page brings fills not stored yet (the ccxt adapter does not paginate)
         var open = _repo.Orders.GetOpen(isPaper);
-        var since = (_repo.Fills.LatestTime(isPaper) ?? (open.Count > 0 ? open.Min(o => o.CreatedAt) : now)) - TimeSpan.FromMinutes(1);
+        var frontier = _repo.Fills.LatestTime(isPaper);
+        var since = (frontier ?? (open.Count > 0 ? open.Min(o => o.CreatedAt) : now)) - TimeSpan.FromMinutes(1);
+        // fix round 1 (B1): an order that was already terminal when placed (instant fill) may have fills older than that
+        var incomplete = _repo.Orders.GetClosed(isPaper, IncompleteLookupRows)
+            .Where(o => o.State is OrderState.Filled or OrderState.PartiallyFilled or OrderState.Cancelled
+                        && o.FilledQuantity < o.Request.Quantity && o.CreatedAt >= now - IncompleteLookback)
+            .Select(o => o.CreatedAt - TimeSpan.FromMinutes(1)).DefaultIfEmpty(since).Min();
+        if (incomplete < since) since = incomplete;
         if (isPaper && CryptoAccount.PaperResetAt(_repo.Kv) is { } reset && reset > since) since = reset;
         var applied = 0;
         for (var page = 0; page < MaxFillPages; page++)
@@ -134,7 +153,9 @@ public sealed class Reconciler
             var unseen = fills.Any(f => !_repo.Fills.Exists(f, isPaper));
             foreach (var f in fills) if (ApplyFill(f, isPaper)) applied++;
             var next = fills[^1].Time.AddMilliseconds(1);
-            if (!unseen || next <= since) break;
+            // a page of known fills ends the sync only once it reaches the newest stored fill (since may start further back)
+            var reachedFrontier = frontier is null || fills[^1].Time >= frontier;
+            if ((!unseen && reachedFrontier) || next <= since) break;
             since = next;
         }
 
@@ -147,7 +168,7 @@ public sealed class Reconciler
         foreach (var o in candidates)
         {
             var id = o.Request.ClientOrderId;
-            if (listed.TryGetValue(id, out var ack)) { if (CopyState(o, ack, now)) updated++; continue; }
+            if (listed.TryGetValue(id, out var ack)) { FillGapAlert(o, ack); if (CopyState(o, ack, now)) updated++; continue; }
             OrderAck? found;
             try { found = await ex.FindOrderAsync(id, o.Request.Symbol, ct).ConfigureAwait(false); }
             catch (ExchangeException e)
@@ -171,9 +192,20 @@ public sealed class Reconciler
             if (found.State == OrderState.Rejected && found.Error == FillTimeRejection)
                 _journal.Write("decision", $"Ordine {o.Request.Purpose} su {o.Request.Symbol} non eseguito dalla simulazione: {FillTimeRejection}",
                     MarketKind.Crypto, o.Request.Symbol, new { clientOrderId = id, isPaper });
+            FillGapAlert(o, found);
             if (CopyState(o, found, now)) updated++;
         }
         return (applied, cancelled, updated);
+    }
+
+    // fix round 1 (B1): the exchange reports more executed quantity than the fills applied; once per order
+    void FillGapAlert(OrderRecord o, OrderAck ack)
+    {
+        var id = o.Request.ClientOrderId;
+        if (ack.FilledQuantity <= o.FilledQuantity || _repo.Kv.Get($"alert.fillgap:{id}") is not null) return;
+        _repo.Kv.Set($"alert.fillgap:{id}", _clock.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        _journal.Write("alert", $"L'exchange riporta {BotText.Num(ack.FilledQuantity)} eseguiti per l'ordine {id} su {o.Request.Symbol}, il bot ne ha registrati {BotText.Num(o.FilledQuantity)}: le esecuzioni mancanti verranno importate appena disponibili",
+            MarketKind.Crypto, o.Request.Symbol, new { clientOrderId = id, exchangeFilled = ack.FilledQuantity, applied = o.FilledQuantity });
     }
 
     // Ruling P35: only the exchange's state is copied; FilledQuantity comes from fills alone.
@@ -243,18 +275,20 @@ public sealed class Reconciler
         var pos = _repo.Positions.Get(f.Symbol, isPaper);
         if (f.Side == OrderSide.Buy)
         {
+            var bought = CryptoAccount.BoughtQuantity(f);                     // a fee charged in coins is not held (B2)
+            if (bought <= 0) return;
             if (pos is null)
             {
                 var meta = _repo.Kv.GetJson<OrderMeta>($"order.meta:{f.ClientOrderId}");
-                pos = new PositionState(f.Symbol, f.Quantity, f.Price, f.Price, meta?.StopDistance ?? 0m, 0, meta?.StrategyId ?? DefaultStrategy(order.Request.Purpose), true);
+                pos = new PositionState(f.Symbol, bought, f.Price, f.Price, meta?.StopDistance ?? 0m, 0, meta?.StrategyId ?? DefaultStrategy(order.Request.Purpose), true);
             }
             else
             {
-                var q = pos.Quantity + f.Quantity;
+                var q = pos.Quantity + bought;
                 pos = pos with
                 {
                     Quantity = q,
-                    AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + f.Quantity * f.Price) / q,
+                    AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + bought * f.Price) / q,
                     HighestPriceSinceEntry = Math.Max(pos.HighestPriceSinceEntry, f.Price),
                 };
             }
@@ -280,8 +314,9 @@ public sealed class Reconciler
         _ => "manual",
     };
 
-    // Per-symbol cost ledger replaying the stored fills (never cached: settings changes apply at once). Crypto buys enter
-    // at qty × price because crypto fees are not deductible; live ledgers start with the assigned holdings.
+    // Per-symbol cost ledger replaying the stored fills (never cached: settings changes apply at once). Buys enter with the
+    // coins received at received × price, plus the fee only where fees are deductible (never for crypto); live ledgers
+    // start with the assigned holdings.
     ICostLedger CostLedger(string symbol, bool isPaper, AppConfig cfg)
     {
         var ledger = CostLedgerFactory.Create(CostLedgerFactory.MethodFor(cfg.Tax.CryptoRegime, TaxCategory.Crypto));
@@ -291,7 +326,13 @@ public sealed class Reconciler
                     ledger.Buy(DateTimeOffset.MinValue, h.Quantity, h.Quantity * Math.Max(0m, h.UnitCostEur));
         foreach (var sf in _repo.Fills.Since(CryptoAccount.FillsFrom(_repo.Kv, isPaper), isPaper, symbol))
         {
-            if (sf.Side == OrderSide.Buy) { ledger.Buy(sf.Time, sf.Quantity, sf.Quantity * sf.Price); continue; }
+            if (sf.Side == OrderSide.Buy)
+            {
+                var bought = CryptoAccount.BoughtQuantity(sf);
+                if (bought > 0)
+                    ledger.Buy(sf.Time, bought, bought * sf.Price + (TaxRates.FeesDeductible(TaxCategory.Crypto) ? CryptoAccount.FeeEur(sf) : 0m));
+                continue;
+            }
             var sold = Math.Min(sf.Quantity, ledger.Quantity);
             if (sold > 0) ledger.Sell(sf.Time, sold);
         }

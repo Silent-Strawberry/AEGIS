@@ -368,4 +368,54 @@ Done: `CcxtMapping.ClientIdOf(Cx.Trade)` reads `info.algoClOrdId`, and `GetFills
 ## Task 17 — cases the brief leaves open
 Plan: no rule for a failed server-time call, unconfirmed cancels, unexpected placement exceptions, buys other than Entry/Pac, a failed book read, or the BotState member kind.
 Reality: each needs a safe default.
-Done: (1) a failed `GetServerTimeMsAsync` keeps the last measured skew (0 before the first). (2) A row becomes Cancelled only when the exchange confirms the cancel; `StopAsync` counts only confirmed ones, and while the bot is stopped each cycle retries cancelling open Entry/TakeProfit/Rebalance/Pac rows (e.g. an "esito incerto" order the Reconciler later finds open). A sell is not sent unless the symbol's emergency stop cancel is confirmed. (3) An `ArgumentException` from a place call (price guard) is stored Rejected; any other exception is stored Pending "esito incerto: …" for the Reconciler. (4) Every buy writes `order.meta:{id}` (Rebalance too); a buy without meta opens a position owned by "pac", "rebalance" or "manual" by purpose. (5) `BotState` members are auto-properties rather than fields (same use, JSON-serializable). (6) A depth read failure on a non-protective order refuses it once ("profondità del book non disponibile").
+Done: (1) a failed `GetServerTimeMsAsync` keeps the last measured skew; before the first read the skew is unknown (see "unknown clock skew (fix round 1 ruling)"). (2) A row becomes Cancelled only when the exchange confirms the cancel; `StopAsync` counts only confirmed ones, and while the bot is stopped each cycle retries cancelling open Entry/TakeProfit/Rebalance/Pac rows (e.g. an "esito incerto" order the Reconciler later finds open), journaling each late confirmation (fix round 1, A5). A sell is not sent unless the symbol's emergency stop cancel is confirmed (it is postponed, fix round 1, A4). (3) An `ArgumentException` from a place call (price guard) is stored Rejected; any other exception is stored Pending "esito incerto: …" for the Reconciler. (4) Every buy writes `order.meta:{id}` (Rebalance too); a buy without meta opens a position owned by "pac", "rebalance" or "manual" by purpose. (5) `BotState` members are auto-properties rather than fields (same use, JSON-serializable). (6) A depth read failure on a non-protective order postpones it like the other technical failures (fix round 1, A4): "profondità del book non disponibile", journaled once per symbol and day.
+
+## Task 17 — STOP never leaves a live position without its emergency stop (fix round 1, A1)
+Plan: the emergency-stop routine ran only while Running and re-checked Running between cancelling the old stop and placing the new one.
+Reality: `StopAsync` clears Running at once, outside the cycle gate, so a STOP landing during a replacement left the position with no stop at all.
+Done: the routine runs on every live cycle that passed the Running gate, and the replacement is placed even if STOP arrived meanwhile (replacing is part of keeping it). The next cycle still returns early, so nothing new is placed after STOP. Test `StopDuringStopReplacement_PositionKeepsAnEmergencyStop`.
+
+## Task 17 — protective rows never use up MaxOrdersPerDay; rejected stops retried on a real change only (fix round 1 ruling, A2)
+Plan: `RiskContext.OrdersToday` counted every order created since Rome midnight; a rejected emergency stop was retried as soon as quantity or stop differed at all.
+Reality: emergency-stop churn (one row per replacement) could starve take-profits and entries; a 0,01 move retried a persistently rejected stop.
+Done: `OrderRepository.CountCreatedSince(since, isPaper, nonProtectiveOnly = false)` gains an optional filter; TryPlace passes `nonProtectiveOnly: true`, so StopExit and EmergencyStop rows do not count. A rejected stop is retried only when the keep rule would replace it (quantity changed, or stop ≥ 1 % above the last attempt) or after 15 minutes. Tests `TakeProfit_NotStarvedByEmergencyStopRows`, `RejectedEmergencyStop_RetriedAtMostEvery15Minutes`.
+
+## Task 17 — the emergency stop obeys clock skew, stale data and invalid quotes (fix round 1, A3 + A6c)
+Plan: the emergency stop was placed without `RiskManager.Check`.
+Reality: the contract lets protective orders skip every limit except stale data, clock skew and (C04) an invalid quote.
+Done: the replacement request is built (id picked first) and checked with the symbol's quote and skew before the old stop is cancelled; a refusal keeps the existing stop and journals one `decision` per (symbol, reason category, Rome day). Risk refusals for clock skew or stale data dedupe by category (no measured numbers in the key) and postpone the order like stale data; a measured skew above `MaxClockSkewMs` raises one `alert` per episode (kv `alert.skew:{acct}`). Test `ClockSkew_KeepsTheEmergencyStop_JournalsOnce`.
+
+## Task 17 — unknown clock skew (fix round 1 ruling, A3)
+Plan: a failed server-time read kept the last skew, 0 before the first measurement.
+Reality: in REALE an unverified clock must not be assumed correct.
+Done: until the first successful server-time read in live mode the skew is unknown: non-protective orders are refused with one "orologio non verificato" `decision` per symbol and day and postponed (the daily signal is not used up); protective orders, emergency stops included, go through with skew 0 because the exchange itself rejects bad timestamps. Paper mode keeps 0. Test `UnknownSkew_RefusesEntry_StillPlacesEmergencyStop`.
+
+## Task 17 — technical failures postpone the signal (fix round 1 ruling, A4)
+Plan: a missing market-rules read or an unconfirmed emergency-stop cancel before a sell returned silently, and the eval marker was written anyway.
+Reality: that used up a one-shot daily signal (for example the P03 half sale) for the whole day.
+Done: these cases, plus a failed book-depth read and the clock refusals above, journal one `decision` per (symbol, reason, Rome day) and return "postponed": when the postponed signal is the daily one, the eval marker is not written and the decision runs again next cycle. The daily decision itself is journaled once per candle (kv `eval.logged:{acct}:{symbol}`). Test `MarketRulesFailure_PostponesTheSignal`.
+
+## Task 17 — STOP journals late cancels (fix round 1, A5)
+Plan: the stopped-cycle sweep cancelled leftover orders silently; the STOP message did not mention unconfirmed cancels.
+Reality: spec 9.7 journals every order action.
+Done: each cancel the sweep confirms journals `stop` "STOP: annullato l'ordine {id} ({purpose}) confermato in ritardo"; the STOP message ends with "; annullamenti non confermati: {n}, ritentati a ogni ciclo" when some were not confirmed. Test `StopSweep_JournalsTheLateConfirmedCancel`.
+
+## Task 17 — safety minors (fix round 1 ruling, A6)
+Plan: (a) the cycle continued after a sync even if the mode had changed; (b) a below-minimum emergency stop was cancelled silently; (c) skew refusals deduped on a text containing the measured milliseconds; (d) every fresh price raised HighestPriceSinceEntry; (e) the invalid-quote alert mentioned emergency stops in SIMULAZIONE too.
+Reality: each could run unreconciled, hide a missing protection, flood the journal, drag stops up on a bad tick, or mislead in paper mode.
+Done: (a) after the sync the cycle returns when `Reconciled` is false; (b) one `decision` "Stop di emergenza non piazzabile: quantità sotto il minimo dell'exchange" per symbol and day (only when some quantity is left to protect); (c) category dedupe plus one skew alert per episode (above); (d) no ratchet while an anomaly pause is active (test `AnomalyPause_DoesNotRatchetTheHighestPrice`); (e) the paper alert reads "Quotazione non valida per {symbol} (…): nessun ordine finché non torna valida".
+
+## Task 17 — fills of orders already terminal when placed (fix round 1 ruling, B1)
+Plan: `since = (Fills.LatestTime ?? oldest open CreatedAt ?? now) − 1 min`.
+Reality: on the first live trade a marketable limit that fills instantly is stored Filled with FilledQuantity 0 and its fill is older than `since`, so it was never imported.
+Done: `since` is also floored at `CreatedAt − 1 min` of the account's recent closed orders (last 50 rows, created in the last 7 days) that are Filled, PartiallyFilled or Cancelled with FilledQuantity < quantity. Because `since` may now start before the newest stored fill, a page of already-stored fills ends the paging only once it reaches that newest fill. Step 2 journals one `alert` per order (kv `alert.fillgap:{id}`) when the exchange reports more executed quantity than the fills applied. Test `InstantFillOfATerminalOrder_IsImported`.
+
+## Task 17 — buy fee charged in the base asset (fix round 1 ruling, B2)
+Plan: a buy credited the gross fill quantity to the position.
+Reality: exchanges such as OKX charge the buy fee in the coin bought, so the account holds quantity − fee.
+Done: such a buy credits `quantity − fee` to the position and to the cost ledger (cost = received × price, plus the fee only where fees are deductible, never for crypto); `FeeEur` is unchanged (fee × price). Cash no longer subtracts that fee again, since it was paid in coins (equity would otherwise count it twice). Sells are unchanged. Test `BuyFeeInBaseAsset_CreditsTheNetQuantity`.
+
+## Task 17 — golden-vector test for client order ids (fix round 1 ruling, B3)
+Plan: ids were only checked for shape and distinctness.
+Reality: a silent change of the derivation would break restart dedupe against stored ids.
+Done: test `ClientOrderIds_GoldenVectors` pins two exact UUIDs, computed outside the code with PowerShell's SHA-256. No behaviour change.

@@ -125,10 +125,12 @@ public sealed class OrderRepository
         => Sql.List(_db, Map, $"SELECT {Cols} FROM orders WHERE is_paper = @paper AND state NOT IN ('Pending','Open','PartiallyFilled') ORDER BY updated_ms DESC, client_order_id LIMIT @limit",
             ("@paper", isPaper), ("@limit", limit));
 
-    public int CountCreatedSince(DateTimeOffset since, bool isPaper)
+    /// <param name="nonProtectiveOnly">true: StopExit and EmergencyStop rows are not counted (they never use up MaxOrdersPerDay, Task 17 fix round 1).</param>
+    public int CountCreatedSince(DateTimeOffset since, bool isPaper, bool nonProtectiveOnly = false)
     {
         using var c = _db.Open();
-        using var cmd = Sql.Cmd(c, "SELECT COUNT(*) FROM orders WHERE is_paper = @paper AND created_ms >= @since", ("@paper", isPaper), ("@since", since));
+        using var cmd = Sql.Cmd(c, "SELECT COUNT(*) FROM orders WHERE is_paper = @paper AND created_ms >= @since AND (@all = 1 OR purpose NOT IN (@stopExit, @emergency))",
+            ("@paper", isPaper), ("@since", since), ("@all", !nonProtectiveOnly), ("@stopExit", OrderPurpose.StopExit), ("@emergency", OrderPurpose.EmergencyStop));
         return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
