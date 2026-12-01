@@ -203,16 +203,19 @@ public class BotRunnerTests
         await rig.Runner.StopAsync(timeout.Token);
         Assert.Equal(("1", "Motore arrestato regolarmente"), (f.Repo.Kv.Get("clean_shutdown"), f.Repo.Journal.Query(kind: "restart")[0].Message));
     }
-    [Fact] public async Task StopTimedOut_NotMarkedClean()                                                  // fix round 1 (2b)
+    [Fact] public async Task StopTimedOut_NotMarkedClean()                                                  // fix round 1 (2b), fix round 2
     {
         using var f = new EngineFixture(T0);
         var stuck = new TaskCompletionSource();
-        var rig = Make(f, poll: _ => stuck.Task);                                                          // a Telegram poll that ignores cancellation
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rig = Make(f, poll: _ => { entered.TrySetResult(); return stuck.Task; });                      // a Telegram poll that ignores cancellation
         await rig.Runner.StartAsync(default);
-        await Until(() => f.Repo.Journal.Query(kind: "restart").Count == 1);
+        // fix round 2: stop only once the loop is inside the stuck poll. The restart row is written before the reconcile and the
+        // loops, so waiting for it let a cold run stop before any loop body ran, and then the run legitimately finished in time.
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         using (var shortStop = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
             await rig.Runner.StopAsync(shortStop.Token);                                                    // the host's shutdown timeout expires
-        Assert.False(rig.Runner.ExecuteTask!.IsCompleted);
+        Assert.False(rig.Runner.ExecuteTask!.IsCompleted);                                                   // premise: still running past the timeout
         Assert.Equal("0", f.Repo.Kv.Get("clean_shutdown"));                                                 // the next start reports "arresto imprevisto"
         Assert.Single(f.Repo.Journal.Query(kind: "restart"));
         stuck.SetResult();
