@@ -56,6 +56,7 @@ sealed class ScriptedCcxt : Cx.Exchange
     public Func<Dictionary<string, object>, List<Cx.Order>> OnOpen = _ => new();
     public Func<Dictionary<string, object>, List<Cx.Order>> OnClosed = _ => new();
     public Func<string?, List<Cx.Trade>> OnTrades = _ => new();
+    public Func<long?, long?, List<Cx.OHLCV>> OnOhlcv = (_, _) => new();
 
     public ScriptedCcxt(bool stopLossPrice = true) : base(new Dictionary<string, object>())
     {
@@ -80,6 +81,8 @@ sealed class ScriptedCcxt : Cx.Exchange
     { await Task.Yield(); return OnClosed(Record("fetchClosedOrders", symbol + "@" + since, parameters)); }
     public override async Task<List<Cx.Trade>> FetchMyTrades(string? symbol = null, long? since = null, long? limit = null, IDictionary<string, object>? parameters = null)
     { await Task.Yield(); Record("fetchMyTrades", symbol, parameters); return OnTrades(symbol); }
+    public override async Task<List<Cx.OHLCV>> FetchOHLCV(string symbol, string timeframe = "1m", long? since = null, long? limit = null, IDictionary<string, object>? parameters = null)
+    { await Task.Yield(); Record("fetchOHLCV", string.Create(CultureInfo.InvariantCulture, $"{symbol} {timeframe} {since} {limit}"), parameters); return OnOhlcv(since, limit); }
 }
 
 public class CcxtExchangeAdapterTests
@@ -233,6 +236,40 @@ public class CcxtExchangeAdapterTests
         Assert.Equal(("cancelOrderWithClientOrderId", (string?)StopId.Replace("-", ""), (object)true), (cx.Calls[^1].Method, cx.Calls[^1].Arg, cx.Calls[^1].Params["trigger"]));
         await okx.CancelOrderAsync(Id, "BTC/EUR", default);                                    // known exchange id, plain order
         Assert.Equal(("cancelOrder", (string?)"OX1", false), (cx.Calls[^1].Method, cx.Calls[^1].Arg, cx.Calls[^1].Params.ContainsKey("trigger")));
+    }
+
+    // Task 29 e2e Step 6: ccxt asks Bitvavo for the window [since, since + limit days). A backtest from 01/01/2019 got a short
+    // first page (08/03/2019 → 10/12/2022, Bitvavo's history starts later) and paging stopped there: a 3-year hole up to the
+    // bot's cached last 400 days. A page that ends before today is not the end of the history.
+    [Fact] public async Task DailyCandles_WindowStartingBeforeListing_PagesOnToToday()
+    {
+        var listing = new DateTimeOffset(2019, 3, 8, 0, 0, 0, TimeSpan.Zero);
+        var today = new DateTimeOffset(Clock.UtcNow.UtcDateTime.Date, TimeSpan.Zero);
+        List<Cx.OHLCV> Window(long? since, long? limit)                                       // Bitvavo: [start, start + limit days), today's candle included
+        {
+            var rows = new List<Cx.OHLCV>();
+            var end = since!.Value + limit!.Value * 86_400_000L;
+            var firstDay = (since.Value + 86_400_000L - 1) / 86_400_000L * 86_400_000L;          // candles open at 00:00 UTC
+            for (var t = DateTimeOffset.FromUnixTimeMilliseconds(firstDay); t.ToUnixTimeMilliseconds() < end && t <= today; t = t.AddDays(1))
+                if (t >= listing) rows.Add(new Cx.OHLCV { timestamp = t.ToUnixTimeMilliseconds(), open = 1, high = 2, low = 0.5, close = 1.5, volume = 10 });
+            return rows;
+        }
+        static void AssertDaily(IReadOnlyList<Candle> c, DateTimeOffset first, DateTimeOffset last)
+        {
+            Assert.Equal((first, last), (c[0].Time, c[^1].Time));
+            Assert.Equal((int)(last - first).TotalDays + 1, c.Count);                           // one candle per day, no hole
+        }
+
+        var cx = new ScriptedCcxt { OnOhlcv = Window };
+        var a = new CcxtExchangeAdapter("bitvavo", cx, null, null, Clock);
+        AssertDaily(await a.GetDailyCandlesAsync("BTC/EUR", new DateTimeOffset(2019, 1, 1, 0, 0, 0, TimeSpan.Zero), default), listing, today);
+
+        cx.Calls.Clear();                                                                       // a window entirely before the listing is empty, not the end
+        AssertDaily(await a.GetDailyCandlesAsync("BTC/EUR", new DateTimeOffset(2014, 1, 1, 0, 0, 0, TimeSpan.Zero), default), listing, today);
+
+        cx.Calls.Clear();                                                                       // the bot's daily fetch stays one request
+        AssertDaily(await a.GetDailyCandlesAsync("BTC/EUR", Clock.UtcNow.AddDays(-400), default), today.AddDays(-399), today);
+        Assert.Single(cx.Calls);
     }
 
     [Fact] public async Task Fills_BitvavoAsksEveryKnownSymbol_ForeignTradesAreExt()

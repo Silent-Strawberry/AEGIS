@@ -106,7 +106,11 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
         return CcxtMapping.ToBookTop(book, _clock.UtcNow);
     }
 
-    /// <summary>Paged: next since = last candle + 1 day; stops on an empty or short page, at today, or after 20 pages.</summary>
+    /// <summary>
+    /// Paged: next since = last candle + 1 day; stops at today, on an empty page after some candles, or after 20 pages.
+    /// A short page is not the end: ccxt asks Bitvavo (and Coinbase) for the window [since, since + limit days), so a window
+    /// that starts before the exchange's first candle comes back short; an empty one before any candle moves on a window (Task 29).
+    /// </summary>
     public async Task<IReadOnlyList<Candle>> GetDailyCandlesAsync(string symbol, DateTimeOffset since, CancellationToken ct)
     {
         var limit = _profile.MaxCandlesPerRequest;
@@ -119,7 +123,13 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
             var rows = await Read(() => _cx.FetchOHLCV(symbol, "1d", from, limit), ct).ConfigureAwait(false);
             var candles = CcxtMapping.ToCandles(rows);
             foreach (var c in candles) byTime[c.Time] = c;
-            if (rows.Count < limit || candles.Count == 0) break;
+            if (candles.Count == 0)
+            {
+                var windowEnd = sinceMs + limit * DayMs;
+                if (byTime.Count > 0 || windowEnd > nowMs) break;
+                sinceMs = windowEnd;
+                continue;
+            }
             var next = candles.Max(c => c.Time).ToUnixTimeMilliseconds() + DayMs;
             if (next > nowMs || next <= sinceMs) break;
             sinceMs = next;
