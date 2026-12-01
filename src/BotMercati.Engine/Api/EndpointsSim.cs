@@ -107,7 +107,8 @@ internal static class EndpointsSim
             daily[inst.Symbol] = candles;
         }
 
-        var bcfg = new BacktestConfig(instruments, daily, req.Strategy, req.InitialCapitalEur, req.FeeRate, req.SlippageRate, req.ApplyTaxes, req.Regime, cfg.Risk, inSample);
+        var bcfg = new BacktestConfig(instruments, daily, req.Strategy, req.InitialCapitalEur, req.FeeRate, req.SlippageRate, req.ApplyTaxes, req.Regime, cfg.Risk, inSample,
+            StockWholeShares: true, StockFeeMinEur: cfg.Stocks.StockFeeMinEur);                // final review M4: whole shares, the broker's minimum fee
         BacktestResult result;
         try { result = await Task.Run(() => Backtester.Run(bcfg), ct); }
         catch (ArgumentException e) { return ApiHelpers.Invalid(ApiHelpers.MessageOf(e)); }   // carry-over 3: duplicate symbols, two candles on one date, bad prices

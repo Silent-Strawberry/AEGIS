@@ -118,4 +118,16 @@ public class TaxLedgerTests
         l.Record(R(TaxCategory.Crypto, "2026-05-04", 1100m, 1000m));
         Assert.Throws<ArgumentException>(() => l.Record(R(TaxCategory.Crypto, "2026-04-01", 1100m, 1000m)));
     }
+
+    [Fact] public void Errors_AreInItalian()                                                                 // final review M5
+    {
+        Assert.StartsWith("Le minusvalenze residue non possono essere negative",
+            Assert.Throws<ArgumentException>(() => Amm(new CarriedLoss(Basket.Crypto, 2024, -1m))).Message);
+        Assert.StartsWith("Le minusvalenze crypto prima del 2023 non sono riportabili",
+            Assert.Throws<ArgumentException>(() => Dich(new CarriedLoss(Basket.Crypto, 2022, 100m))).Message);
+        var l = Amm();
+        l.Record(R(TaxCategory.Crypto, "2026-05-01", 1100m, 1000m));
+        Assert.StartsWith("Le realizzazioni vanno registrate in ordine di data",
+            Assert.Throws<ArgumentException>(() => l.Record(R(TaxCategory.Crypto, "2026-04-01", 1100m, 1000m))).Message);
+    }
 }

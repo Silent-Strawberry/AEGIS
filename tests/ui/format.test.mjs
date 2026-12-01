@@ -13,6 +13,8 @@ test('money, numbers and percent: it-IT with grouping, dash for missing', () => 
 test('price: currency and decimals from the symbol', () => {
   assert.equal(f.price('ENI.MI', 13.456), `13,46${NB}€`); assert.equal(f.price('BTC/EUR', 81234.5), `81.234,50${NB}€`);
   assert.equal(f.price('ADA/EUR', 0.512345), `0,5123${NB}€`); assert.equal(f.price('AAPL', 1182.5), `1.182,50${NB}USD`); assert.equal(f.price('AAPL', null), '—');
+  assert.equal(f.price('SHIB/EUR', 0.00001234), `0,00001234${NB}€`); assert.equal(f.price('ADA/EUR', 0.5), `0,5${NB}€`);   // final review M23
+  assert.equal(f.price('BTC/EUR', 0), `0,00${NB}€`);
 });
 test('dates are shown and computed in Europe/Rome', () => {
   assert.equal(f.dateTime('2026-11-30T09:00:00Z'), '30/11/2026 10:00'); assert.equal(f.dateTime('2026-07-01T22:30:00Z'), '02/07/2026 00:30');

@@ -110,11 +110,13 @@ internal static class EndpointsSettings
         var ct = ctx.RequestAborted;
         // ruling P52: a disabled or incomplete Telegram is not contacted
         var t = cfg.Notify.Telegram;
-        var telegramResult = t.Enabled && !string.IsNullOrWhiteSpace(t.ChatId) && !string.IsNullOrEmpty(secrets.Get(SecretNames.TelegramToken))
-            ? ToDto(await telegram.TestAsync(ct))
-            : new ChannelTestDto(false, NotConfigured);
-        var emailResult = cfg.Notify.Email.Enabled ? ToDto(await email.TestAsync(ct)) : new ChannelTestDto(false, NotConfigured);
-        return Results.Ok(new NotifyTestDto(telegramResult, emailResult));
+        // final review M12: both channels at once, the email bounded to 25 s
+        var telegramTask = t.Enabled && !string.IsNullOrWhiteSpace(t.ChatId) && !string.IsNullOrEmpty(secrets.Get(SecretNames.TelegramToken))
+            ? telegram.TestAsync(ct)
+            : Task.FromResult((false, NotConfigured));
+        var emailTask = cfg.Notify.Email.Enabled ? email.TestAsync(ct) : Task.FromResult((false, NotConfigured));
+        await Task.WhenAll(telegramTask, emailTask);
+        return Results.Ok(new NotifyTestDto(ToDto(await telegramTask), ToDto(await emailTask)));
     }
 
     static ChannelTestDto ToDto((bool Ok, string Message) r) => new(r.Ok, r.Message);
@@ -166,7 +168,7 @@ internal static class EndpointsSettings
     /// <summary>Formula-injection guard (a leading = + - @ becomes text), then quoting for ; " and line breaks (fix round 1, R17).</summary>
     static string Csv(string field)
     {
-        if (field.Length > 0 && field[0] is '=' or '+' or '-' or '@') field = "'" + field;
+        if (field.Length > 0 && field[0] is '=' or '+' or '-' or '@' or '\t' or '\r') field = "'" + field;   // final review M19: tab and CR too
         return field.IndexOfAny([';', '"', '\n', '\r']) >= 0 ? "\"" + field.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"" : field;
     }
 

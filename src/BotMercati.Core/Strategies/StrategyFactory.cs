@@ -1,4 +1,5 @@
 using System.Globalization;
+using BotMercati.Core.Model;
 
 namespace BotMercati.Core.Strategies;
 
@@ -35,6 +36,19 @@ public static class StrategyFactory
     private static void InRange<T>(string field, T v, T min, T max) where T : IComparable<T>
     {
         if (v.CompareTo(min) < 0 || v.CompareTo(max) > 0) throw Range(field, min!, max!);
+    }
+
+    /// <summary>
+    /// Final review M3: the calendar days of daily history a live decision needs: max(400, ceil(max(SmaLong + 1, momentum bars + 1)
+    /// × (stocks 365/252, crypto 1)) + 30). Non-trend strategies need no more than 400.
+    /// </summary>
+    public static int HistoryDays(StrategyConfig cfg, MarketKind market)
+    {
+        if (!string.Equals(cfg.Kind, "trend", StringComparison.OrdinalIgnoreCase)) return 400;
+        var p = cfg.Trend ?? new TrendAtrParams();
+        var bars = Math.Max(p.SmaLong + 1, TrendAtrStrategy.MomentumLookbackFor(market, p.MomentumLookback) + 1);
+        var days = (int)Math.Ceiling(bars * (market == MarketKind.Stock ? 365.0 / 252.0 : 1.0)) + 30;
+        return Math.Max(400, days);
     }
 
     private static void ValidateTrend(TrendAtrParams p)

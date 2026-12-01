@@ -84,6 +84,15 @@ public sealed class SelfTest
         }
         catch (Exception e) { Error($"Cifratura DPAPI non disponibile: {e.Message}"); }
 
+        // 2b. final review M17: secrets.bin readable by this Windows user (read only; no value is printed)
+        try
+        {
+            var secrets = new SecretStore(_paths.SecretsFile);
+            if (secrets.LoadWarning is { } sw) Warn(sw);
+            else Ok(File.Exists(_paths.SecretsFile) ? "Segreti leggibili" : "Nessun segreto salvato");
+        }
+        catch (Exception e) { Warn($"Segreti non verificabili: {e.Message}"); }
+
         // 3. database
         try
         {

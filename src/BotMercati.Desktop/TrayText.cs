@@ -25,6 +25,11 @@ public static class TrayText
     /// <summary>Final review F28: the menu item says when it starts REALE trading.</summary>
     public static string StartLabel(EngineStatus? status) => status?.Mode == "live" ? "Avvia bot (REALE)" : "Avvia bot";
 
+    /// <summary>Final review M27: a missing WebView2 runtime makes the browser permanent; any other failure only this time.</summary>
+    public static (bool BrowserOnly, string Message) WindowFallback(bool runtimeMissing) => runtimeMissing
+        ? (true, MainWindow.RuntimeMissingMessage)
+        : (false, MainWindow.WindowFailedMessage);
+
     public static string Tooltip(EngineStatus? status)
     {
         var text = status is null

@@ -85,6 +85,24 @@ public class DeliveryFilesTests
         var s = Read("uninstall.ps1");
         foreach (var needle in new[] { "[switch]$RemoveData", "Unregister-ScheduledTask", "'BotMercati Engine'", "CANCELLA", "SupportsShouldProcess" }) Assert.Contains(needle, s);
     }
+    [Fact] public void Scripts_FinalReviewPins()                                                             // final review M28, M30, M31
+    {
+        var install = Read("install.ps1");
+        foreach (var needle in new[] { "-RepetitionInterval (New-TimeSpan -Minutes 5)", "Delay = 'PT30S'", "-Priority 5", "(A;;GRGX;;;" }) Assert.Contains(needle, install);
+        Assert.Contains("Se hai usato la modalità REALE: le posizioni aperte e gli stop di emergenza restano sull'exchange e nessuno li sorveglierà più", Read("uninstall.ps1"));
+        foreach (var name in new[] { "install.ps1", "uninstall.ps1" })
+        {
+            var code = Code(Read(name)).Replace("\r", "");
+            var named = Regex.Matches(code, @"-TaskName\s+('BotMercati Engine'|\$TaskName)(?<rest>[^\n]*)");
+            Assert.NotEmpty(named);
+            foreach (Match m in named) Assert.StartsWith(@" -TaskPath '\'", m.Groups["rest"].Value);   // the root folder, not a same-named task elsewhere
+            var start = code.IndexOf("function Stop-BotMercati", StringComparison.Ordinal);
+            var fn = code[start..code.IndexOf("\n}", start, StringComparison.Ordinal)];
+            int desktop = fn.IndexOf("Stop-Process", StringComparison.Ordinal), disable = fn.IndexOf("Disable-ScheduledTask", StringComparison.Ordinal),
+                shutdown = fn.IndexOf("/api/engine/shutdown", StringComparison.Ordinal);
+            Assert.True(desktop > 0 && desktop < disable && disable < shutdown, name);           // app closed, autostart off, then the engine asked to stop
+        }
+    }
     [Fact] public void Delivery_NeverUsesKairaResources()
     {
         foreach (var f in new[] { "build.ps1", "install.ps1", "uninstall.ps1", "make_icon.ps1", "README.md" })

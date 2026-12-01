@@ -40,6 +40,29 @@ public class BacktesterTests
         var sale = Assert.Single(sells);
         Assert.Equal((c[217].Time, TrendAtrStrategy.BelowSmaReason), (sale.Time, sale.Reason));
     }
+    [Fact] public void Stocks_WholeSharesAndMinimumFee_WhenAsked()                                     // final review M4 (a)
+    {
+        var c = Flat(10);
+        var cfg = Cfg(Eni, c, fee: 0.0019m) with { StockWholeShares = true, StockFeeMinEur = 2.95m };
+        var t = Assert.Single(Backtester.Run(cfg, BuyThenSell(0, 99)).Trades);
+        Assert.Equal((9m, 2.95m), (t.Quantity, t.Fee));                                            // floor(1 000 / 100,19) = 9 shares; 0,19 % of 900 < 2,95 €
+        var crypto = Assert.Single(Backtester.Run(Cfg(Btc, c, fee: 0.0019m) with { StockWholeShares = true, StockFeeMinEur = 2.95m }, BuyThenSell(0, 99)).Trades);
+        Assert.NotEqual(decimal.Truncate(crypto.Quantity), crypto.Quantity);                       // crypto keeps fractions and the plain rate
+    }
+    [Fact] public void StopExits_DoNotUseUpTheDaysOrders()                                              // final review M4 (b)
+    {
+        var eth = new Instrument("ETH/EUR", MarketKind.Crypto, Venue.Crypto, "EUR", TaxCategory.Crypto, "Ethereum");
+        var btcC = SyntheticCandles.FromCloses(new[] { 100m, 100m, 100m, 80m, 80m }, Start);
+        var ethC = SyntheticCandles.FromCloses(Enumerable.Repeat(50m, 5), Start);
+        var cfg = new BacktestConfig(new[] { Btc, eth }, new Dictionary<string, IReadOnlyList<Candle>> { [Btc.Symbol] = btcC, [eth.Symbol] = ethC },
+            new StrategyConfig("trend", null, null, null), 10_000m, 0m, 0m, false, TaxRegime.Amministrato, NoLimits with { MaxOrdersPerDay = 1 });
+        var strat = new ScriptedStrategy((s, p) => s.Instrument.Symbol == "BTC/EUR" ? (s.Daily.Count - 1 == 0 ? BuySig(s, 95m) : NoSig(s))
+            : s.Daily.Count - 1 == 2 ? BuySig(s) : NoSig(s));
+        var trades = Backtester.Run(cfg, strat).Trades;
+        // day 3: BTC's stop sells first, then ETH's entry still goes (the stop did not use up the one order of the day)
+        Assert.Equal(new[] { ("BTC/EUR", OrderSide.Buy), ("BTC/EUR", OrderSide.Sell), ("ETH/EUR", OrderSide.Buy) }, trades.Select(t => (t.Symbol, t.Side)));
+        Assert.Equal((btcC[3].Time, btcC[3].Time), (trades[1].Time, trades[2].Time));
+    }
     [Fact] public void SignalOnClose_ExecutesNextOpen_WithSlippageAndFee()
     {
         var c = Flat(10);

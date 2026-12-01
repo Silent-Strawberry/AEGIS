@@ -8,7 +8,7 @@ public sealed class RiskManager(RiskLimits limits)
 
     static RiskDecision Refuse(string reason) => new(false, reason, false);
 
-    /// <summary>Ordini protettivi: saltano ogni limite tranne dati vecchi e orologio sfasato.</summary>
+    /// <summary>Ordini protettivi: saltano ogni limite tranne dati vecchi, orologio sfasato e quotazione non valida (C04).</summary>
     public static bool IsProtective(OrderPurpose purpose) => purpose is OrderPurpose.StopExit or OrderPurpose.EmergencyStop;
 
     public RiskDecision Check(OrderRequest order, RiskContext ctx)

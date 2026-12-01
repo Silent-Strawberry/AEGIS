@@ -8,6 +8,8 @@ public sealed class ScriptedStockData : IStockData
 {
     readonly Dictionary<string, Quote> _q = new(); readonly Dictionary<string, IReadOnlyList<Candle>> _d = new();
     public int DailyCalls;
+    /// <summary>The <c>from</c> of the last daily request (final review M3); the candles before it are not returned.</summary>
+    public DateOnly? LastFrom;
     /// <summary>Awaited at the start of <see cref="GetDailyAsync"/> (tests of API edits racing a cycle).</summary>
     public Func<Task>? BeforeDaily;
     public void SetQuote(Quote q) => _q[q.Symbol] = q;
@@ -17,7 +19,8 @@ public sealed class ScriptedStockData : IStockData
     {
         if (BeforeDaily is { } before) await before();
         DailyCalls++;
-        return _d.TryGetValue(symbol, out var d) ? d : Array.Empty<Candle>();
+        LastFrom = from;
+        return _d.TryGetValue(symbol, out var d) ? d.Where(c => DateOnly.FromDateTime(c.Time.UtcDateTime) >= from).ToList() : Array.Empty<Candle>();
     }
 }
 public sealed class FixedFxRates : IFxRates

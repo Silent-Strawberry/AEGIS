@@ -107,6 +107,16 @@ public class NotificationHubTests
         var (ok, message) = await mail.TestAsync(default);
         Assert.False(ok); Assert.Contains("timeout", message); Assert.DoesNotContain("PW-SEGRETA", message);
     }
+    [Fact] public async Task EmailTest_HangingServer_HintWithinTheTestTimeout_RealSendsKeepTheirs()     // final review M12
+    {
+        Assert.Equal(TimeSpan.FromSeconds(25), EmailNotifier.TestTimeout);
+        var settings = new EmailSettings { Enabled = true, Host = "smtp.test", To = "b@x.it", User = "a@x.it" };
+        var mail = new EmailNotifier(() => settings, () => "PW", (_, _, _, ct) => Task.Delay(Timeout.Infinite, ct));   // real sends: 60 s
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var (ok, message) = await mail.TestAsync(default, TimeSpan.FromMilliseconds(200));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10));
+        Assert.False(ok); Assert.Contains("587", message); Assert.Contains("465", message);
+    }
     sealed class HangingNotifier : INotifier
     { public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct) => Task.Delay(Timeout.Infinite); }
     sealed class FlakyNotifier : INotifier

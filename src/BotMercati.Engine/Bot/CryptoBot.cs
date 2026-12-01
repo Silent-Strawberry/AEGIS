@@ -275,7 +275,19 @@ public sealed class CryptoBot
         var dayStart = KvDecimal(dayKey);
         c.Peak = peak ?? c.Equity;
         c.DayStart = dayStart ?? c.Equity;
-        if (!positions.All(p => fresh.TryGetValue(p.Symbol, out var q) && IsValid(q))) return;   // only on fresh, valid prices
+        if (!positions.All(p => fresh.TryGetValue(p.Symbol, out var q) && IsValid(q)))           // only on fresh, valid prices
+        {
+            // final review M8: said once per account and Rome day (an invalid quote already has its own per-episode alert)
+            var missing = positions.Where(p => !fresh.ContainsKey(p.Symbol)).Select(p => p.Symbol).ToList();
+            var onceKey = $"alert.haltsuspended:{c.Acct}:{RomeDate(c.Now):yyyy-MM-dd}";
+            if (missing.Count > 0 && _repo.Kv.Get(onceKey) is null)
+            {
+                _repo.Kv.Set(onceKey, string.Join(",", missing));
+                _journal.Write("alert", $"Limiti di perdita giornaliera e drawdown sospesi: manca un prezzo aggiornato per {string.Join(", ", missing)}", MarketKind.Crypto, null,
+                    new { symbols = missing });
+            }
+            return;
+        }
 
         if (peak is null || c.Equity > peak) { _repo.Kv.Set(peakKey, Inv(c.Equity)); c.Peak = c.Equity; }
         if (dayStart is null) _repo.Kv.Set(dayKey, Inv(c.Equity));
@@ -286,10 +298,15 @@ public sealed class CryptoBot
             _state.Halted = true;
             _state.HaltReason = d.Reason;
             _state.Save(_repo);
-            var (n, _) = await CancelOpenAsync(c.Ex, c.IsPaper, o => o.Request.Purpose is OrderPurpose.Entry or OrderPurpose.Pac, ct).ConfigureAwait(false);
-            _journal.Write("halt", $"Bot bloccato: {d.Reason}. Nuovi ingressi rifiutati; uscite protettive e stop di emergenza restano attivi. Annullati {n} ordini di ingresso.",
-                MarketKind.Crypto, null, new { equityEur = c.Equity, dayStartEquityEur = c.DayStart, peakEquityEur = c.Peak, budgetEur = cfg.Crypto.BudgetEur });
+            // final review M7: every open buy that is not protective goes (Entry, Pac, Rebalance); unconfirmed ones are retried each cycle
+            var (n, unconfirmed) = await CancelOpenAsync(c.Ex, c.IsPaper, HaltCancels, ct).ConfigureAwait(false);
+            var tail = unconfirmed > 0 ? $"; annullamenti non confermati: {unconfirmed}, ritentati a ogni ciclo" : "";
+            _journal.Write("halt", $"Bot bloccato: {d.Reason}. Nuovi ingressi rifiutati; uscite protettive e stop di emergenza restano attivi. Annullati {n} ordini di ingresso{tail}.",
+                MarketKind.Crypto, null, new { equityEur = c.Equity, dayStartEquityEur = c.DayStart, peakEquityEur = c.Peak, budgetEur = cfg.Crypto.BudgetEur, unconfirmed });
         }
+        else if (_state.Halted)
+            await CancelOpenAsync(c.Ex, c.IsPaper, HaltCancels, ct, o => _journal.Write("halt", $"Blocco: annullato l'ordine {o.Request.ClientOrderId} confermato in ritardo",
+                MarketKind.Crypto, o.Request.Symbol, new { clientOrderId = o.Request.ClientOrderId, purpose = o.Request.Purpose })).ConfigureAwait(false);
 
         if (cfg.Tax.DeclaredWealthEur > 0 && positionsEur / cfg.Tax.DeclaredWealthEur > cfg.Risk.MaxCryptoShareOfWealth)
         {
@@ -446,7 +463,8 @@ public sealed class CryptoBot
         {
             try
             {
-                var candles = await c.Ex.GetDailyCandlesAsync(symbol, c.Now.AddDays(-400), ct).ConfigureAwait(false);
+                var days = StrategyFactory.HistoryDays(c.Cfg.Crypto.Strategy, MarketKind.Crypto);   // final review M3
+                var candles = await c.Ex.GetDailyCandlesAsync(symbol, c.Now.AddDays(-days), ct).ConfigureAwait(false);
                 _repo.Candles.Upsert(c.Ex.ExchangeId, symbol, candles);
                 if (candles.Any(k => k.Time.UtcDateTime.Date == today.AddDays(-1)))
                 {
@@ -507,6 +525,12 @@ public sealed class CryptoBot
         {
             if (signal.BuyAmountEur <= 0) return false;
             var wanted = Math.Min(signal.BuyAmountEur, maxOrder);
+            if (purpose == OrderPurpose.Entry)                                // final review M2: the risk weight sizes the entry instead of refusing it
+            {
+                var room = c.Cfg.Crypto.BudgetEur * c.Cfg.Risk.MaxPositionWeight - (pos?.Quantity ?? 0m) * quote.Last;
+                if (room <= 0) return false;
+                wanted = Math.Min(wanted, room);
+            }
             var amount = Math.Min(wanted, Math.Max(0m, c.Cash) / (1 + BuyFeeReserve));       // final review F9: never beyond the cash left
             qty = rules.RoundAmount(amount / price);
             if (amount < wanted && rules.Validate(qty, price) is not null)
@@ -602,6 +626,7 @@ public sealed class CryptoBot
         if (!_state.Running) return false;
         if (side == OrderSide.Sell && !await CancelEmergencyStopsAsync(c, symbol, ct).ConfigureAwait(false))
             return Postpone(c, symbol, "annullamento-stop", $"Ordine {purpose} su {symbol} rinviato: annullamento dello stop di emergenza non confermato");
+        if (!_state.Running) return false;                                     // final review M6: STOP arrived during the cancel; the refresh re-covers
         if (side == OrderSide.Buy)
             _repo.Kv.SetJson($"order.meta:{id}", new OrderMeta(strategyId ?? "manual", signal.StopPrice is { } stop ? Math.Max(0m, quote.Last - stop) : 0m));
         var ack = await PlaceAsync(c, request, stopLimit: false, journalRejection: true, ct).ConfigureAwait(false);
@@ -700,6 +725,7 @@ public sealed class CryptoBot
         catch (ArgumentException e) { ack = new OrderAck(req.ClientOrderId, null, OrderState.Rejected, 0m, null, e.Message); }      // refused before sending
         catch (Exception e) when (e is not OperationCanceledException)
         { ack = new OrderAck(req.ClientOrderId, null, OrderState.Pending, 0m, null, "esito incerto: " + e.Message); }               // the reconciler resolves it
+        if (ack.Error is { } raw) ack = ack with { Error = _journal.Scrub(raw) };   // final review M14: an exchange error may echo a key
         _repo.Orders.Upsert(rec with { State = ack.State, ExchangeOrderId = ack.ExchangeOrderId, Error = ack.Error, UpdatedAt = _clock.UtcNow });
         _journal.Write("order", $"Ordine {BotText.Side(req.Side)} {BotText.Num(req.Quantity)} {req.Symbol} a {BotText.Num(req.LimitPrice)} € ({req.Purpose}): {req.Reason}",
             MarketKind.Crypto, req.Symbol, new { clientOrderId = req.ClientOrderId, isPaper = c.IsPaper, stopPrice = req.StopPrice, state = ack.State });
@@ -886,6 +912,28 @@ public sealed class CryptoBot
         _journal.Write("manual", $"Bot avviato da {source}", MarketKind.Crypto, null, new { source });
     }
 
+    /// <summary>Final review M9: <see cref="Unhalt"/> between two cycles (under the cycle gate).</summary>
+    public async Task UnhaltAsync(string source, CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try { Unhalt(source); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// Final review M11: STOP that never throws (the API, Telegram). Running is false before any exchange call; an exchange that cannot
+    /// be reached (REALE without keys) is journaled and returned as the error. Returns the confirmed cancels and the error, if any.
+    /// </summary>
+    public async Task<(int Cancelled, string? Error)> StopSafelyAsync(string source)
+    {
+        try { return (await StopAsync(source, CancellationToken.None).ConfigureAwait(false), null); }
+        catch (ExchangeException e)
+        {
+            _journal.Write("stop", $"STOP da {source}: bot fermato, ordini aperti non verificati ({e.Message})", MarketKind.Crypto, null, new { source });
+            return (0, e.Message);
+        }
+    }
+
     /// <summary>Clears the halt; peak and day start restart from the current equity.</summary>
     public void Unhalt(string source)
     {
@@ -925,6 +973,9 @@ public sealed class CryptoBot
     // ---- helpers ----
 
     static bool StopCancels(OrderPurpose p) => p is OrderPurpose.Entry or OrderPurpose.TakeProfit or OrderPurpose.Rebalance or OrderPurpose.Pac;
+
+    /// <summary>Final review M7: a halt cancels every open buy that is not protective.</summary>
+    static bool HaltCancels(OrderRecord o) => o.Request.Side == OrderSide.Buy && o.Request.Purpose is OrderPurpose.Entry or OrderPurpose.Pac or OrderPurpose.Rebalance;
 
     static bool IsValid(Quote q) => q.Bid > 0 && q.Ask > 0 && q.Ask >= q.Bid && q.Last > 0;
 

@@ -26,18 +26,8 @@ internal static class Program
 
         // No ReleaseMutex: it must run on the owning thread and RunAsync resumes on a pool thread.
         // Process-lifetime exclusivity is all that is needed; the handle closes at exit.
-        try
-        {
-            // Only the real engine hosts the loops (EngineTestHost never starts them).
-            var app = EngineHost.Build(options, b => b.Services.AddBotRunner());
-            await app.RunAsync();
-            return 0;
-        }
-        catch (IOException)
-        {
-            Console.Error.WriteLine($"Porta {options.Port} occupata.");
-            return 3;
-        }
+        // Only the real engine hosts the loops (EngineTestHost never starts them). Final review M13: failures are logged with their own code.
+        return await EngineMain.RunAsync(options, b => b.Services.AddBotRunner());
     }
 
     // Fix round 1: nothing is loaded here; the selftest's own check 1 reads (and reports) config.json.

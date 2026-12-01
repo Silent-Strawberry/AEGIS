@@ -70,7 +70,7 @@ internal static class EndpointsCrypto
     // ---- connection ----
 
     static async Task<IResult> PutConnection(HttpContext ctx, ConfigStore store, SecretStore secrets, Repositories repo, BotState state, CryptoBot crypto,
-        ExchangeProvider provider, Journal journal, IClock clock, ApiViews views, SseHub sse)
+        ExchangeProvider provider, Journal journal, IClock clock, ApiViews views, SseHub sse, Reconciler reconciler)
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<ConnectionRequest>(ctx);
         if (err is not null) return err;
@@ -97,6 +97,9 @@ internal static class EndpointsCrypto
             if (LiveStateExists(state, repo)) return refused;
             if (state.Running) await crypto.StopAsync("exchange", CancellationToken.None);   // outside the config lock and the cycle gate
         }
+        // final review M10: new keys while REALE is active stop the bot (outside the gate) and force a full reconcile at the next start
+        var liveKeys = !changing && state.Mode == BotMode.Live;
+        if (liveKeys && state.Running) await crypto.StopSafelyAsync("chiavi");
 
         // fix round 1 (R1): the save and the paper reset run between two cycles
         var result = await crypto.EditBetweenCyclesAsync<IResult?>(() =>
@@ -126,7 +129,8 @@ internal static class EndpointsCrypto
             return null;
         }, CancellationToken.None);
         if (result is not null) return result;
-        if (changing) sse.Publish("status", views.Status());
+        if (liveKeys) reconciler.Invalidate();
+        if (changing || liveKeys) sse.Publish("status", views.Status());
         return Results.Ok(Connection(store.Current, secrets, repo));
     }
 
@@ -369,7 +373,8 @@ internal static class EndpointsCrypto
         var emergency = repo.Orders.GetOpen(isPaper).Where(o => o.Request.Purpose == OrderPurpose.EmergencyStop).ToList();
         var list = repo.Positions.All(isPaper).Select(p =>
         {
-            decimal? last = hub.GetQuote(p.Symbol).Value is { Last: > 0 } q ? q.Last : null;
+            var point = hub.GetQuote(p.Symbol);                                    // final review M22: the UI dims a stale row
+            decimal? last = point.Value is { Last: > 0 } q ? q.Last : null;
             // ruling P45: no phantom stop for positions without one
             var hasStop = p.StrategyId == "trend" && p.InitialStopDistance > 0;
             var openStop = emergency.FirstOrDefault(o => o.Request.Symbol == p.Symbol)?.Request.StopPrice;
@@ -377,7 +382,7 @@ internal static class EndpointsCrypto
             decimal? esPrice = openStop ?? (hasStop && isPaper ? ExitRules.EmergencyStopPrice(p, trend) : null);
             bool? placed = isPaper || !(hasStop || openStop is not null) ? null : openStop is not null;
             return new PositionDto(p.Symbol, p.Quantity, p.AverageEntryPrice, last, last * p.Quantity, last is { } l ? (l - p.AverageEntryPrice) * p.Quantity : null,
-                hasStop ? ExitRules.StopPrice(p) : null, esPrice, p.StrategyId, isPaper, placed);
+                hasStop ? ExitRules.StopPrice(p) : null, esPrice, p.StrategyId, isPaper, placed, point.Stale, point.AsOf);
         }).ToList();
         return Results.Ok(list);
     }

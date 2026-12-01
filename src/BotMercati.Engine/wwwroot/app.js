@@ -1,5 +1,5 @@
 // Application shell: rail, router, topbar, banners, live column, log panel. The only module with top-level side effects.
-import { get, post, secured, on, refreshStatus, currentStatus, startStream } from './api.js';
+import { get, post, secured, on, refreshStatus, currentStatus, startStream, stopFailureText } from './api.js';
 import { h, toast, confirmModal, setStale } from './ui.js';
 import { icon } from './icons.js';
 import * as fmt from './format.js';
@@ -101,7 +101,10 @@ async function stopFlow() {
     toast('Bot fermato.', 'success');
     refreshStatus().catch(() => {});
   } catch {
-    toast('Motore non raggiungibile: STOP non inviato. Riprova, oppure usa l\'icona nella tray o /stop su Telegram.', 'error');
+    // final review M21: a timeout may only mean the cancels are slow; the status says whether the bot stopped
+    let s = null;
+    try { s = await refreshStatus(); } catch { /* the engine is not reachable */ }
+    toast(stopFailureText(s), s?.running === false ? 'warn' : 'error');
   }
 }
 async function onBotToggle() {
@@ -257,7 +260,7 @@ document.addEventListener('keydown', e => {
 // ---------------- boot ----------------
 on('status', rerender);
 on('connection', c => { state.sseDown = !c.up; document.body.classList.toggle('sse-down', state.sseDown); rerender(); });
-on('reconnect', () => { loadHud(); loadLog(); });
+on('reconnect', () => { loadHud(); loadLog(); refreshStatus().catch(() => {}); });   // final review M25: a status missed while offline
 $('banners').setAttribute('aria-live', 'polite');
 refreshStatus().catch(() => {});
 startStream();

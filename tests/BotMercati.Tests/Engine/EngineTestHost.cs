@@ -85,6 +85,7 @@ public sealed class EngineTestHost : IAsyncDisposable
             {
                 var h = ctx.Request.Headers["X-Test-Remote-Ip"].FirstOrDefault();
                 ctx.Connection.RemoteIpAddress = h is null ? IPAddress.Loopback : IPAddress.Parse(h);
+                if (ctx.Request.Headers["X-Test-Local-Ip"].FirstOrDefault() is { } local) ctx.Connection.LocalIpAddress = IPAddress.Parse(local);   // final review M18
                 await nxt();
             });
             next(app);

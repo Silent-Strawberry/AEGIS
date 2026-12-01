@@ -220,8 +220,8 @@ public sealed class BotCommands : ITelegramCommands
 
     public async Task<string> StopAsync(CancellationToken ct)
     {
-        var n = await _crypto.StopAsync("telegram", ct).ConfigureAwait(false);
-        return $"STOP eseguito: annullati {n} ordini, stop di emergenza mantenuti.";
+        var (n, error) = await _crypto.StopSafelyAsync("telegram").ConfigureAwait(false);   // final review M11: never fails
+        return error is null ? $"STOP eseguito: annullati {n} ordini, stop di emergenza mantenuti." : $"STOP eseguito: bot fermato; ordini aperti non verificati: {error}";
     }
 
     public async Task<string> ExecuteSuggestionAsync(long id, CancellationToken ct)

@@ -12,14 +12,16 @@ Bot Mercati è un bot che lavora 24 ore su 24 su questo PC (NERV).
 ## Requisiti
 
 - Windows 10 a 64 bit.
+- Git, per scaricare il progetto.
 - .NET 8 SDK, solo per costruire il programma (`build.ps1`); per usarlo non serve.
 - WebView2 Runtime (di solito è già installato con Edge). Se manca, Bot Mercati si apre nel browser predefinito.
 
 ## Installazione
 
-1. In PowerShell, dalla cartella del progetto, costruisci il pacchetto:
+1. In PowerShell vai nella cartella del progetto e costruisci il pacchetto:
 
    ```powershell
+   cd "C:\Users\SHC\Desktop\azioni nerv\BotMercati"
    powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
    ```
 
@@ -37,14 +39,18 @@ Lo script elenca cosa cambia e procede solo se scrivi `SI`:
 4. avvia l'app Bot Mercati quando accedi a Windows (valore "BotMercati" nella chiave Run);
 5. avvia subito il motore.
 
-Per l'attività pianificata ti chiede una volta la **password di Windows, non il PIN** (con un account Microsoft è la password dell'account Microsoft). Con `-WhatIf` lo script mostra solo cosa farebbe, senza modificare nulla.
+Per l'attività pianificata ti chiede una volta la **password di Windows, non il PIN** (con un account Microsoft è la password dell'account Microsoft). Per vedere solo cosa farebbe, senza modificare nulla:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -WhatIf
+```
 
 Se cambi la password di Windows, riesegui install.ps1: l'attività pianificata conserva la vecchia password e non riesce più ad avviare il motore. Nel frattempo l'app avvia il motore da sola e lo segnala; Impostazioni → Avvio automatico mostra l'ultimo avvio non riuscito.
 
 ## Primo avvio
 
 - Apri Bot Mercati dal collegamento "Bot Mercati" sul Desktop o nel menu Start.
-- Nella barra delle notifiche (vicino all'orologio) c'è l'icona di Bot Mercati, con il menu **Apri Bot Mercati**, **Avvia bot**, **Ferma bot**, **Esci**.
+- Nella barra delle notifiche (vicino all'orologio) c'è l'icona di Bot Mercati, con il menu **Apri Bot Mercati**, **Avvia bot**, **Ferma bot**, **Esci**. Se non la vedi, è tra le icone nascoste: clic sulla freccia `^` accanto all'orologio.
 - Chiudere la finestra non ferma nulla: il motore continua a lavorare in background.
 - L'interfaccia è su `http://127.0.0.1:8790`, raggiungibile solo da questo PC.
 
@@ -128,6 +134,9 @@ Il programma è in `%LOCALAPPDATA%\BotMercati\app\`.
 
 Rifai `build.ps1` e poi `install.ps1` come nell'installazione: lo script chiude l'app, ferma il motore, sostituisce il programma e riavvia il motore. Gli stop di emergenza già piazzati restano sull'exchange. I dati restano.
 
+- Lo script chiede di nuovo la password di Windows (per registrare l'attività pianificata).
+- Alla fine riapri Bot Mercati dal collegamento: lo script chiude l'app e non la riapre.
+
 ## Disinstallazione
 
 **Se hai usato la modalità REALE**: dopo la disinstallazione le posizioni aperte e gli stop di emergenza restano sull'exchange e nessuno li gestisce più. Prima di disinstallare: premi STOP, togli gli stop di emergenza con **Crypto → Posizioni → Rimuovi stop di emergenza** (finché ci sono, le monete restano impegnate), chiudi le posizioni sul sito dell'exchange (oppure tienile sapendo che nessuno le sorveglia) e torna in SIMULAZIONE.
@@ -165,7 +174,12 @@ Gli exe di Bot Mercati non sono firmati digitalmente. Solo se ESET li segnala, a
   New-NetFirewallRule -DisplayName "Bot Mercati LAN" -Direction Inbound -Protocol TCP -LocalPort 8791 -Profile Private -Action Allow
   ```
 
-- Vale dal riavvio successivo del motore.
+- Vale dal riavvio successivo del motore. Il motore è dell'attività pianificata: riavvia il PC, oppure in una PowerShell amministratore:
+
+  ```powershell
+  Stop-ScheduledTask -TaskName "BotMercati Engine" -TaskPath '\'
+  Start-ScheduledTask -TaskName "BotMercati Engine" -TaskPath '\'
+  ```
 
 ## Avvertenze
 

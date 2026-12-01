@@ -1283,3 +1283,53 @@ Plan: `$oldTaskDisabled` was set from Stop-BotMercati's return value; `finally` 
 Reality: a Ctrl+C or an error during the 20 s Wait-Process left the task disabled for good; after a robocopy failure the re-enabled task's 5-minute repetition booted a half-mirrored app; after a failure following a complete copy (e.g. 3 refused passwords) the engine stayed stopped until the next boot, silently.
 Done (both scripts, same Stop-BotMercati text): `$script:oldTaskDisabled = $true` right after `Disable-ScheduledTask` (the return value stays). install.ps1 sets `$copyStarted = $true` just before robocopy and `$copyDone = $true` after it succeeds. In `finally`, with the old task disabled and nothing registered: a copy that stopped half-way leaves the task disabled with the warning `Copia non completata: l'avvio automatico resta disattivato per non avviare un programma copiato a metà. Chiudi i programmi che usano i file in <App> e riesegui install.ps1.`; otherwise `Enable-ScheduledTask` then `Start-ScheduledTask` and `Il motore precedente è stato riavviato; riapri Bot Mercati.` The BOM is kept (P61); `-WhatIf` still prints exactly 7 lines per script (P70), checked by running both with `-WhatIf` only.
 Test: `DeliveryFilesTests.FailedUpgrade_TaskStateAndEngineAreRestored`.
+
+## Final review — minors: risk and trading (M1–M11)
+Plan: the fix list's "Fix now" minors M1–M11 (core, trading, tax texts).
+Reality and Done:
+- M1: the `IsProtective` summary now says "Ordini protettivi: saltano ogni limite tranne dati vecchi, orologio sfasato e quotazione non valida (C04)." No behaviour change.
+- M2: an Entry buy is clamped to `BudgetEur × Risk.MaxPositionWeight − current value` before sizing (CryptoBot.TryPlaceAsync and StockAdvisor.BuildSuggestion); a tighter risk weight now gives a smaller entry, not a refusal. The tests use a 3 % risk weight, not the 5 % the list suggests, because 5 % of the test budget equals the 500 € order cap and could not tell the two limits apart.
+- M3: `StrategyFactory.HistoryDays(cfg, market)` = max(400, ceil(max(SmaLong + 1, momentum lookback + 1) × (stocks 365/252, crypto 1)) + 30) days; used by the crypto daily fetch and by the stock fetch and stored read. A long SMA on stocks no longer starves the strategy.
+- M4: the backtester does not count StopExit/EmergencyStop trades in the day's order count; the buy-and-hold series is labelled "Compra e tieni (senza tasse)"; the trend strategy adds the warning "Prese di profitto valutate solo sulla chiusura giornaliera". Whole shares and the minimum stock fee (`StockWholeShares`, `StockFeeMinEur` on BacktestConfig) are opt-in, default off, and the engine's /api/backtest turns them on for stocks; the default stays off so the pinned Backtester cases keep their fractional quantities.
+- M5: TaxLedger's three ArgumentException messages are in Italian.
+- M6: a STOP issued while a sale is cancelling the emergency stop places no TakeProfit (`if (!_state.Running) return false;`).
+- M7: a halt cancels the open buys of every non-protective purpose (Entry, Pac, Rebalance). Unconfirmed cancels are retried each cycle while halted, each confirmed one journaled once as "Blocco: annullato l'ordine {id} confermato in ritardo"; the halt message ends "; annullamenti non confermati: N, ritentati a ogni ciclo."
+- M8: when the halt check is skipped because a position has no fresh quote, one `alert` per account and Rome day: "Limiti di perdita giornaliera e drawdown sospesi: manca un prezzo aggiornato per {symbols}". It names only the symbols without a fresh quote (an invalid quote already has its own per-episode alert).
+- M9: `CryptoBot.UnhaltAsync` runs the unhalt inside the cycle gate; `/api/bot/unhalt` awaits it.
+- M10: replacing the API keys while REALE is active stops the bot ("chiavi") and invalidates the reconciler (next start runs a full reconcile); `/api/bot/start` in REALE answers 409 `connection_test_required` "Esegui il test della connessione prima di avviare in REALE" until a connection test succeeds.
+- M11: `CryptoBot.StopSafelyAsync(source)` never throws; an unreachable exchange is journaled "STOP da {source}: bot fermato, ordini aperti non verificati ({msg})" (was "non annullati"). The API and Telegram use it; Telegram replies "STOP eseguito: bot fermato; ordini aperti non verificati: {msg}".
+Tests: `CryptoBotFinalReviewTests` (StopDuringTheSalesStopCancel_…, Halt_CancelsOpenBuys_…, HaltCheckSkipped_…, StopSafely_RealeWithoutKeys_…, RiskWeight3Pct_…), `StockAdvisorFinalReviewTests` (RiskWeight3Pct_EntrySuggestionSizedToIt, SmaLong350_OnStocks_…), `BacktesterTests` (Stocks_WholeSharesAndMinimumFee_WhenAsked, StopExits_DoNotUseUpTheDaysOrders), `TaxLedgerTests.Errors_AreInItalian`, `ApiFinalReviewTests.KeysReplacedInReale_…`.
+
+## Final review — minors: engine platform and security (M12–M19)
+Plan: the platform and security minors.
+Reality and Done:
+- M12: `/api/notify/test` runs the Telegram and email tests together; the email test uses a 25 s timeout (real sends keep 60 s), so the port-465 hint arrives before the UI gives up.
+- M13: `EngineMain.RunAsync` catches start-up failures, appends one scrubbed line to `<Logs>\engine-yyyyMMdd.log` and returns distinct exit codes (3 port in use, said only for Kestrel's AddressInUseException; 4 database, with a hint naming the newest backup for a corrupt or non-SQLite file; 5 other).
+- M14: the journal scrubs the current secret values from the message and the data; `OrderAck.Error` is scrubbed before it is stored.
+- M15: each SSE client records its LAN session; `LanAuth.RevokeAll` ends the LAN streams (loopback streams stay), and the ping re-checks the session.
+- M16: an empty `passwordHash` counts as no password everywhere (LAN not bound, host check, LAN login).
+- M17: the self-test reports an unreadable secrets file as a warning, without printing any value.
+- M18: forwarded headers are disabled in the host configuration, and the page token is given only on the loopback listener.
+- M19: the journal CSV guard also escapes a leading tab and carriage return.
+Tests: `NotificationHubTests.EmailTest_HangingServer_…`, `EngineHostTests` (CorruptDatabase_LogLineWritten_DistinctExitCode, EmptyPasswordHash_LanNotBound), `SelfTestTests.UnreadableSecrets_Warned_NoValuePrinted`, `ApiFinalReviewTests` (Journal_ScrubsSecretsFromMessageAndData, RevokeAll_EndsTheLanStream_…, Token_OnlyOnTheLoopbackListener_…, JournalCsv_LeadingTabAndCarriageReturn_AreEscaped).
+
+## Final review — minors: web UI (M21–M25)
+Plan: the UI minors.
+Reality and Done:
+- M21: a STOP that times out reads the status; with the bot stopped the toast says "Bot fermato; annullamento degli ordini in corso" instead of "STOP non inviato".
+- M22: positions carry `stale` and `asOf` from the quote and stale rows are dimmed; in Azioni only pending suggestions are dimmed when their data is old.
+- M23: prices below 1 show 4 significant digits, up to 8 decimals (0,00001234 €).
+- M24: not done. The singular "1 ordine azioni da confermare" would change the pinned assertion in `ApiRulingsTests` ("1 ordini azioni da confermare"), which is not on the fix list's list of pinned tests that may change. The one-line change is ready once that test may be updated.
+- M25: the SSE reconnect also refreshes the status.
+Tests: `tests/ui/format.test.mjs` (M23), `tests/ui/api.test.mjs` (M21 `stopFailureText`), `ApiFinalReviewTests.Positions_StaleAndAsOf_FromTheQuote` (M22).
+
+## Final review — minors: desktop and delivery (M26–M31)
+Plan: the desktop and delivery minors.
+Reality and Done:
+- M26: the desktop asks the engine it started to shut down every second until it accepts, the process exits or 20 s pass; only then Kill (`EngineSupervisor.RequestShutdownAsync`).
+- M27: only a missing WebView2 runtime makes the browser permanent. Any other WebView2 failure opens the browser once with "Finestra non disponibile: interfaccia aperta nel browser", and the next "Apri" tries the window again (`TrayText.WindowFallback`).
+- M28: every `-TaskName` call in install.ps1 and uninstall.ps1 also passes `-TaskPath '\'` (piped Disable/Enable act on the task object already found).
+- M29: README: Git in Requisiti, the exact `cd` line before build.ps1, the full `-WhatIf` command, an update asks for the Windows password again and the app must be reopened, how to restart the task-owned engine after an Accesso da rete change, the hidden tray icons (^). The password-change note came with F27.
+- M30: uninstall.ps1's "Scrivi SI" text warns that in REALE the open positions and emergency stops stay on the exchange unwatched. The BOM is kept; both scripts still print exactly 7 `WhatIf:` lines (run with `-WhatIf` only).
+- M31: DeliveryFilesTests pins the repetition, the 30 s delay, priority 5, the read/execute ACE, the task path, and the order Stop-Process → Disable-ScheduledTask → /api/engine/shutdown inside Stop-BotMercati in both scripts.
+Tests: `ShutdownRetryTests` (3), `WindowFallbackTests`, `DeliveryFilesTests.Scripts_FinalReviewPins`.

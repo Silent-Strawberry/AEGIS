@@ -28,7 +28,7 @@ public sealed class LanAuth
             list.RemoveAll(t => now - t >= AttemptWindow);
             if (list.Count >= MaxAttempts) return new LoginResult(false, null, "rate_limited");
             list.Add(now);
-            if (passwordHash is null) return new LoginResult(false, null, "password_not_set");
+            if (string.IsNullOrEmpty(passwordHash)) return new LoginResult(false, null, "password_not_set");   // final review M16
             if (!PasswordHasher.Verify(password, passwordHash)) return new LoginResult(false, null, "wrong_password");
             var id = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
             _sessions[id] = now + SessionLifetime;
@@ -47,5 +47,12 @@ public sealed class LanAuth
         }
     }
 
-    public void RevokeAll() { lock (_gate) _sessions.Clear(); }
+    /// <summary>Final review M15: raised after <see cref="RevokeAll"/>; the SSE hub closes the LAN streams.</summary>
+    public event Action? Revoked;
+
+    public void RevokeAll()
+    {
+        lock (_gate) _sessions.Clear();
+        Revoked?.Invoke();
+    }
 }

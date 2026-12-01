@@ -76,6 +76,9 @@ public sealed class Reconciler
     /// <summary>True only while the current mode is the one that was reconciled.</summary>
     public bool Reconciled => _reconciledMode == _state.Mode;
 
+    /// <summary>Final review M10: the next cycle runs a full reconcile (new API keys may belong to another account).</summary>
+    public void Invalidate() => _reconciledMode = null;
+
     public async Task<ReconcileReport> ReconcileAsync(CancellationToken ct)
     {
         await _sync.WaitAsync(ct).ConfigureAwait(false);
@@ -235,7 +238,7 @@ public sealed class Reconciler
     {
         var exchangeOrderId = ack.ExchangeOrderId ?? o.ExchangeOrderId;
         if (ack.State == o.State && exchangeOrderId == o.ExchangeOrderId) return false;
-        _repo.Orders.Upsert(o with { State = ack.State, ExchangeOrderId = exchangeOrderId, Error = ack.Error, UpdatedAt = now });
+        _repo.Orders.Upsert(o with { State = ack.State, ExchangeOrderId = exchangeOrderId, Error = ack.Error is { } e ? _journal.Scrub(e) : null, UpdatedAt = now });
         return true;
     }
 

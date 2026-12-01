@@ -67,7 +67,7 @@ public sealed class SecurityMiddleware
         if (path == "/api/health" || path == "/api/login") { await _next(ctx); return; }
 
         var ip = ctx.Connection.RemoteIpAddress;
-        if (ip is not null && IPAddress.IsLoopback(ip))
+        if (ip is not null && IPAddress.IsLoopback(ip) && LocalIsLoopback(ctx))
         {
             var ok = _token.Matches(req.Headers["X-BM-Token"].FirstOrDefault());
             if (!ok && HttpMethods.IsGet(req.Method) && (path == "/api/stream" || path == "/api/journal.csv"))
@@ -82,11 +82,14 @@ public sealed class SecurityMiddleware
         await Fail(ctx, 401, "unauthorized", "Accesso richiesto: ricarica la pagina o accedi.");
     }
 
+    /// <summary>Final review M18: the request came in on the loopback listener (a LAN listener's local address is the network card's).</summary>
+    public static bool LocalIsLoopback(HttpContext ctx) => ctx.Connection.LocalIpAddress is not { } local || IPAddress.IsLoopback(local);
+
     bool HostAllowed(string host, SecuritySettings sec)
     {
         var p = _options.Port.ToString(CultureInfo.InvariantCulture);
         if (host.Equals("127.0.0.1:" + p, StringComparison.OrdinalIgnoreCase) || host.Equals("localhost:" + p, StringComparison.OrdinalIgnoreCase)) return true;
-        if (!(sec.LanEnabled && sec.PasswordHash is not null)) return false;
+        if (!(sec.LanEnabled && !string.IsNullOrEmpty(sec.PasswordHash))) return false;   // final review M16: an empty hash is not set
         var suffix = ":" + sec.LanPort.ToString(CultureInfo.InvariantCulture);
         if (!host.EndsWith(suffix, StringComparison.Ordinal)) return false;
         var name = host[..^suffix.Length];

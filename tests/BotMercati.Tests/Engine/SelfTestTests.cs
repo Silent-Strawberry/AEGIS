@@ -29,6 +29,15 @@ public class SelfTestTests : IDisposable
         (code, report) = await Run(r => r.RequestUri!.Host == "query1.finance.yahoo.com" ? HttpStatusCode.TooManyRequests : HttpStatusCode.OK);
         Assert.Equal(0, code); Assert.Contains("[ATTENZIONE] query1.finance.yahoo.com", report);
     }
+    [Fact] public async Task UnreadableSecrets_Warned_NoValuePrinted()                                     // final review M17
+    {
+        new EnginePaths(_dir.Path).EnsureCreated();
+        File.WriteAllBytes(new EnginePaths(_dir.Path).SecretsFile, [1, 2, 3, 4, 5, 6, 7, 8]);
+        var (code, report) = await Run(_ => HttpStatusCode.OK);
+        Assert.Equal(0, code);
+        Assert.Contains("[ATTENZIONE] Segreti non leggibili con l'utente Windows attuale", report);
+        Assert.Equal(8, File.ReadAllBytes(new EnginePaths(_dir.Path).SecretsFile).Length);                   // read only
+    }
     [Fact] public async Task ClockSkewOver5s_ExitCode1()
     {
         var (code, report) = await Run(_ => HttpStatusCode.OK, skewMs: 6000);

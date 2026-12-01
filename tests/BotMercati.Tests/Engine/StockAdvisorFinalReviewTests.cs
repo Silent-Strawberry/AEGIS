@@ -249,6 +249,38 @@ public partial class StockAdvisorTests
         Assert.Single(f.Repo.Journal.Query(kind: "halt"));
     }
 
+    // ---- M2: a tighter risk weight gives a smaller entry ----
+
+    [Fact] public async Task RiskWeight3Pct_EntrySuggestionSizedToIt()
+    {
+        using var f = new EngineFixture(At0910.AddMinutes(20));
+        f.Config.Risk = f.Config.Risk with { MaxPositionWeight = 0.03m };
+        f.StockQuote("ENI.MI", 13.98m, 14.00m, 14.00m);
+        var s = Assert.Single(await f.Advisor(_ => S(new Signal(SignalAction.Buy, "ENI.MI", 0m, 1_000m, OrderPurpose.Entry, "ingresso"))).RunAsync(default));
+        Assert.Equal(21m, s.Quantity);                                                                    // floor(300 / 14,07)
+    }
+
+    // ---- M3: the history fetched covers the strategy's own windows ----
+
+    [Fact] public async Task SmaLong350_OnStocks_FetchesEnoughHistory_EntryPossible()
+    {
+        using var f = new EngineFixture(At0910.AddMinutes(20));
+        f.Config.Stocks.Strategy = new StrategyConfig("trend", new TrendAtrParams(SmaLong: 350), null, null);
+        var closes = new List<Candle>(); var price = 10m; var i = 0;
+        for (var d = new DateTimeOffset(2025, 4, 1, 0, 0, 0, TimeSpan.Zero); d < new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero); d = d.AddDays(1))
+        {
+            if (d.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) continue;
+            var next = price * (i++ % 2 == 0 ? 1.015m : 0.99m);
+            closes.Add(new Candle(d, price, Math.Max(price, next) * 1.01m, Math.Min(price, next) * 0.99m, next, 1000m));
+            price = next;
+        }
+        f.StockData.SetDaily("ENI.MI", closes);
+        f.StockQuote("ENI.MI", price - 0.01m, price + 0.01m, price);
+        var s = Assert.Single(await f.Advisor().RunAsync(default));
+        Assert.Equal(OrderSide.Buy, s.Side);
+        Assert.True(f.StockData.LastFrom <= new DateOnly(2026, 12, 1).AddDays(-509), $"{f.StockData.LastFrom}");   // ceil(351 × 365/252) + 30 calendar days
+    }
+
     // ---- F2: one execution = one transaction ----
 
     [Fact] public async Task MarkExecuted_CrashOnThePositionWrite_SuggestionStaysPending_NoRealization()

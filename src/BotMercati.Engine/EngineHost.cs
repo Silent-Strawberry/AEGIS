@@ -27,7 +27,7 @@ public static class EngineHost
     public static IReadOnlyList<IPEndPoint> ListenEndpoints(EngineOptions options, SecuritySettings security)
     {
         var list = new List<IPEndPoint> { new(IPAddress.Loopback, options.Port) };
-        if (security.LanEnabled && security.PasswordHash is not null) list.Add(new IPEndPoint(IPAddress.Any, security.LanPort));
+        if (security.LanEnabled && !string.IsNullOrEmpty(security.PasswordHash)) list.Add(new IPEndPoint(IPAddress.Any, security.LanPort));   // final review M16
         return list;
     }
 
@@ -54,6 +54,7 @@ public static class EngineHost
             ContentRootPath = AppContext.BaseDirectory,
             WebRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot"),
         });
+        builder.Configuration["FORWARDEDHEADERS_ENABLED"] = "false";   // final review M18: a proxy header never makes a LAN client look local
 
         var configStore = new ConfigStore(paths.ConfigFile);
         var cfg = configStore.Load();

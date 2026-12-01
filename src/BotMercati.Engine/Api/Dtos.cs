@@ -55,7 +55,7 @@ public sealed record OrderDto(string ClientOrderId, string Symbol, OrderSide Sid
     string Reason, OrderState State, DateTimeOffset CreatedAt, bool IsPaper);
 /// <summary>Final review F13: <c>EmergencyStopPlaced</c> is null in SIMULAZIONE and without a stop; in REALE <c>EmergencyStopPrice</c> is the open order's.</summary>
 public sealed record PositionDto(string Symbol, decimal Quantity, decimal AverageEntryPrice, decimal? Last, decimal? ValueEur, decimal? PnlEur, decimal? StopPrice,
-    decimal? EmergencyStopPrice, string StrategyId, bool IsPaper, bool? EmergencyStopPlaced = null);
+    decimal? EmergencyStopPrice, string StrategyId, bool IsPaper, bool? EmergencyStopPlaced = null, bool Stale = false, DateTimeOffset? AsOf = null);
 public sealed record EligibilityDto(bool Eligible, IReadOnlyList<GateCheck> Checks);
 public sealed record ModeRequest(string? Mode, string? Confirm, string? Password);
 public sealed record LiveRefusedDto(string Error, string Message, IReadOnlyList<GateCheck> Checks);

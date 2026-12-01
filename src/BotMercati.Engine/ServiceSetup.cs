@@ -122,7 +122,7 @@ public static class ServiceSetup
 
         services.AddSingleton<Func<AppConfig>>(sp => { var store = sp.GetRequiredService<ConfigStore>(); return () => store.Current; });
         services.AddSingleton(sp => BotState.Load(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
-        services.AddSingleton(sp => new Journal(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
+        services.AddSingleton(sp => new Journal(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetRequiredService<SecretStore>().CurrentValues));
         services.AddSingleton(sp => new ExchangeProvider(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<SecretStore>(),
             sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetService<ILoggerFactory>(), sp.GetRequiredService<Journal>()));
         services.AddSingleton<Func<BotMode, ICryptoExchange>>(sp => sp.GetRequiredService<ExchangeProvider>().For);
@@ -158,7 +158,8 @@ public static class ServiceSetup
         services.AddSingleton(sp => new NotificationHub(new INotifier[] { sp.GetRequiredService<TelegramNotifier>(), sp.GetRequiredService<EmailNotifier>() },
             sp.GetRequiredService<IClock>(), sp.GetService<ILogger<NotificationHub>>()));
 
-        services.AddSingleton(sp => new SseHub(sp.GetRequiredService<IOptions<HttpJsonOptions>>().Value.SerializerOptions, sp.GetRequiredService<IHostApplicationLifetime>()));
+        services.AddSingleton(sp => new SseHub(sp.GetRequiredService<IOptions<HttpJsonOptions>>().Value.SerializerOptions, sp.GetRequiredService<IHostApplicationLifetime>(),
+            sp.GetService<Security.LanAuth>()));
         services.AddSingleton(sp => new ApiViews(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<MarketDataHub>(),
             sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetRequiredService<IFxRates>(),
             sp.GetService<EngineOptions>(), sp.GetService<EnginePaths>()));

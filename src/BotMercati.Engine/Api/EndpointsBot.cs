@@ -19,8 +19,11 @@ internal static class EndpointsBot
     {
         api.MapGet("/status", (ApiViews views) => Results.Ok(views.Status()));
 
-        api.MapPost("/bot/start", (CryptoBot bot, ApiViews views, SseHub sse) =>
+        api.MapPost("/bot/start", (CryptoBot bot, BotState state, ConfigStore store, ApiViews views, SseHub sse) =>
         {
+            // final review M10: REALE starts only on keys whose connection test passed
+            if (state.Mode == BotMode.Live && !store.Current.Crypto.LastTestOk)
+                return ApiHelpers.Error(409, "connection_test_required", "Esegui il test della connessione prima di avviare in REALE");
             bot.Start("ui");
             return StatusChanged(views, sse);
         });
@@ -36,7 +39,7 @@ internal static class EndpointsBot
             var (body, err) = await ApiHelpers.ReadJsonAsync<PasswordBody>(ctx);
             if (err is not null) return err;
             if (ApiHelpers.RequirePassword(store.Current, body?.Password) is { } denied) return denied;
-            bot.Unhalt("ui");
+            await bot.UnhaltAsync("ui", CancellationToken.None);                          // final review M9: between two cycles
             await stocks.UnhaltAsync("ui", CancellationToken.None);                       // final review F23: both markets
             return StatusChanged(views, sse);
         });
@@ -82,14 +85,7 @@ internal static class EndpointsBot
     /// STOP that never fails the request: Running is false before any exchange call. A closed browser never cancels it, and
     /// REALE without keys (fix round 1, R12) only journals that open orders could not be cancelled.
     /// </summary>
-    public static async Task StopAsync(CryptoBot bot, Journal journal, string source)
-    {
-        try { await bot.StopAsync(source, CancellationToken.None); }
-        catch (ExchangeException e)
-        {
-            journal.Write("stop", $"STOP da {source}: bot fermato, ordini aperti non annullati ({e.Message})", MarketKind.Crypto, null, new { source });
-        }
-    }
+    public static async Task StopAsync(CryptoBot bot, Journal journal, string source) => await bot.StopSafelyAsync(source);   // final review M11
 
     public static IResult StatusChanged(ApiViews views, SseHub sse)
     {

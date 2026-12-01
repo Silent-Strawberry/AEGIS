@@ -31,7 +31,7 @@ function Stop-BotMercati {
     Get-Process BotMercati.Desktop -ErrorAction SilentlyContinue | Stop-Process -Force
     # Disabled before the engine stops: the task's 5-minute repetition and restart-on-failure must not start it again mid-way.
     $disabled = $false
-    $task = Get-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue
+    $task = Get-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -ErrorAction SilentlyContinue
     # $script:oldTaskDisabled is set at once (final review F29): a Ctrl+C or an error during the 20 s wait still re-enables it
     if ($task -and $task.State -ne 'Disabled') { $task | Disable-ScheduledTask | Out-Null; $disabled = $true; $script:oldTaskDisabled = $true }
     try {
@@ -41,7 +41,7 @@ function Stop-BotMercati {
             Wait-Process BotMercati.Engine -Timeout 20 -ErrorAction SilentlyContinue
         }
     } catch { }
-    Stop-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue | Out-Null
+    Stop-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -ErrorAction SilentlyContinue | Out-Null
     Get-Process BotMercati.Engine -ErrorAction SilentlyContinue | Stop-Process -Force
     $disabled
 }
@@ -128,7 +128,7 @@ try {
             try { $sid = ([Security.Principal.NTAccount]$cred.UserName).Translate([Security.Principal.SecurityIdentifier]) } catch { $sid = $null }
             if ($sid -ne $me) { Write-Warning "La password deve essere quella dell'utente che usa Bot Mercati. (tentativo $attempt di 3)"; continue }
             try {
-                Register-ScheduledTask -TaskName 'BotMercati Engine' -Description 'Motore di Bot Mercati (24/7)' -Action $action -Trigger $trigger -Settings $settings `
+                Register-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -Description 'Motore di Bot Mercati (24/7)' -Action $action -Trigger $trigger -Settings $settings `
                     -User $cred.UserName -Password $cred.GetNetworkCredential().Password -RunLevel Limited -Force | Out-Null
                 $registered = $true
             } catch {
@@ -138,7 +138,7 @@ try {
         if (-not $registered) { throw "Password non accettata: attività non registrata. Riesegui install.ps1." }
 
         # On Windows 10 an omitted repetition duration means "indefinitely"; clear it if Windows stored one.
-        $task = Get-ScheduledTask -TaskName $TaskName
+        $task = Get-ScheduledTask -TaskName $TaskName -TaskPath '\'
         if ($task.Triggers[0].Repetition.Duration) {
             $task.Triggers[0].Repetition.Duration = ''
             Set-ScheduledTask -InputObject $task -User $cred.UserName -Password $cred.GetNetworkCredential().Password | Out-Null
@@ -160,8 +160,8 @@ try {
             Write-Warning "Copia non completata: l'avvio automatico resta disattivato per non avviare un programma copiato a metà. Chiudi i programmi che usano i file in $App e riesegui install.ps1."
         } else {
             try {
-                Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Enable-ScheduledTask | Out-Null
-                Start-ScheduledTask -TaskName $TaskName
+                Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop | Enable-ScheduledTask | Out-Null
+                Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
                 Write-Host "Il motore precedente è stato riavviato; riapri Bot Mercati."
             }
             catch { Write-Warning "Attività ""$TaskName"" non riattivata: $($_.Exception.Message)" }
@@ -176,7 +176,7 @@ if ($PSCmdlet.ShouldProcess("$RunKey\BotMercati", "Imposta l'avvio dell'app all'
 
 # 9. Start the engine now and wait for /api/health (never under -WhatIf, ruling P70).
 if ($PSCmdlet.ShouldProcess($TaskName, 'Avvia il motore')) {
-    Start-ScheduledTask -TaskName $TaskName
+    Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
     $health = $null
     $deadline = (Get-Date).AddSeconds(30)
     while (-not $health -and (Get-Date) -lt $deadline) {

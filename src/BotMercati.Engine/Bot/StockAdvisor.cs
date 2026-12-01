@@ -174,7 +174,13 @@ public sealed partial class StockAdvisor
         var protective = RiskManager.IsProtective(signal.Purpose);
         var capped = false;
         decimal qty;
-        if (side == OrderSide.Buy) qty = Math.Floor(Math.Min(signal.BuyAmountEur, cfg.Risk.MaxOrderEur) / unitEur);   // ruling P29
+        if (side == OrderSide.Buy)
+        {
+            var amount = Math.Min(signal.BuyAmountEur, cfg.Risk.MaxOrderEur);                                       // ruling P29
+            if (signal.Purpose == OrderPurpose.Entry)                                                              // final review M2
+                amount = Math.Min(amount, cfg.Stocks.BudgetEur * cfg.Risk.MaxPositionWeight - values.GetValueOrDefault(symbol));
+            qty = Math.Floor(Math.Max(0m, amount) / unitEur);
+        }
         else
         {
             qty = Math.Floor(signal.SellFraction >= 1m ? pos!.Quantity : pos!.Quantity * signal.SellFraction);   // whole shares only
@@ -293,6 +299,7 @@ public sealed partial class StockAdvisor
     async Task<(List<Candle> Candles, bool Stale)> CompletedCandlesAsync(string symbol, DateOnly today, DateOnly romeDay, CancellationToken ct)
     {
         var now = _clock.UtcNow;
+        var days = StrategyFactory.HistoryDays(_config().Stocks.Strategy, MarketKind.Stock);   // final review M3
         var dayKey = $"stock.candles:{symbol}";
         var romeText = romeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         _daily.TryGetValue(symbol, out var cached);
@@ -300,7 +307,7 @@ public sealed partial class StockAdvisor
         {
             if (_repo.Kv.Get(dayKey) == romeText)                                                   // fetched today before a restart
             {
-                var stored = _repo.Candles.Get(CandleSource, symbol, now.AddDays(-400)).ToList();
+                var stored = _repo.Candles.Get(CandleSource, symbol, now.AddDays(-days)).ToList();
                 if (stored.Count > 0) _daily[symbol] = cached = (romeDay, stored);
             }
         }
@@ -310,7 +317,7 @@ public sealed partial class StockAdvisor
             if (!retry)
             {
                 _attempt[symbol] = now;
-                var fetched = await _data.GetDailyAsync(symbol, today.AddDays(-400), ct).ConfigureAwait(false);
+                var fetched = await _data.GetDailyAsync(symbol, today.AddDays(-days), ct).ConfigureAwait(false);
                 if (fetched.Count > 0)
                 {
                     _repo.Candles.Upsert(CandleSource, symbol, fetched);

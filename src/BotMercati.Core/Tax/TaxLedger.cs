@@ -31,9 +31,9 @@ public sealed class TaxLedger
         _opening = new List<CarriedLoss>();
         foreach (var l in openingLosses ?? Array.Empty<CarriedLoss>())
         {
-            if (l.RemainingEur < 0m) throw new ArgumentException("RemainingEur must not be negative.", nameof(openingLosses));
+            if (l.RemainingEur < 0m) throw new ArgumentException("Le minusvalenze residue non possono essere negative", nameof(openingLosses));
             if (l.Basket == Basket.Crypto && l.YearRealized < TaxRates.FirstCryptoLossYear)
-                throw new ArgumentException($"Crypto losses before {TaxRates.FirstCryptoLossYear} are not carried.", nameof(openingLosses));
+                throw new ArgumentException($"Le minusvalenze crypto prima del {TaxRates.FirstCryptoLossYear} non sono riportabili", nameof(openingLosses));
             Add(_opening, l.Basket, l.YearRealized, l.RemainingEur);
         }
         _ammLosses = new List<CarriedLoss>(_opening);
@@ -57,7 +57,7 @@ public sealed class TaxLedger
     public TaxOutcome Record(Realization r)
     {
         if (_lastDate is { } last && r.Date < last)
-            throw new ArgumentException("Realizations must be recorded in chronological order.", nameof(r));
+            throw new ArgumentException("Le realizzazioni vanno registrate in ordine di data", nameof(r));
 
         var gain = Round(r.ProceedsEur - r.CostEur - (TaxRates.FeesDeductible(r.Category) ? r.FeesEur : 0m));
         var outcome = Regime == TaxRegime.Amministrato ? RecordAmministrato(r, gain) : RecordDichiarativo(r, gain);

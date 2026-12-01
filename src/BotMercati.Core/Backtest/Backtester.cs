@@ -16,6 +16,7 @@ public static class Backtester
     const string FewDataWarning = "Pochi dati: meno di 300 candele";
     const string OverfitWarning = "Ottimizzare sul passato non garantisce risultati futuri.";
     const string SellCappedWarning = "Vendite ridotte al massimo per ordine";
+    const string CloseOnlyTakeProfitWarning = "Prese di profitto valutate solo sulla chiusura giornaliera";   // final review M4
     const int MinCandles = 300;
 
     public static BacktestResult Run(BacktestConfig cfg)
@@ -166,6 +167,7 @@ public static class Backtester
             if (haltWarning is not null) warnings.Add(haltWarning);
             if (refused > 0) warnings.Add($"Ordini rifiutati dai limiti di rischio: {refused}");
             if (sellCapped) warnings.Add(SellCappedWarning);
+            if (strategy.Id == "trend") warnings.Add(CloseOnlyTakeProfitWarning);
             warnings.Add(OverfitWarning);
 
             return new BacktestResult(curve, trades, stats, bhStats, taxesPaid, oos, warnings);
@@ -214,12 +216,13 @@ public static class Backtester
             var price = c.Open * (1 + cfg.SlippageRate);
             var spend = Math.Min(Math.Min(s.BuyAmountEur, cash), cfg.Limits.MaxOrderEur);
             if (spend <= 0) return;                                                     // ruling P04
-            var qty = Floor(spend / (price * (1 + cfg.FeeRate)));
+            var qty = Shares(inst, spend / (price * (1 + cfg.FeeRate)));
+            while (qty > 0 && qty * price + Fee(inst, qty * price) > spend) qty = Shares(inst, qty - 1);   // M4: the minimum fee fits too
             if (qty <= 0) return;                                                       // ruling P04
             var pos = positions.GetValueOrDefault(sym);
             if (!Allowed(sym, c, OrderSide.Buy, qty, price, s.Purpose, s.Reason, ((pos?.Quantity ?? 0m) + qty) * price)) return;
 
-            var fee = qty * price * cfg.FeeRate;
+            var fee = Fee(inst, qty * price);
             cash -= qty * price + fee;
             var ledger = ledgers[sym];
             ledger.Buy(c.Time, qty, qty * price + (TaxRates.FeesDeductible(inst.TaxCategory) ? fee : 0m));   // ruling P09
@@ -240,17 +243,17 @@ public static class Backtester
             var sym = inst.Symbol;
             if (!positions.TryGetValue(sym, out var pos)) return false;                 // ruling P04
             var ledger = ledgers[sym];
-            qty = Math.Min(qty, ledger.Quantity);
+            qty = Math.Min(Shares(inst, qty), ledger.Quantity);
             var capped = false;
             if (!RiskManager.IsProtective(purpose) && price > 0)                        // ruling C01: stop exits are never capped
             {
-                var cap = Floor(cfg.Limits.MaxOrderEur / price);
+                var cap = Shares(inst, cfg.Limits.MaxOrderEur / price);
                 if (cap < qty) { qty = cap; capped = true; }
             }
             if (qty <= 0) return false;                                                 // ruling P04
             if (!Allowed(sym, c, OrderSide.Sell, qty, price, purpose, reason, (pos.Quantity - qty) * price)) return false;
 
-            var fee = qty * price * cfg.FeeRate;
+            var fee = Fee(inst, qty * price);
             cash += qty * price - fee;
             var cost = ledger.Sell(c.Time, qty);
             var taxEur = 0m;
@@ -268,7 +271,7 @@ public static class Backtester
                 TakeProfitStepsDone = pos.TakeProfitStepsDone + (purpose == OrderPurpose.TakeProfit ? 1 : 0),
             };
             sellCapped |= capped;
-            Record(new BacktestTrade(c.Time, sym, OrderSide.Sell, qty, price, fee, taxEur, reason));
+            Record(new BacktestTrade(c.Time, sym, OrderSide.Sell, qty, price, fee, taxEur, reason), purpose);
             return true;
         }
 
@@ -292,10 +295,15 @@ public static class Backtester
         RiskContext Context(decimal positionValueAfter, Quote quote, DateTimeOffset now) =>
             new(cfg.InitialCapitalEur, equity, peak, dayStart, ordersToday, positionValueAfter, quote, now, 0, halted, false);
 
-        void Record(BacktestTrade t)
+        void Record(BacktestTrade t, OrderPurpose purpose = OrderPurpose.Entry)
         {
             trades.Add(t);
-            ordersToday++;
+            if (!RiskManager.IsProtective(purpose)) ordersToday++;                     // final review M4: as live (A2), stops never use up the day's orders
         }
+
+        // final review M4: whole shares and the broker's minimum fee for stocks (when the config asks for it)
+        decimal Shares(Instrument inst, decimal q) => cfg.StockWholeShares && inst.Market == MarketKind.Stock ? Math.Floor(q) : Floor(q);
+        decimal Fee(Instrument inst, decimal notional) => inst.Market == MarketKind.Stock && cfg.StockFeeMinEur > 0
+            ? Math.Max(notional * cfg.FeeRate, cfg.StockFeeMinEur) : notional * cfg.FeeRate;
     }
 }

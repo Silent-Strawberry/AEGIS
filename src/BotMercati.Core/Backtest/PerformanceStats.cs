@@ -5,7 +5,10 @@ using BotMercati.Core.Tax;
 
 namespace BotMercati.Core.Backtest;
 
-public sealed record BacktestConfig(IReadOnlyList<Instrument> Instruments, IReadOnlyDictionary<string, IReadOnlyList<Candle>> Daily, StrategyConfig Strategy, decimal InitialCapitalEur, decimal FeeRate, decimal SlippageRate, bool ApplyTaxes, TaxRegime Regime, RiskLimits Limits, double InSampleFraction = 1.0);
+/// <param name="StockWholeShares">Final review M4: stocks trade whole shares only (the engine's backtests set it).</param>
+/// <param name="StockFeeMinEur">Final review M4: a stock order's fee is max(rate × notional, this).</param>
+public sealed record BacktestConfig(IReadOnlyList<Instrument> Instruments, IReadOnlyDictionary<string, IReadOnlyList<Candle>> Daily, StrategyConfig Strategy, decimal InitialCapitalEur, decimal FeeRate, decimal SlippageRate, bool ApplyTaxes, TaxRegime Regime, RiskLimits Limits, double InSampleFraction = 1.0,
+    bool StockWholeShares = false, decimal StockFeeMinEur = 0m);
 public sealed record BacktestTrade(DateTimeOffset Time, string Symbol, OrderSide Side, decimal Quantity, decimal Price, decimal Fee, decimal TaxEur, string Reason);
 public sealed record EquityPoint(DateTimeOffset Time, decimal Equity, decimal BuyAndHold);
 public sealed record PerformanceStats(double Cagr, double MaxDrawdown, double Sharpe, double WinRate, double Exposure, int TradeCount, decimal FinalEquity);

@@ -194,7 +194,7 @@ export function equityChart(canvas, points, { splitIndex } = {}) {
     times: points.map(p => p.time),
     series: [
       { label: 'Strategia', values: points.map(p => num(p.equity)), color: css('--accent') },
-      { label: 'Compra e tieni', values: points.map(p => num(p.buyAndHold)), color: css('--text-3'), dashed: true },
+      { label: 'Compra e tieni (senza tasse)', values: points.map(p => num(p.buyAndHold)), color: css('--text-3'), dashed: true },
     ],
     yFormat: v => eur(v, 0),
     splitIndex,

@@ -6,6 +6,9 @@ using BotMercati.Engine.Config;
 using BotMercati.Engine.Data;
 using BotMercati.Engine.Exchange;
 using BotMercati.Tests.Core;
+using BotMercati.Core.Time;
+using BotMercati.Engine.Security;
+using System.Net;
 
 namespace BotMercati.Tests.Engine;
 
@@ -192,6 +195,93 @@ public partial class ApiRulingsTests
         Assert.DoesNotContain(j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()), w => w!.StartsWith("Mancano candele"));
     }
 
+    // ---- M10: keys replaced while REALE is active ----
+
+    [Fact] public async Task KeysReplacedInReale_BotStopped_FullReconcileNext_StartNeedsANewTest()
+    {
+        await using var c = await Start(cfg => { cfg.Crypto.ExchangeId = "kraken"; cfg.Crypto.LastTestOk = true; }, password: true);
+        var state = c.S<BotState>(); state.Mode = BotMode.Live; state.Running = true; state.Save(c.Repo);
+        await c.S<Reconciler>().ReconcileAsync(default);
+        Assert.True(c.S<Reconciler>().Reconciled);
+        await Expect(c.Send(Put, "/api/crypto/connection", new { exchangeId = "kraken", apiKey = "KEY-NEW-0000-1111", secret = "SECRET-NEW-2222", noWithdrawAck = true, password = Pw }), 200);
+        Assert.False(state.Running);
+        Assert.False(c.S<Reconciler>().Reconciled);                                                         // the next start reconciles in full
+        Assert.Contains(c.Repo.Journal.Query(kind: "stop"), e => e.Message.StartsWith("STOP da chiavi"));
+        var j = await Expect(c.Send(Post, "/api/bot/start"), 409, "connection_test_required");
+        Assert.Equal("Esegui il test della connessione prima di avviare in REALE", j.GetProperty("message").GetString());
+        state.Mode = BotMode.Paper; state.Save(c.Repo);
+        await Expect(c.Send(Post, "/api/bot/start"), 200);                                                  // SIMULAZIONE needs no test
+    }
+
+    // ---- M14, M15, M18, M19: platform and security ----
+
+    [Fact] public void Journal_ScrubsSecretsFromMessageAndData()                                          // M14
+    {
+        using var f = new EngineFixture(T0);
+        var journal = new Journal(f.Repo, f.Clock, () => ["SEGRETO-ABCD-1234"]);
+        journal.Write("alert", "Errore: chiave SEGRETO-ABCD-1234 rifiutata", data: new { detail = "key=SEGRETO-ABCD-1234" });
+        var e = Assert.Single(f.Repo.Journal.Query(kind: "alert"));
+        Assert.DoesNotContain("SEGRETO-ABCD-1234", e.Message); Assert.DoesNotContain("SEGRETO-ABCD-1234", e.DataJson);
+    }
+    [Fact] public async Task RevokeAll_EndsTheLanStream_LoopbackStreamStays()                             // M15
+    {
+        var clock = new FakeClock(T0); var lan = new LanAuth(clock);
+        var session = lan.TryLogin("192.168.1.20", Pw, PasswordHasher.Hash(Pw)).SessionId!;
+        var hub = new SseHub(new System.Text.Json.JsonSerializerOptions(), new NeverStopping(), lan);
+        Microsoft.AspNetCore.Http.DefaultHttpContext Ctx(string ip)
+        {
+            var ctx = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            ctx.Connection.RemoteIpAddress = IPAddress.Parse(ip);
+            ctx.Request.Headers.Cookie = $"bm_session={session}";
+            ctx.Response.Body = new MemoryStream();
+            return ctx;
+        }
+        using var stopLocal = new CancellationTokenSource();
+        var local = Ctx("127.0.0.1"); local.RequestAborted = stopLocal.Token;
+        var lanStream = hub.HandleAsync(Ctx("192.168.1.20"));
+        var localStream = hub.HandleAsync(local);
+        for (var i = 0; i < 200 && hub.ClientCount < 2; i++) await Task.Delay(10);
+        Assert.Equal(2, hub.ClientCount);
+        lan.RevokeAll();
+        await lanStream.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(localStream.IsCompleted);
+        stopLocal.Cancel(); await localStream.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+    sealed class NeverStopping : Microsoft.Extensions.Hosting.IHostApplicationLifetime
+    {
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => CancellationToken.None;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() { }
+    }
+    [Fact] public async Task Token_OnlyOnTheLoopbackListener_ForwardedHeadersIgnored()                    // M18
+    {
+        await using var c = await Start();
+        async Task<string> TokenOf(string? remote, string? local, string? forwardedFor)
+        {
+            var r = c.H.Req(Get, "/", withToken: false, remoteIp: remote);
+            if (local is not null) r.Headers.Add("X-Test-Local-Ip", local);
+            if (forwardedFor is not null) r.Headers.Add("X-Forwarded-For", forwardedFor);
+            var html = await (await c.H.Client.SendAsync(r)).Content.ReadAsStringAsync();
+            return System.Text.RegularExpressions.Regex.Match(html, "bm-token\" content=\"([0-9a-f]*)\"").Groups[1].Value;
+        }
+        Assert.Equal(c.H.Token, await TokenOf(null, "127.0.0.1", null));
+        Assert.Equal("", await TokenOf(null, "192.168.1.10", null));                                         // arrived on the LAN listener
+        Assert.Equal("", await TokenOf("192.168.1.50", null, "127.0.0.1"));                                 // a forwarded header never makes it local
+        Assert.Equal("false", c.H.App.Configuration["FORWARDEDHEADERS_ENABLED"]);
+        var api = c.H.Req(Get, "/api/status"); api.Headers.Add("X-Test-Local-Ip", "192.168.1.10");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await c.H.Client.SendAsync(api)).StatusCode);              // the token branch too
+    }
+    [Fact] public async Task JournalCsv_LeadingTabAndCarriageReturn_AreEscaped()                          // M19
+    {
+        await using var c = await Start();
+        c.S<Journal>().Write("manual", "\t=1+1");
+        c.S<Journal>().Write("manual", "\r=2+2");
+        var csv = await (await c.H.Client.SendAsync(c.H.Req(Get, $"/api/journal.csv?token={c.H.Token}", withToken: false))).Content.ReadAsStringAsync();
+        Assert.Contains("'\t=1+1", csv);
+        Assert.Contains("\"'\r=2+2\"", csv);
+    }
+
     // ---- F27: the autostart view shows the task's last result ----
 
     [Fact] public void AutostartMapping_LastResultInHex()
@@ -248,5 +338,22 @@ public partial class ApiRulingsTests
         c.Clock.Advance(TimeSpan.FromMinutes(10)); c.Ex.SetQuote("BTC/EUR", 59.9m, 60.1m, 60m);
         await bot.RunCycleAsync(default);
         Assert.True(state.Halted);
+    }
+
+    // ---- M22: a position row says whether its price is stale ----
+
+    [Fact] public async Task Positions_StaleAndAsOf_FromTheQuote()
+    {
+        await using var c = await Start(cfg => cfg.Crypto.Watchlist = []);
+        c.Repo.Positions.Upsert(new PositionState("BTC/EUR", 1m, 100m, 100m, 9m, 0, "trend", true), isPaper: true);
+        c.Repo.Positions.Upsert(new PositionState("ETH/EUR", 1m, 50m, 50m, 5m, 0, "trend", true), isPaper: true);
+        var now = c.Clock.UtcNow;
+        c.S<BotMercati.Engine.Market.MarketDataHub>().UpdateQuote(MarketKind.Crypto, "BTC/EUR", new Quote("BTC/EUR", 129.9m, 130.1m, 130m, now), null);
+        var list = (await c.Read("/api/crypto/positions")).EnumerateArray().ToDictionary(p => p.GetProperty("symbol").GetString()!);
+        Assert.Equal((false, now), (list["BTC/EUR"].GetProperty("stale").GetBoolean(), list["BTC/EUR"].GetProperty("asOf").GetDateTimeOffset()));
+        Assert.Equal((true, System.Text.Json.JsonValueKind.Null), (list["ETH/EUR"].GetProperty("stale").GetBoolean(), list["ETH/EUR"].GetProperty("asOf").ValueKind));
+        c.Clock.Advance(TimeSpan.FromMinutes(30));
+        list = (await c.Read("/api/crypto/positions")).EnumerateArray().ToDictionary(p => p.GetProperty("symbol").GetString()!);
+        Assert.True(list["BTC/EUR"].GetProperty("stale").GetBoolean());                        // the same quote, now too old
     }
 }

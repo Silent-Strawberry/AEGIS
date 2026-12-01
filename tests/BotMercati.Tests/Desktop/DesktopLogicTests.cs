@@ -158,3 +158,42 @@ public class DesktopLogTests
         Assert.EndsWith("2026-12-01T07:06:09Z seconda riga" + Environment.NewLine, File.ReadAllText(F("desktop-20261201.log")));
     }
 }
+// Final review M26: the desktop asks the engine to shut down every second until it accepts, exits or the deadline passes.
+public class ShutdownRetryTests
+{
+    [Fact] public async Task RefusedThreeTimes_AskedAgainUntilAccepted()
+    {
+        var calls = 0;
+        var accepted = await EngineSupervisor.RequestShutdownAsync(_ => Task.FromResult(++calls > 3), () => false,
+            TimeSpan.FromMilliseconds(10), TimeSpan.FromSeconds(20), CancellationToken.None);
+        Assert.True(accepted);
+        Assert.Equal(4, calls);
+    }
+
+    [Fact] public async Task EngineExited_StopsAsking()
+    {
+        var calls = 0;
+        var accepted = await EngineSupervisor.RequestShutdownAsync(_ => { calls++; return Task.FromResult(false); }, () => calls >= 2,
+            TimeSpan.FromMilliseconds(10), TimeSpan.FromSeconds(20), CancellationToken.None);
+        Assert.False(accepted);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact] public async Task DeadlinePassed_GivesUp()
+    {
+        var calls = 0;
+        var accepted = await EngineSupervisor.RequestShutdownAsync(_ => { calls++; return Task.FromResult(false); }, () => false,
+            TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(60), CancellationToken.None);
+        Assert.False(accepted);
+        Assert.InRange(calls, 2, 7);
+    }
+}
+// Final review M27: only a missing WebView2 runtime makes the browser permanent.
+public class WindowFallbackTests
+{
+    [Fact] public void RuntimeMissing_BrowserOnly_OtherFailure_TriesTheWindowAgain()
+    {
+        Assert.Equal((true, "Runtime WebView2 non trovato: Bot Mercati si apre nel browser predefinito."), TrayText.WindowFallback(true));
+        Assert.Equal((false, "Finestra non disponibile: interfaccia aperta nel browser"), TrayText.WindowFallback(false));
+    }
+}

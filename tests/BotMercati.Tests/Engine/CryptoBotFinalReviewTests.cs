@@ -371,6 +371,86 @@ public partial class CryptoBotTests
         Assert.Equal(OrderState.Cancelled, f.Repo.Orders.GetByClientId("lost-2")!.State);
     }
 
+    // ---- M6: STOP during the emergency-stop cancel of a sale ----
+
+    [Fact] public async Task StopDuringTheSalesStopCancel_NoTakeProfit_EmergencyStopForTheWholePosition()
+    {
+        using var f = new EngineFixture(T0, live: true);
+        f.Ex.Balances["BTC"] = 1m; f.SeedPosition(Held());
+        var ex = new HookedExchange(f.Ex);
+        var bot = BotOn(f, ex, (s, p) => None(s));
+        f.Quote("BTC/EUR", 105m); await bot.RunCycleAsync(default);                                         // emergency stop for 1
+        Task<int>? stop = null;
+        ex.BeforeCancel = () => stop ??= bot.StopAsync("ui", default);
+        f.Clock.Advance(TimeSpan.FromMinutes(6)); f.Quote("BTC/EUR", 118.5m); await bot.RunCycleAsync(default);   // +2R: the take-profit cancels the stop first
+        await stop!;
+        Assert.DoesNotContain(f.Ex.Placed, o => o.Purpose == OrderPurpose.TakeProfit);
+        Assert.Equal(1m, Assert.Single(f.Repo.Orders.GetOpen(isPaper: false), o => o.Request.Purpose == OrderPurpose.EmergencyStop).Request.Quantity);
+    }
+
+    // ---- M7: the halt cancels every open buy and retries the unconfirmed ones ----
+
+    [Fact] public async Task Halt_CancelsOpenBuys_UnconfirmedCancelRetriedNextCycle()
+    {
+        var t = new DateTimeOffset(2026, 12, 1, 23, 0, 0, TimeSpan.Zero);
+        using var f = new EngineFixture(t);
+        f.Config.Crypto.Watchlist = ["BTC/EUR", "ETH/EUR"];
+        f.SeedPosition(new PositionState("BTC/EUR", 10m, 100m, 100m, 0m, 0, "manual", true));
+        var pac = new OrderRequest("bm-pac", "ETH/EUR", OrderSide.Buy, 1m, 49m, OrderPurpose.Pac, "pac");
+        f.Repo.Orders.Upsert(new OrderRecord(pac, f.Ex.ExchangeId, true, OrderState.Open, null, 0m, null, null, t, t));
+        await f.Ex.PlaceLimitOrderAsync(pac, default);
+        var bot = f.NewBot(_ => S((s, p) => None(s)));
+        f.Quote("BTC/EUR", 100m); f.Quote("ETH/EUR", 50m); await bot.RunCycleAsync(default);
+        f.Ex.FailNext(nameof(ICryptoExchange.CancelOrderAsync), new ExchangeException("timeout", transient: true));
+        f.Clock.Set(t.AddMinutes(70)); f.Quote("BTC/EUR", 60m); f.Quote("ETH/EUR", 50m); await bot.RunCycleAsync(default);   // −400 €: halt
+        Assert.True(f.State.Halted);
+        Assert.EndsWith("annullamenti non confermati: 1, ritentati a ogni ciclo.", Assert.Single(f.Repo.Journal.Query(kind: "halt")).Message);
+        f.Clock.Advance(TimeSpan.FromSeconds(60)); f.Quote("BTC/EUR", 60m); f.Quote("ETH/EUR", 50m); await bot.RunCycleAsync(default);
+        Assert.Equal(OrderState.Cancelled, f.Repo.Orders.GetByClientId("bm-pac")!.State);
+        Assert.Contains(f.Repo.Journal.Query(kind: "halt"), e => e.Message == "Blocco: annullato l'ordine bm-pac confermato in ritardo");
+    }
+
+    // ---- M8: halts suspended without a fresh price are said once a day ----
+
+    [Fact] public async Task HaltCheckSkipped_PositionWithoutAFreshPrice_OneAlertPerDay()
+    {
+        using var f = new EngineFixture(T0);
+        f.Config.Crypto.Watchlist = ["BTC/EUR"];
+        f.SeedPosition(new PositionState("ETH/EUR", 1m, 50m, 50m, 0m, 0, "manual", true));
+        f.Quote("BTC/EUR", 100m); f.Quote("ETH/EUR", 50m, at: T0.AddSeconds(-200));                          // ETH's last price is 200 s old
+        var bot = f.NewBot(_ => S((s, p) => None(s)));
+        for (var i = 0; i < 2; i++) { await bot.RunCycleAsync(default); f.Clock.Advance(TimeSpan.FromSeconds(30)); f.Quote("BTC/EUR", 100m); }
+        Assert.Single(f.Repo.Journal.Query(kind: "alert"), e => e.Message == "Limiti di perdita giornaliera e drawdown sospesi: manca un prezzo aggiornato per ETH/EUR");
+    }
+
+    // ---- M11: STOP never fails, and says when open orders could not be checked ----
+
+    [Fact] public async Task StopSafely_RealeWithoutKeys_BotStopped_OrdersNotVerified()
+    {
+        using var f = new EngineFixture(T0, live: true);
+        f.State = BotState.Load(f.Repo, f.Clock);
+        f.Reconciler = new Reconciler(_ => throw new ExchangeException("Chiavi API non impostate", transient: false), f.Repo, f.Journal, f.State, () => f.Config, f.Clock);
+        var bot = new CryptoBot(_ => throw new ExchangeException("Chiavi API non impostate", transient: false), f.Reconciler, f.Repo, f.Journal, f.Hub, f.State, () => f.Config, f.Clock);
+        var cmds = new BotMercati.Engine.Notify.BotCommands(bot, f.Advisor(), f.Repo, f.State, f.Clock);
+        Assert.Equal("STOP eseguito: bot fermato; ordini aperti non verificati: Chiavi API non impostate", await cmds.StopAsync(default));
+        Assert.False(f.State.Running);
+        Assert.Equal("STOP da telegram: bot fermato, ordini aperti non verificati (Chiavi API non impostate)", Assert.Single(f.Repo.Journal.Query(kind: "stop")).Message);
+        var (n, error) = await bot.StopSafelyAsync("ui");
+        Assert.Equal((0, "Chiavi API non impostate"), (n, error));
+    }
+
+    // ---- M2: a tighter risk weight gives a smaller entry, not a refusal ----
+
+    [Fact] public async Task RiskWeight3Pct_StrategyWeight10Pct_EntryOfAbout3PctOfTheBudget()
+    {
+        using var f = new EngineFixture(T0);
+        f.Config.Risk = f.Config.Risk with { MaxPositionWeight = 0.03m };                                  // 300 €, below the 500 € order cap
+        var bot = f.NewBot(_ => S((s, p) => new Signal(SignalAction.Buy, s.Instrument.Symbol, 0m, 1_000m, OrderPurpose.Entry, "ingresso", s.Quote.Last - 9m)));
+        f.Quote("BTC/EUR", 100m); await bot.RunCycleAsync(default);
+        var o = Assert.Single(f.Ex.Placed);
+        Assert.InRange(o.Quantity * o.LimitPrice, 297m, 300m);
+    }
+
     // ---- F2: one fill = one transaction ----
 
     [Fact] public async Task ApplyFill_CrashBeforeThePositionWrite_PersistsNothing_NextSyncAppliesOnce()

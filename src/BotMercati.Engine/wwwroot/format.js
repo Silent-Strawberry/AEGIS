@@ -36,8 +36,9 @@ export function currencyOf(symbol) {
 }
 export function price(symbol, v) {
   const currency = currencyOf(symbol);
-  const d = ok(v) && Math.abs(v) < 1 ? 4 : 2;
-  return fmt(v, { style: 'currency', currency, minimumFractionDigits: d, maximumFractionDigits: d });
+  // final review M23: below 1 the significant digits count (0,00001234 € stays readable), up to 8 decimals
+  if (ok(v) && v !== 0 && Math.abs(v) < 1) return fmt(v, { style: 'currency', currency, maximumSignificantDigits: 4, maximumFractionDigits: 8 });
+  return fmt(v, { style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // ---- dates (Europe/Rome) ----

@@ -228,11 +228,14 @@ public sealed class EngineSupervisor : IDisposable
     {
         var p = _own;
         if (p is null || !StartedByDesktop) return false;
-        var accepted = await _client.ShutdownEngineAsync(ct).ConfigureAwait(false);
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
+        // final review M26: a busy engine may refuse or miss the first request; ask every second until it accepts or exits
+        var accepted = await RequestShutdownAsync(_client.ShutdownEngineAsync, () => !StartedByDesktop, TimeSpan.FromSeconds(1), ShutdownDeadline, ct).ConfigureAwait(false);
         DesktopLog.Write(accepted ? $"Arresto del motore richiesto (pid {p.Id})" : $"Richiesta di arresto non accettata (pid {p.Id})");
         using (var wait = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
-            wait.CancelAfter(TimeSpan.FromSeconds(20));
+            var left = ShutdownDeadline - deadline.Elapsed;
+            wait.CancelAfter(left > TimeSpan.Zero ? left : TimeSpan.Zero);
             try
             {
                 await p.WaitForExitAsync(wait.Token).ConfigureAwait(false);
@@ -248,6 +251,25 @@ public sealed class EngineSupervisor : IDisposable
             return p.WaitForExit(5000);
         }
         catch (Exception e) when (e is InvalidOperationException or Win32Exception) { return StartedByDesktop is false; }
+    }
+
+    static readonly TimeSpan ShutdownDeadline = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// Final review M26: sends the graceful shutdown every <paramref name="every"/> until it is accepted, the engine has exited or
+    /// <paramref name="deadline"/> has passed. True when it was accepted.
+    /// </summary>
+    internal static async Task<bool> RequestShutdownAsync(Func<CancellationToken, Task<bool>> shutdown, Func<bool> exited, TimeSpan every, TimeSpan deadline,
+        CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            if (await shutdown(ct).ConfigureAwait(false)) return true;
+            if (exited() || sw.Elapsed + every >= deadline) return false;
+            await Task.Delay(every, ct).ConfigureAwait(false);
+            if (exited()) return false;
+        }
     }
 
     public void Dispose()

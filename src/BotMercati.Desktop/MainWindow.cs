@@ -14,16 +14,18 @@ internal sealed class MainWindow : Form
 {
     public const string Url = EngineClient.BaseUrl + "/";
     public const string RuntimeMissingMessage = "Runtime WebView2 non trovato: Bot Mercati si apre nel browser predefinito.";
+    public const string WindowFailedMessage = "Finestra non disponibile: interfaccia aperta nel browser";
     static readonly Color Background = ColorTranslator.FromHtml("#050507");
 
-    readonly Action _runtimeMissing;
+    readonly Action<bool> _runtimeMissing;
     readonly Action _hiddenByUser;
     WebView2? _web;
     bool _needsReload;
 
-    /// <param name="runtimeMissing">Called once when WebView2 cannot be used (the browser was already opened).</param>
+    /// <param name="runtimeMissing">Called once when WebView2 cannot be used (the browser was already opened): true = the runtime is not
+    /// installed (browser only from now on), false = another failure (final review M27: the next "Apri" tries the window again).</param>
     /// <param name="hiddenByUser">Called when the user closes the window (it is hidden, not closed).</param>
-    public MainWindow(Action runtimeMissing, Action hiddenByUser)
+    public MainWindow(Action<bool> runtimeMissing, Action hiddenByUser)
     {
         _runtimeMissing = runtimeMissing;
         _hiddenByUser = hiddenByUser;
@@ -50,7 +52,7 @@ internal sealed class MainWindow : Form
             catch (WebView2RuntimeNotFoundException) { version = null; }
             if (string.IsNullOrEmpty(version))
             {
-                FallBackToBrowser("WebView2 Runtime assente");
+                FallBackToBrowser("WebView2 Runtime assente", runtimeMissing: true);
                 return;
             }
 
@@ -80,15 +82,15 @@ internal sealed class MainWindow : Form
         }
         catch (Exception e) when (!IsDisposed)
         {
-            FallBackToBrowser($"{e.GetType().Name}: {e.Message}");
+            FallBackToBrowser($"{e.GetType().Name}: {e.Message}", runtimeMissing: false);
         }
     }
 
-    void FallBackToBrowser(string why)
+    void FallBackToBrowser(string why, bool runtimeMissing)
     {
         DesktopLog.Write($"WebView2 non disponibile ({why}): interfaccia aperta nel browser predefinito");
         OpenInBrowser(Url);
-        _runtimeMissing();
+        _runtimeMissing(runtimeMissing);
     }
 
     /// <summary>The engine is reachable again: reload the UI if its last navigation failed.</summary>

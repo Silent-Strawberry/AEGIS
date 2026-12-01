@@ -136,6 +136,10 @@ export async function secured(method, path, body, opts = {}) {
 // ---- status cache and events ----
 let status = null;
 export const currentStatus = () => status;
+/** Final review M21: what a STOP that timed out (or was aborted) means, from the status read afterwards. */
+export const stopFailureText = s => (s && s.running === false
+  ? 'Bot fermato; annullamento degli ordini in corso'
+  : "Motore non raggiungibile: STOP non inviato. Riprova, oppure usa l'icona nella tray o /stop su Telegram.");
 const listeners = new Map();
 function emit(evt, data) { for (const fn of [...(listeners.get(evt) ?? [])]) { try { fn(data); } catch (e) { console.error(e); } } }
 export function on(evt, fn, signal) {

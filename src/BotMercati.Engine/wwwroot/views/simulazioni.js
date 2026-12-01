@@ -68,12 +68,12 @@ export async function mount(root, { signal } = {}) {
     const wrap = h('div', { class: 'chart-wrap' }, canvas);
     const legend = h('div', { class: 'chart-legend hint' },
       h('span', { class: 'legend-item' }, h('span', { class: 'legend-swatch legend-strategy' }), 'Strategia'),
-      h('span', { class: 'legend-item' }, h('span', { class: 'legend-swatch legend-bh' }), 'Compra e tieni'));
+      h('span', { class: 'legend-item' }, h('span', { class: 'legend-swatch legend-bh' }), 'Compra e tieni (senza tasse)'));
     const statRows = [
       ['CAGR', x => pct(x.cagr)], ['Massimo drawdown', x => pct(x.maxDrawdown)], ['Sharpe', x => num(x.sharpe, 2)], ['Operazioni vincenti', x => pct(x.winRate, 0)],
       ['Esposizione media', x => pct(x.exposure, 0)], ['Numero di operazioni', x => num(x.tradeCount, 0)], ['Capitale finale', x => eur(x.finalEquity)],
     ];
-    const cols = [{ label: 'Strategia', num: true, value: row => row[1](s) }, { label: 'Compra e tieni', num: true, value: row => row[1](bh) }];
+    const cols = [{ label: 'Strategia', num: true, value: row => row[1](s) }, { label: 'Compra e tieni (senza tasse)', num: true, value: row => row[1](bh) }];
     if (oos) cols.push({ label: 'Periodo di verifica', num: true, value: row => row[1](oos) });
     const statsTable = table([{ label: '', value: row => row[0] }, ...cols], statRows);
 

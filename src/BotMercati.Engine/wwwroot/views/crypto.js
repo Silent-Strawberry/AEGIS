@@ -279,7 +279,7 @@ export async function mount(root, { signal } = {}) {
     { label: 'Stop', num: true, value: r => (r.stopPrice == null ? null : price(r.symbol, r.stopPrice)) },
     { label: 'Stop di emergenza', num: true, value: r => { const c = emergencyStopCell(r); return c == null ? null : c.text ? h('span', { class: c.cls, text: c.text }) : price(r.symbol, r.emergencyStopPrice); } },
     { label: 'Strategia', value: r => label('strategy', r.strategyId) },
-  ], rows), { signal, isEmpty: d => !d?.length, emptyText: 'Nessuna posizione aperta.' });
+  ], rows, { rowClass: r => (r.stale ? 'stale' : '') }), { signal, isEmpty: d => !d?.length, emptyText: 'Nessuna posizione aperta.' });   // final review M22
 
   // ---------------- ordini ----------------
   const loadOrders = () => loadInto(ordersBody, () => get(`/api/crypto/orders?state=${orderState}`, opts), rows => table([

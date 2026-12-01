@@ -102,10 +102,12 @@ internal sealed class TrayApp : ApplicationContext
         _window.BringToFront();
     }
 
-    void OnRuntimeMissing()
+    void OnRuntimeMissing(bool runtimeMissing)
     {
-        _browserOnly = true;
-        Balloon(AppTitle, MainWindow.RuntimeMissingMessage, ToolTipIcon.Warning);
+        // final review M27: only a missing runtime makes the browser permanent; another failure lets the next "Apri" try the window again
+        var (browserOnly, message) = TrayText.WindowFallback(runtimeMissing);
+        _browserOnly = browserOnly;
+        Balloon(AppTitle, message, ToolTipIcon.Warning);
         Post(() =>                                                              // after the window's Load has returned
         {
             _window?.Dispose();

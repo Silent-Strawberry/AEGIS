@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Text.Json;
+using BotMercati.Engine.Security;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Http.Features;
 
@@ -12,12 +14,20 @@ namespace BotMercati.Engine.Api;
 /// </summary>
 public sealed class SseHub
 {
+    sealed record Client(Channel<string> Channel, bool Lan, CancellationTokenSource Revoked);
+
     readonly JsonSerializerOptions _json;
     readonly IHostApplicationLifetime _lifetime;
-    readonly ConcurrentDictionary<long, Channel<string>> _clients = new();
+    readonly LanAuth? _lan;
+    readonly ConcurrentDictionary<long, Client> _clients = new();
     long _nextId;
 
-    public SseHub(JsonSerializerOptions json, IHostApplicationLifetime lifetime) { _json = json; _lifetime = lifetime; }
+    /// <param name="lan">Final review M15: a LAN stream ends when the sessions are revoked or its own session expires.</param>
+    public SseHub(JsonSerializerOptions json, IHostApplicationLifetime lifetime, LanAuth? lan = null)
+    {
+        _json = json; _lifetime = lifetime; _lan = lan;
+        if (lan is not null) lan.Revoked += () => { foreach (var c in _clients.Values.Where(c => c.Lan)) { try { c.Revoked.Cancel(); } catch (ObjectDisposedException) { } } };
+    }
 
     /// <summary>Interval of the keep-alive comment (15 s; tests may shorten it).</summary>
     internal TimeSpan PingInterval { get; set; } = TimeSpan.FromSeconds(15);
@@ -28,17 +38,21 @@ public sealed class SseHub
     {
         var json = JsonSerializer.Serialize(data, data.GetType(), _json);
         var frame = $"event: {evt}\ndata: {json}\n\n";
-        foreach (var c in _clients.Values) c.Writer.TryWrite(frame);
+        foreach (var c in _clients.Values) c.Channel.Writer.TryWrite(frame);
     }
 
     public async Task HandleAsync(HttpContext ctx)
     {
         var channel = Channel.CreateBounded<string>(new BoundedChannelOptions(100) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
         var id = Interlocked.Increment(ref _nextId);
-        _clients[id] = channel;                                                  // registered before the headers are flushed: no event is lost
+        var remote = ctx.Connection.RemoteIpAddress;
+        var lan = remote is not null && !IPAddress.IsLoopback(remote);
+        var session = ctx.Request.Cookies[SecurityMiddleware.CookieName];
+        using var revoked = new CancellationTokenSource();
+        _clients[id] = new Client(channel, lan, revoked);                        // registered before the headers are flushed: no event is lost
         try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, _lifetime.ApplicationStopping);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, _lifetime.ApplicationStopping, revoked.Token);
             var ct = cts.Token;
             ctx.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
             ctx.Response.ContentType = "text/event-stream";
@@ -55,6 +69,7 @@ public sealed class SseHub
                     try { more = await channel.Reader.WaitToReadAsync(wait.Token); }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                     {
+                        if (lan && _lan is not null && !_lan.IsValidSession(session)) break;   // final review M15: the session expired
                         await ctx.Response.WriteAsync(": ping\n\n", ct);
                         await ctx.Response.Body.FlushAsync(ct);
                         continue;

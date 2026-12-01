@@ -19,8 +19,13 @@ public sealed class Journal
 
     readonly Repositories _repo;
     readonly IClock _clock;
+    readonly Func<IEnumerable<string>>? _secrets;
 
-    public Journal(Repositories repo, IClock clock) { _repo = repo; _clock = clock; }
+    /// <param name="secrets">Final review M14: the stored secret values; every message and data line is scrubbed of them before it is stored.</param>
+    public Journal(Repositories repo, IClock clock, Func<IEnumerable<string>>? secrets = null) { _repo = repo; _clock = clock; _secrets = secrets; }
+
+    /// <summary>Final review M14: <paramref name="text"/> without the stored secret values.</summary>
+    public string Scrub(string text) => _secrets is null ? text : Logging.LogScrubber.Scrub(text, _secrets());
 
     /// <summary>Raised after an entry is stored. Exceptions thrown by subscribers are swallowed.</summary>
     public event Action<JournalEntry>? Written;
@@ -29,6 +34,8 @@ public sealed class Journal
     {
         if (!Kinds.Contains(kind)) throw new ArgumentException($"tipo di voce del diario sconosciuto: {kind}", nameof(kind));
         var json = data is null ? null : JsonSerializer.Serialize(data, data.GetType(), Compact);
+        message = Scrub(message);
+        if (json is not null) json = Scrub(json);
         var entry = new JournalEntry(0, _clock.UtcNow, kind, market, symbol, message, json);
         entry = entry with { Id = _repo.Journal.Add(entry) };
         if (Written is not { } handlers) return;

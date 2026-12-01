@@ -19,7 +19,7 @@ public static class EndpointsSecurity
         {
             var html = await File.ReadAllTextAsync(Path.Combine(webRoot, "index.html"));
             var ip = ctx.Connection.RemoteIpAddress;
-            var value = ip is not null && IPAddress.IsLoopback(ip) ? token.Value : "";
+            var value = ip is not null && IPAddress.IsLoopback(ip) && SecurityMiddleware.LocalIsLoopback(ctx) ? token.Value : "";   // final review M18
             var i = html.IndexOf("<head>", StringComparison.OrdinalIgnoreCase);
             if (i >= 0) html = html.Insert(i + "<head>".Length, $"<meta name=\"bm-token\" content=\"{value}\">");
             ctx.Response.ContentType = "text/html; charset=utf-8";

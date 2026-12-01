@@ -35,7 +35,7 @@ function Stop-BotMercati {
     Get-Process BotMercati.Desktop -ErrorAction SilentlyContinue | Stop-Process -Force
     # Disabled before the engine stops: the task's 5-minute repetition and restart-on-failure must not start it again mid-way.
     $disabled = $false
-    $task = Get-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue
+    $task = Get-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -ErrorAction SilentlyContinue
     # $script:oldTaskDisabled is set at once (final review F29): a Ctrl+C or an error during the 20 s wait still re-enables it
     if ($task -and $task.State -ne 'Disabled') { $task | Disable-ScheduledTask | Out-Null; $disabled = $true; $script:oldTaskDisabled = $true }
     try {
@@ -45,7 +45,7 @@ function Stop-BotMercati {
             Wait-Process BotMercati.Engine -Timeout 20 -ErrorAction SilentlyContinue
         }
     } catch { }
-    Stop-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue | Out-Null
+    Stop-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -ErrorAction SilentlyContinue | Out-Null
     Get-Process BotMercati.Engine -ErrorAction SilentlyContinue | Stop-Process -Force
     $disabled
 }
@@ -73,6 +73,7 @@ Questo script modifica il sistema di questo PC:
   5. elimina il programma in $App
   6. elimina la cache del browser interno in $WebView2
 I dati (configurazione, chiavi cifrate, database, backup) restano in $Data salvo -RemoveData.
+Se hai usato la modalità REALE: le posizioni aperte e gli stop di emergenza restano sull'exchange e nessuno li sorveglierà più (vedi README, Disinstallazione).
 "@
     $answer = Read-Host "Scrivi SI per continuare"
     if ("$answer".Trim() -ne 'SI') {
@@ -87,8 +88,8 @@ I dati (configurazione, chiavi cifrate, database, backup) restano in $Data salvo
 if ($PSCmdlet.ShouldProcess('Bot Mercati (app e motore)', 'Arresta')) { $null = Stop-BotMercati }
 
 if ($PSCmdlet.ShouldProcess($TaskName, "Rimuovi l'attività pianificata")) {
-    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName 'BotMercati Engine' -Confirm:$false
+    if (Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -Confirm:$false
     }
 }
 

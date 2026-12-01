@@ -110,7 +110,8 @@ export async function mount(root, { signal } = {}) {
       { label: 'Motivo', value: r => r.reason },
       { label: 'Tasse stimate', num: true, value: r => eur(r.taxEstimateEur) },
       { label: 'Commissioni stimate', num: true, value: r => eur(r.feeEstimateEur) },
-      { label: 'Dato delle', value: r => h('span', { class: isStale(r.dataAsOf, STALE_SEC) ? 'stale' : '', text: time(r.dataAsOf) }) },
+      // final review M22: only a pending order's data can be stale; an answered one keeps the time it was made with
+      { label: 'Dato delle', value: r => h('span', { class: r.state === 'pending' && isStale(r.dataAsOf, STALE_SEC) ? 'stale' : '', text: time(r.dataAsOf) }) },
     ];
     if (sugState === 'executed') {   // final review F21: what was recorded, and its correction
       cols.push({ label: 'Eseguito a', num: true, value: r => price(r.symbol, r.executedPrice) },
