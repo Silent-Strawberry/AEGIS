@@ -33,7 +33,7 @@ Bot Mercati è un bot che lavora 24 ore su 24 su questo PC (NERV).
 
 Lo script elenca cosa cambia e procede solo se scrivi `SI`:
 
-1. copia il programma in `%LOCALAPPDATA%\BotMercati\app\`;
+1. copia il programma in `app\` dentro la cartella di Bot Mercati (di solito `%LOCALAPPDATA%\BotMercati`, oppure quella scelta con `install.ps1 -Root`) e vi scrive il file `BotMercati.home`, da cui l'app trova i suoi dati. Per metterla altrove, per esempio sul Desktop: `.\install.ps1 -Root "$env:USERPROFILE\Desktop\BotMercati"`; se c'è già un'installazione, sposta anche i dati nella nuova cartella;
 2. crea il collegamento "Bot Mercati" sul Desktop e nel menu Start;
 3. registra l'attività pianificata "BotMercati Engine": avvia il motore all'accensione del PC, anche senza accesso, con il tuo account Windows;
 4. avvia l'app Bot Mercati quando accedi a Windows (valore "BotMercati" nella chiave Run);
@@ -63,7 +63,7 @@ Se cambi la password di Windows, riesegui install.ps1: l'attività pianificata c
   1. chiudi l'app: icona di Bot Mercati → **Esci** (se chiede se fermare anche il motore, rispondi **Sì**);
   2. in PowerShell amministratore ferma il motore:
      `Disable-ScheduledTask -TaskName 'BotMercati Engine'; Stop-ScheduledTask -TaskName 'BotMercati Engine'`
-  3. apri `%LOCALAPPDATA%\BotMercati\data\config.json` con il Blocco note e, nella sezione `security`, scrivi `"passwordHash": null`; salva;
+  3. apri `data\config.json` nella cartella di Bot Mercati (di solito `%LOCALAPPDATA%\BotMercati`, oppure quella scelta con `install.ps1 -Root`) con il Blocco note e, nella sezione `security`, scrivi `"passwordHash": null`; salva;
   4. riavvia il motore: `Enable-ScheduledTask -TaskName 'BotMercati Engine'; Start-ScheduledTask -TaskName 'BotMercati Engine'`
   5. riapri Bot Mercati e imposta una nuova password in **Impostazioni → Sicurezza**.
 
@@ -114,7 +114,7 @@ Comandi: `/stato` (situazione del bot) e `/stop` (lo stesso STOP del pulsante ro
 
 ## Dove sono i dati
 
-Tutto in `%LOCALAPPDATA%\BotMercati\data\`:
+Tutto in `data\` dentro la cartella di Bot Mercati (di solito `%LOCALAPPDATA%\BotMercati`, oppure quella scelta con `install.ps1 -Root`):
 
 - `config.json`: impostazioni (senza chiavi);
 - `secrets.bin`: chiavi dell'exchange, token Telegram e password email, cifrati con DPAPI per il tuo utente Windows. Su un altro PC o con un altro utente le chiavi vanno reinserite;
@@ -122,7 +122,7 @@ Tutto in `%LOCALAPPDATA%\BotMercati\data\`:
 - `backups\`: copie del database;
 - `logs\`: log del motore e dell'app.
 
-Il programma è in `%LOCALAPPDATA%\BotMercati\app\`.
+Il programma è in `app\`, nella stessa cartella.
 
 ## Backup
 
@@ -144,10 +144,10 @@ Rifai `build.ps1` e poi `install.ps1` come nell'installazione: lo script chiude 
 In PowerShell **come amministratore**:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\BotMercati\app\uninstall.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "<cartella di Bot Mercati>\app\uninstall.ps1"
 ```
 
-Rimuove attività pianificata, avvio all'accesso, collegamenti e programma, dopo che hai scritto `SI`. I dati restano in `%LOCALAPPDATA%\BotMercati\data\`. Per cancellare anche i dati aggiungi `-RemoveData`: lo script chiede di scrivere `CANCELLA`.
+(`<cartella di Bot Mercati>` è di solito `%LOCALAPPDATA%\BotMercati`, oppure quella scelta con `install.ps1 -Root`.) Rimuove attività pianificata, avvio all'accesso, collegamenti, programma e file `BotMercati.home`, dopo che hai scritto `SI`. I dati restano in `data\` nella cartella di Bot Mercati. Per cancellare anche i dati aggiungi `-RemoveData`: lo script chiede di scrivere `CANCELLA`.
 
 Se avevi creato la regola del firewall per l'accesso da rete, toglila nella stessa PowerShell amministratore:
 
@@ -157,7 +157,7 @@ Remove-NetFirewallRule -DisplayName "Bot Mercati LAN"
 
 ## Antivirus ESET
 
-Gli exe di Bot Mercati non sono firmati digitalmente. Solo se ESET li segnala, aggiungi un'esclusione per la sola cartella `%LOCALAPPDATA%\BotMercati\app\` e segnala il falso positivo a ESET. Non disattivare l'antivirus.
+Gli exe di Bot Mercati non sono firmati digitalmente. Solo se ESET li segnala, aggiungi un'esclusione per la sola cartella `app\` dentro la cartella di Bot Mercati (di solito `%LOCALAPPDATA%\BotMercati`, oppure quella scelta con `install.ps1 -Root`) e segnala il falso positivo a ESET. Non disattivare l'antivirus.
 
 ## Windows Update
 

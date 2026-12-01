@@ -13,6 +13,17 @@ public class EngineOptionsTests
             Assert.Throws<ArgumentException>(() => EngineOptions.Parse(["--port", port]));
         Assert.Throws<ArgumentException>(() => EngineOptions.Parse(["--live"]));
     }
+    [Fact] public void Home_ResolutionOrder_EnvThenMarkerNextToApp_ThenLocalAppData()
+    {
+        const string local = @"C:\Users\SHC\AppData\Local";
+        const string fallback = @"C:\Users\SHC\AppData\Local\BotMercati";
+        Func<string, bool> marker = f => f == @"C:\Users\SHC\Desktop\BotMercati\BotMercati.home";
+        Assert.Equal(@"D:\bm", AppPaths.ResolveHome(@"D:\bm", local, @"C:\Users\SHC\Desktop\BotMercati\app\", marker));
+        Assert.Equal(@"C:\Users\SHC\Desktop\BotMercati", AppPaths.ResolveHome(null, local, @"C:\Users\SHC\Desktop\BotMercati\app\", marker));
+        Assert.Equal(@"C:\Users\SHC\Desktop\BotMercati", AppPaths.ResolveHome(null, local, @"C:\Users\SHC\Desktop\BotMercati\APP", marker));
+        Assert.Equal(fallback, AppPaths.ResolveHome(null, local, @"C:\Other\app", marker));
+        Assert.Equal(fallback, AppPaths.ResolveHome(null, local, @"C:\Users\SHC\Desktop\BotMercati\bin", marker));
+    }
     [Fact] public void Paths_HonourBotMercatiHome()
     {
         const string local = @"C:\Users\SHC\AppData\Local";

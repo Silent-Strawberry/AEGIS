@@ -1,16 +1,45 @@
 ﻿# Bot Mercati — installazione su questo PC (Task 28).
 # Esegui da PowerShell amministratore, con lo stesso utente Windows che userà Bot Mercati:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+# -Root sceglie la cartella di Bot Mercati (es. -Root "$env:USERPROFILE\Desktop\BotMercati"); senza -Root resta quella già installata,
+# oppure %LOCALAPPDATA%\BotMercati. Se cambia, i dati e la cache vengono spostati nella nuova cartella.
 # -WhatIf mostra cosa verrebbe fatto senza modificare nulla. Salvato come UTF-8 con BOM (ruling P61).
 [CmdletBinding(SupportsShouldProcess)]
-param([string]$Source)
+param([string]$Source, [string]$Root)
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1 leaves $PSScriptRoot empty in param() defaults under -File: the default is set here.
 if (-not $Source) { $Source = Join-Path $PSScriptRoot 'dist\BotMercati' }
 $TaskName = 'BotMercati Engine'
-$Root = Join-Path $env:LOCALAPPDATA 'BotMercati'
-$App = Join-Path $Root 'app'
+$LocalRoot = Join-Path $env:LOCALAPPDATA 'BotMercati'
+$MarkerName = 'BotMercati.home'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+
+# <X> when the registered task runs <X>\app\BotMercati.Engine.exe, else $null (read only).
+function Get-TaskRoot {
+    $t = Get-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -ErrorAction SilentlyContinue
+    if (-not $t) { return $null }
+    $exe = "$(@($t.Actions)[0].Execute)".Trim().Trim('"')
+    if ($exe -match '^(.+)\\app\\BotMercati\.Engine\.exe$') { return $Matches[1] }
+    $null
+}
+function Get-FullPath([string]$Path) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path).TrimEnd('\')
+}
+
+# The previous root: the task's folder, else the default folder when it holds a program or data.
+$TaskRoot = Get-TaskRoot
+$OldRoot = $null
+if ($TaskRoot) { $OldRoot = Get-FullPath $TaskRoot }
+elseif ((Test-Path -LiteralPath (Join-Path $LocalRoot 'app')) -or (Test-Path -LiteralPath (Join-Path $LocalRoot 'data'))) { $OldRoot = Get-FullPath $LocalRoot }
+
+# -Root omitted: the current install (task), else %LOCALAPPDATA%\BotMercati.
+if ($Root) { $Root = Get-FullPath $Root } elseif ($TaskRoot) { $Root = Get-FullPath $TaskRoot } else { $Root = Get-FullPath $LocalRoot }
+$App = Join-Path $Root 'app'
+$Marker = Join-Path $Root $MarkerName
+$Migrate = [bool]$OldRoot -and -not [string]::Equals($OldRoot, $Root, [StringComparison]::OrdinalIgnoreCase)
+if ($Migrate -and ($Root.StartsWith($OldRoot + '\', [StringComparison]::OrdinalIgnoreCase) -or $OldRoot.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase))) {
+    throw "La nuova cartella ($Root) e quella attuale ($OldRoot) non possono essere una dentro l'altra."
+}
 
 function Assert-AdminSameUser([string]$Script) {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -66,10 +95,11 @@ $Version = (Get-Content -LiteralPath (Join-Path $Source 'version.txt') -TotalCou
 
 # 3. Explicit consent (not under -WhatIf).
 if (-not $WhatIfPreference) {
+    $moveText = if ($Migrate) { "`n     e sposta i dati da $OldRoot a $Root (cartelle data e webview2), poi elimina il vecchio programma in $OldRoot\app" } else { '' }
     Write-Host @"
 Bot Mercati — installazione (versione $Version)
 Questo script modifica il sistema di questo PC:
-  1. copia il programma in $App
+  1. copia il programma in $App (con il file $MarkerName in $Root)$moveText
   2. crea il collegamento "Bot Mercati" sul Desktop e nel menu Start
   3. registra l'attività pianificata "BotMercati Engine": avvia il motore all'accensione del PC,
      anche senza accesso, con il tuo account Windows (chiede una volta la password di Windows, non il PIN;
@@ -77,7 +107,7 @@ Questo script modifica il sistema di questo PC:
   4. avvia l'app Bot Mercati quando accedi a Windows (valore "BotMercati" nella chiave Run)
   5. avvia subito il motore
 Se è un aggiornamento, prima chiude l'app e ferma il motore: gli stop di emergenza già piazzati restano sull'exchange.
-I dati in $Root\data non vengono toccati.
+I dati in $Root\data non vengono cancellati.
 "@
     $answer = Read-Host "Scrivi SI per continuare"
     if ("$answer".Trim() -ne 'SI') {
@@ -94,7 +124,11 @@ try {
     # 4. Upgrade: stop the desktop (its watchdog would restart the engine during the copy), disable the task, stop the engine.
     if ($PSCmdlet.ShouldProcess('Bot Mercati (app e motore)', 'Arresta')) { $oldTaskDisabled = Stop-BotMercati }
 
-    # 5. Copy the program.
+    # 5. Marker (the exe finds its home folder from it), then copy the program.
+    if ($PSCmdlet.ShouldProcess($Marker, 'Scrivi il file che indica la cartella di Bot Mercati')) {
+        New-Item -ItemType Directory -Path $Root -Force | Out-Null
+        Set-Content -LiteralPath $Marker -Encoding UTF8 -Value 'Cartella di Bot Mercati: non spostarla e non eliminare questo file.'
+    }
     if ($PSCmdlet.ShouldProcess($App, "Copia il programma da $Source")) {
         $copyStarted = $true
         robocopy $Source $App /MIR /R:3 /W:2 /NFL /NDL /NJH /NJS
@@ -167,6 +201,33 @@ try {
         $sddl = $t.GetSecurityDescriptor(4)
         $ace = "(A;;GRGX;;;$($sid.Value))"
         if (-not $sddl.Contains($ace)) { $t.SetSecurityDescriptor($sddl + $ace, 0) }
+    }
+
+    # 7b. Folder change: move the data and the browser cache, then remove the previous program.
+    # Done only after the new copy and the new task succeeded, so a failed install leaves the old data and the old program in place.
+    if ($Migrate) {
+        $oldData = Join-Path $OldRoot 'data'
+        $newData = Join-Path $Root 'data'
+        $keepBoth = (Test-Path -LiteralPath $newData) -and (Test-Path -LiteralPath $oldData)
+        if ($keepBoth) { Write-Warning "In $Root esiste già la cartella data: non sposto i dati. Quelli precedenti restano in $oldData." }
+        foreach ($name in 'data', 'webview2') {
+            $from = Join-Path $OldRoot $name
+            $to = Join-Path $Root $name
+            if ($PSCmdlet.ShouldProcess($from, "Sposta in $to")) {
+                if ((Test-Path -LiteralPath $from) -and -not $keepBoth -and -not (Test-Path -LiteralPath $to)) { Move-Item -LiteralPath $from -Destination $to }
+            }
+        }
+        $oldApp = Join-Path $OldRoot 'app'
+        if ($PSCmdlet.ShouldProcess($oldApp, 'Elimina il vecchio programma')) {
+            if (Test-Path -LiteralPath $oldApp) { Remove-Item -LiteralPath $oldApp -Recurse -Force }
+        }
+        $oldMarker = Join-Path $OldRoot $MarkerName
+        if ($PSCmdlet.ShouldProcess($oldMarker, 'Elimina il vecchio file di cartella')) {
+            if (Test-Path -LiteralPath $oldMarker) { Remove-Item -LiteralPath $oldMarker -Force }
+        }
+        if ($PSCmdlet.ShouldProcess($OldRoot, 'Elimina la vecchia cartella se è vuota')) {
+            if ((Test-Path -LiteralPath $OldRoot) -and -not (Get-ChildItem -LiteralPath $OldRoot -Force | Select-Object -First 1)) { Remove-Item -LiteralPath $OldRoot -Force }
+        }
     }
 } finally {
     # A failed upgrade must not leave autostart off: the old task, disabled above, is enabled again and the old engine restarted.

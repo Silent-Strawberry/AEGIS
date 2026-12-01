@@ -1426,3 +1426,13 @@ Done:
 Plan: the task runs the console engine in session 0 (a stored-password task), so no window appears.
 Reality: on NERV the task uses an interactive logon, so Windows gave the engine its own visible console window. Closing that window ended the engine with 0xC000013A. Nothing restarted it until the next sign-in: the 5-minute repetition of a logon trigger only begins at sign-in.
 Done: with `--headless`, the engine releases a console that only it uses (`FreeConsole`; output then goes to `TextWriter.Null`, and the file log is unchanged). The window closes by itself right after start. A console shared with a terminal, when the engine is started by hand, is left alone. Test: `EngineOptionsTests.HeadlessConsole_DetachesOnlyAnOwnConsole`.
+
+## Richiesta utente 2026-12-01 — Cartella di installazione a scelta (install.ps1 -Root)
+Plan: Bot Mercati is installed in `%LOCALAPPDATA%\BotMercati` (`app\`, `data\`, `webview2\`); the home is `BOTMERCATI_HOME` or that folder.
+Reality: the user wants the whole folder somewhere of their choice, for example on the Desktop. A persistent `BOTMERCATI_HOME` user variable is not acceptable: `dotnet test` and dev runs would inherit it and touch the real data.
+Done:
+- `AppPaths.ResolveHome` (engine) and `DesktopPaths.ResolveHome` (desktop) got a pure overload with the env value, localAppData, baseDirectory and a `fileExists` function. Order: `BOTMERCATI_HOME`; else the parent of the exe folder when that folder is named `app` (any case) and the parent holds `BotMercati.home`; else `%LOCALAPPDATA%\BotMercati`. The 2-argument overload is unchanged. Tests: `Home_ResolutionOrder_EnvThenMarkerNextToApp_ThenLocalAppData` (engine and desktop).
+- `install.ps1 -Root <folder>`. Omitted: the folder of the registered task (`<X>\app\BotMercati.Engine.exe`), else `%LOCALAPPDATA%\BotMercati`. It writes `<Root>\BotMercati.home` before the copy. When the previous folder differs, it moves `data\` and `webview2\` (only if `<Root>\data` does not exist; else it warns and keeps both), then deletes the previous `app\`, its marker and the previous folder if empty. Every step goes through ShouldProcess, so `-WhatIf` lists them. The consent text mentions the move.
+- Order: the move and the deletion of the previous program run after the new copy and the new task succeeded (not right after the stop), so a failed install leaves the old data and the old program usable and the re-enabled old task still works.
+- `uninstall.ps1` finds the folder from its own location (`<Root>\app` with the marker), else from the task, else `%LOCALAPPDATA%\BotMercati`, and removes the marker with the program.
+- README: the hard-coded `%LOCALAPPDATA%\BotMercati` paths became "la cartella di Bot Mercati" where it matters.

@@ -26,6 +26,17 @@ public class NavigationPolicyTests
 }
 public class DesktopPathsTests
 {
+    [Fact] public void Home_ResolutionOrder_EnvThenMarkerNextToApp_ThenLocalAppData()
+    {
+        const string local = @"C:\Users\SHC\AppData\Local";
+        const string fallback = @"C:\Users\SHC\AppData\Local\BotMercati";
+        Func<string, bool> marker = f => f == @"C:\Users\SHC\Desktop\BotMercati\BotMercati.home";
+        Assert.Equal(@"D:\bm", DesktopPaths.ResolveHome(@"D:\bm", local, @"C:\Users\SHC\Desktop\BotMercati\app\", marker));
+        Assert.Equal(@"C:\Users\SHC\Desktop\BotMercati", DesktopPaths.ResolveHome(null, local, @"C:\Users\SHC\Desktop\BotMercati\app\", marker));
+        Assert.Equal(@"C:\Users\SHC\Desktop\BotMercati", DesktopPaths.ResolveHome(null, local, @"C:\Users\SHC\Desktop\BotMercati\APP", marker));
+        Assert.Equal(fallback, DesktopPaths.ResolveHome(null, local, @"C:\Other\app", marker));
+        Assert.Equal(fallback, DesktopPaths.ResolveHome(null, local, @"C:\Users\SHC\Desktop\BotMercati\bin", marker));
+    }
     [Fact] public void Home_SameRuleAsEngine()
     {
         Assert.Equal(@"D:\bm", DesktopPaths.ResolveHome(@"D:\bm", @"C:\Users\SHC\AppData\Local"));

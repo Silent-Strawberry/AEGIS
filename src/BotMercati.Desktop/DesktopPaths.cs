@@ -10,10 +10,23 @@ public static class DesktopPaths
             ? Path.Combine(localAppData, "BotMercati")
             : botMercatiHome.Trim();
 
+    /// <summary>Same rule as the engine: BOTMERCATI_HOME; else the parent of the exe folder when it is named "app" and holds BotMercati.home; else %LOCALAPPDATA%\BotMercati.</summary>
+    public static string ResolveHome(string? botMercatiHome, string localAppData, string baseDirectory, Func<string, bool> fileExists)
+    {
+        if (!string.IsNullOrWhiteSpace(botMercatiHome)) return botMercatiHome.Trim();
+        var app = Path.TrimEndingDirectorySeparator(baseDirectory ?? "");
+        if (string.Equals(Path.GetFileName(app), "app", StringComparison.OrdinalIgnoreCase)
+            && Path.GetDirectoryName(app) is { Length: > 0 } parent
+            && fileExists(Path.Combine(parent, "BotMercati.home")))
+            return parent;
+        return ResolveHome(null, localAppData);
+    }
+
     /// <summary>Read on every access, like the engine's <c>AppPaths.Home</c>.</summary>
     public static string Home => ResolveHome(
         Environment.GetEnvironmentVariable("BOTMERCATI_HOME"),
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData));
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        AppContext.BaseDirectory, File.Exists);
 
     /// <summary>WebView2 user data folder (never the default next to the exe).</summary>
     public static string WebView2 => Path.Combine(Home, "webview2");

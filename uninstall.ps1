@@ -1,6 +1,6 @@
 ﻿# Bot Mercati — disinstallazione (Task 28). Funziona anche dalla sola cartella del programma.
 # Esegui da PowerShell amministratore, con lo stesso utente Windows che usa Bot Mercati:
-#   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\BotMercati\app\uninstall.ps1"
+#   powershell -NoProfile -ExecutionPolicy Bypass -File "<cartella di Bot Mercati>\app\uninstall.ps1"   (di solito %LOCALAPPDATA%\BotMercati)
 # I dati restano salvo -RemoveData (che chiede anche CANCELLA). -WhatIf mostra cosa verrebbe fatto senza modificare nulla.
 # Salvato come UTF-8 con BOM (ruling P61).
 [CmdletBinding(SupportsShouldProcess)]
@@ -10,8 +10,21 @@ $ErrorActionPreference = 'Stop'
 Set-Location $env:TEMP
 [Environment]::CurrentDirectory = $env:TEMP
 $TaskName = 'BotMercati Engine'
-$Root = Join-Path $env:LOCALAPPDATA 'BotMercati'
+# The folder of Bot Mercati: the one holding this script (<Root>\app, with BotMercati.home), else the registered task's, else %LOCALAPPDATA%\BotMercati.
+function Get-BotRoot {
+    $own = Split-Path -Parent $PSCommandPath
+    $parent = Split-Path -Parent $own
+    if ((Split-Path -Leaf $own) -ieq 'app' -and $parent -and (Test-Path -LiteralPath (Join-Path $parent 'BotMercati.home') -PathType Leaf)) { return $parent }
+    $t = Get-ScheduledTask -TaskName 'BotMercati Engine' -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($t) {
+        $exe = "$(@($t.Actions)[0].Execute)".Trim().Trim('"')
+        if ($exe -match '^(.+)\\app\\BotMercati\.Engine\.exe$') { return $Matches[1] }
+    }
+    Join-Path $env:LOCALAPPDATA 'BotMercati'
+}
+$Root = Get-BotRoot
 $App = Join-Path $Root 'app'
+$Marker = Join-Path $Root 'BotMercati.home'
 $Data = Join-Path $Root 'data'
 $WebView2 = Join-Path $Root 'webview2'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -70,7 +83,7 @@ Questo script modifica il sistema di questo PC:
   2. rimuove l'attività pianificata "BotMercati Engine"
   3. toglie l'avvio dell'app quando accedi a Windows (valore "BotMercati" nella chiave Run)
   4. elimina il collegamento "Bot Mercati" dal Desktop e dal menu Start
-  5. elimina il programma in $App
+  5. elimina il programma in $App (e il file BotMercati.home)
   6. elimina la cache del browser interno in $WebView2
 I dati (configurazione, chiavi cifrate, database, backup) restano in $Data salvo -RemoveData.
 Se hai usato la modalità REALE: le posizioni aperte e gli stop di emergenza restano sull'exchange e nessuno li sorveglierà più (vedi README, Disinstallazione).
@@ -110,6 +123,10 @@ if ($PSCmdlet.ShouldProcess($lnkPrograms, 'Elimina il collegamento')) {
 
 if ($PSCmdlet.ShouldProcess($App, 'Elimina il programma')) {
     if (Test-Path -LiteralPath $App) { Remove-Folder $App }
+}
+
+if ($PSCmdlet.ShouldProcess($Marker, 'Elimina il file di cartella')) {
+    if (Test-Path -LiteralPath $Marker -PathType Leaf) { Remove-Item -LiteralPath $Marker -Force }
 }
 
 if ($PSCmdlet.ShouldProcess($WebView2, 'Elimina la cache del browser interno')) {

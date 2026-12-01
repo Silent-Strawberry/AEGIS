@@ -27,11 +27,12 @@ public class DeliveryFilesTests
 
     [Fact] public void WhatIf_SevenActionsEach_StopAndHealthPollOnlyInsideShouldProcess()
     {
-        // Ruling P70: one ShouldProcess call per -WhatIf line, 7 per script; uninstall's -RemoveData data folder is the only extra one.
-        foreach (var name in new[] { "install.ps1", "uninstall.ps1" })
+        // Ruling P70: one ShouldProcess call per -WhatIf line; uninstall's -RemoveData data folder is the only extra one.
+        // Root change (user request 2026-12-01): install has 7 + marker + data/webview2 move (one call in a loop) + old app + old marker + old folder = 12; uninstall 7 + marker = 8.
+        foreach (var (name, expected) in new[] { ("install.ps1", 12), ("uninstall.ps1", 8) })
         {
             var code = Code(Read(name));
-            Assert.Equal(7, Regex.Matches(code, @"ShouldProcess\((?!\$Data\b)").Count);
+            Assert.Equal(expected, Regex.Matches(code, @"ShouldProcess\((?!\$Data\b)").Count);
             var blocks = ShouldProcessBlocks(code);
             var calls = Regex.Matches(code, @"(?<!function )\bStop-BotMercati\b");
             Assert.NotEmpty(calls);
