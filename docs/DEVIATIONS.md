@@ -419,3 +419,8 @@ Done: such a buy credits `quantity − fee` to the position and to the cost ledg
 Plan: ids were only checked for shape and distinctness.
 Reality: a silent change of the derivation would break restart dedupe against stored ids.
 Done: test `ClientOrderIds_GoldenVectors` pins two exact UUIDs, computed outside the code with PowerShell's SHA-256. No behaviour change.
+
+## Task 18 — LimitsHash hashes normalized decimals (ruling P38)
+Plan: `LimitsHash` = SHA-256 of the plain `JsonSerializer` bytes of the limits.
+Reality: System.Text.Json keeps the decimal scale (`0.10m` -> "0.10") while the UI sends JS numbers (`0.1`), so an unchanged save of the risk form would change the hash and silently restart the 7-day SIMULAZIONE clock (spec 17.7).
+Done: the hash serializes with a private `JsonConverter<decimal>` writing `ToString("G29", InvariantCulture)` (0.10 -> "0.1", 500.00 -> "500"; Read throws NotSupportedException). `ParamsHash` unchanged. Test `Eligible_AfterSevenDays_ChangedLimitsRestartTheClock` gained the scale-equality assertions (still 10 tests). Also: `Activate` sets `Mode=Live` and `Running=false` in one `BotState.Save`.
