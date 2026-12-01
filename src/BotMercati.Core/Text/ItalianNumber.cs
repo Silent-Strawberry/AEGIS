@@ -5,8 +5,9 @@ namespace BotMercati.Core.Text;
 
 public static class ItalianNumber
 {
+    // final review F18: the first group of a thousands-grouped number is never zero ("0.123" is rejected, not read as 123)
     private static readonly Regex Shape = new(
-        @"^[+-]?(?:[0-9]{1,3}(?:\.[0-9]{3})+|[0-9]+)(?:,[0-9]+)?$", RegexOptions.CultureInvariant);
+        @"^[+-]?(?:[1-9][0-9]{0,2}(?:\.[0-9]{3})+|[0-9]+)(?:,[0-9]+)?$", RegexOptions.CultureInvariant);
 
     private static readonly char[] Trim = { ' ', '\t', '\u00A0', '\u202F' };
 

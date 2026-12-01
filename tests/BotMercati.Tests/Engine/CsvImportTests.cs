@@ -33,6 +33,15 @@ public class CsvImportTests
         Assert.Equal(new[] { ("ENI.MI", 1200m, 13.5m), ("ISP.MI", 3m, 2.1m) }, r.Rows.Select(x => (x.Symbol, x.Quantity, x.AverageCostEur)));
         Assert.Equal(new[] { 2, 4 }, r.Rows.Select(x => x.Row));
     }
+    [Fact] public void ImportCsv_CommaFile_ThousandsDotsAreAmbiguous_DecimalPointAccepted()                   // final review F18
+    {
+        var r = CsvImport.Parse("Symbol,Quantity,Average cost\nENI.MI,1.200,13.5\nISP.MI,1.5,3\nUCG.MI,10,1.234\nAAPL,0.123,180\n");
+        Assert.Equal(new[] { ("ISP.MI", 1.5m, 3m), ("AAPL", 0.123m, 180m) }, r.Rows.Select(x => (x.Symbol, x.Quantity, x.AverageCostEur)));
+        Assert.Equal(new[] { "Riga 2: numero ambiguo \"1.200\": usa ; come separatore o scrivi 1200", "Riga 4: numero ambiguo \"1.234\": usa ; come separatore o scrivi 1234" },
+            r.Errors.Select(e => e.Message));
+        var semi = CsvImport.Parse("Simbolo;Quantità;Prezzo medio\nENI.MI;0.123;13,5\n");
+        Assert.Contains("quantità non valida \"0.123\"", Assert.Single(semi.Errors).Message);                    // ; file: 0.123 is never 123
+    }
     [Fact] public void ImportCsv_AllEmptyRow_IsBlankNotAnError()
     {
         var r = CsvImport.Parse("Simbolo;Quantità;Prezzo medio;Data\nENI.MI;1;2;\n;;;\n  ;  ;;\nISP.MI;3;4;\n");

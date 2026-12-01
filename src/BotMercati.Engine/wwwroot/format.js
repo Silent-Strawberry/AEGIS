@@ -87,7 +87,8 @@ export function isStale(asOf, maxAgeSec, nowMs = Date.now()) {
 }
 
 // ---- parsing: same rule as ItalianNumber.TryParseDecimal ----
-const NUMBER_RE = /^[+-]?(?:[0-9]{1,3}(?:\.[0-9]{3})+|[0-9]+)(?:,[0-9]+)?$/;
+// final review F18: the first group of a thousands-grouped number is never zero ("0.123" is rejected, not read as 123)
+const NUMBER_RE = /^[+-]?(?:[1-9][0-9]{0,2}(?:\.[0-9]{3})+|[0-9]+)(?:,[0-9]+)?$/;
 export function parseNumber(text) {
   if (text === null || text === undefined) return null;
   const s = String(text).replace(/€/g, '').replace(TRIM_RE, '');

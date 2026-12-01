@@ -17,6 +17,7 @@ public class ItalianNumberTests
     [Theory]
     [InlineData(null)] [InlineData("")] [InlineData("   ")] [InlineData("abc")] [InlineData("€")]
     [InlineData("1,2,3")] [InlineData("12.5")] [InlineData("1.23,4")] [InlineData("1,234.56")] [InlineData("12a")]
+    [InlineData("0.123")] [InlineData("0.500")] [InlineData("00.123")] [InlineData("0.005")] [InlineData("-0.123,5")]   // final review F18: never read as 123
     public void TryParseDecimal_Invalid(string? text)
     {
         Assert.False(ItalianNumber.TryParseDecimal(text, out var v));

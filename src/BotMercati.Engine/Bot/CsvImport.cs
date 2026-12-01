@@ -13,6 +13,8 @@ public sealed record CsvImportResult(IReadOnlyList<CsvHolding> Rows, IReadOnlyLi
 public static class CsvImport
 {
     static readonly Regex Plain = new(@"^[+-]?[0-9]+(\.[0-9]+)?$", RegexOptions.CultureInvariant);
+    /// <summary>Final review F18: "1.200" in a comma file is 1,2 or 1200: refused, never guessed ("0.123" can only be 0,123).</summary>
+    static readonly Regex ThousandsDots = new(@"^[+-]?[1-9]\d{0,2}(\.\d{3})+$", RegexOptions.CultureInvariant);
     static readonly string[] DateFormats = ["dd/MM/yyyy", "yyyy-MM-dd", "dd-MM-yyyy", "dd.MM.yyyy"];
     static readonly string[] SymbolNames = ["simbolo", "symbol", "titolo"];
     static readonly string[] QuantityNames = ["quantita", "quantity", "qty"];
@@ -48,6 +50,8 @@ public static class CsvImport
             string symbol = ""; decimal qty = 0, cost = 0, fees = 0; DateOnly? date = null;
 
             if (f.Count != header.Count) problem = "numero di colonne errato";
+            else if (!semicolon && new[] { cQty, cCost, cFee }.Where(c => c >= 0).Select(c => f[c]).FirstOrDefault(v => ThousandsDots.IsMatch(v)) is { } ambiguous)
+                problem = $"numero ambiguo \"{ambiguous}\": usa ; come separatore o scrivi {ambiguous.Replace(".", "")}";
             else
             {
                 symbol = f[cSym].ToUpperInvariant();

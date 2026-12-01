@@ -171,7 +171,7 @@ export async function mount(root, { signal } = {}) {
     h('div', { class: 'form-grid' }, field('Titolo', f.symbol), field('Quantità', f.quantity), field('Prezzo medio (€)', f.cost), field('Data', f.date), field('Commissioni (€)', f.fees)),
     addErr, h('div', { class: 'form-actions' }, h('button', { class: 'btn', attrs: { type: 'button' }, text: 'Aggiungi', on: { click: addHolding } })),
     h('h4', { class: 'sub-title', text: 'Importa CSV' }),
-    h('div', { class: 'hint', text: 'Formato: Simbolo;Quantità;Prezzo medio;Data;Commissioni (Data e Commissioni sono facoltative; separatore ; o ,; numeri all\'italiana come 1.234,56).' }),
+    h('div', { class: 'hint', text: 'Formato: Simbolo;Quantità;Prezzo medio;Data;Commissioni (Data e Commissioni sono facoltative). Con il separatore ; numeri all\'italiana come 1.234,56; con il separatore , numeri semplici senza punti delle migliaia (1234.56).' }),
     h('div', { class: 'hint', text: 'Esempio: ENI.MI;1.200;13,456;15/03/2025;2,95' }),
     h('div', { class: 'form-actions' }, fileIn, h('button', { class: 'btn', attrs: { type: 'button' }, text: 'Importa CSV', on: { click: importCsv } })),
     importBox);

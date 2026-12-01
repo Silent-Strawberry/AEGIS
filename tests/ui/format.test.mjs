@@ -32,6 +32,9 @@ test('parseNumber accepts the same Italian input as ItalianNumber.TryParseDecima
   for (const [t, v] of [['1.234,56', 1234.56], ['0,5', 0.5], ['€ 12', 12], ['-3,2', -3.2], [' 1.000 ', 1000], ['12 €', 12], ['1234,5', 1234.5], ['1.234.567,891', 1234567.891]])
     assert.equal(f.parseNumber(t), v, t);
   for (const t of [null, '', '   ', 'abc', '€', '1,2,3', '12.5', '1.23,4', '1,234.56', '12a']) assert.equal(f.parseNumber(t), null, String(t));
+  // final review F18: a leading zero group is never a thousands group (0.123 is not 123)
+  for (const t of ['0.123', '0.500', '00.123', '0.005', '-0.123,5']) assert.equal(f.parseNumber(t), null, t);
+  assert.equal(f.parseNumber('1.234,56'), 1234.56);
 });
 test('labels, tones and fixed copy', () => {
   assert.equal(f.label('phase', 'continuous'), 'APERTA'); assert.equal(f.label('phase', 'open24h'), '24/7'); assert.equal(f.label('purpose', 'emergencyStop'), 'Stop di emergenza');
