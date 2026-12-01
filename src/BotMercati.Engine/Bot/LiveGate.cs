@@ -25,6 +25,8 @@ public sealed class LiveGate
 {
     const string SinceKey = "paper.since", LastSeenKey = "paper.last_seen", FingerprintKey = "paper.fingerprint";
     static readonly TimeSpan RequiredPaper = TimeSpan.FromDays(7);
+    static readonly TimeSpan MaxGap = TimeSpan.FromHours(24);   // tolerance for reboots and short crashes
+    static readonly NumberFormatInfo It = new() { NumberDecimalSeparator = ",", NegativeSign = "-" };
 
     // P38: decimals hash by value, not by scale (0.10m and 0.1 are the same limit).
     static readonly JsonSerializerOptions HashJson = new() { Converters = { new NormalizedDecimal() } };
@@ -60,10 +62,14 @@ public sealed class LiveGate
         var now = _clock.UtcNow;
         var cfg = _config();
         var fp = $"{ParamsHashOf(cfg)}|{LimitsHash(cfg.Risk)}";
-        if (_repo.Kv.Get(FingerprintKey) != fp || ReadTime(_repo.Kv.Get(SinceKey)) is null)
+        var lastSeen = ReadTime(_repo.Kv.Get(LastSeenKey));
+        var gap = lastSeen is { } seen && now - seen > MaxGap;
+        if (_repo.Kv.Get(FingerprintKey) != fp || ReadTime(_repo.Kv.Get(SinceKey)) is null || gap)
         {
-            _repo.Kv.Set(FingerprintKey, fp);
+            // since first, fingerprint second: a failure in between must never leave the new fingerprint with the old clock
             _repo.Kv.Set(SinceKey, now.ToString("O", CultureInfo.InvariantCulture));
+            _repo.Kv.Set(FingerprintKey, fp);
+            if (gap) _journal.Write("alert", "SIMULAZIONE interrotta per più di 24 ore: il conteggio dei 7 giorni riparte");
         }
         _repo.Kv.Set(LastSeenKey, now.ToString("O", CultureInfo.InvariantCulture));
     }
@@ -95,7 +101,7 @@ public sealed class LiveGate
             new("password", "Password dell'app impostata", cfg.Security.PasswordHash != null, ""),
             new("backtest", "Almeno un backtest della strategia scelta", _repo.Backtests.AnyWithParamsHash(paramsHash), ""),
             new("paper7d", "Almeno 7 giorni di SIMULAZIONE con la stessa strategia e gli stessi limiti", paperOk,
-                string.Create(CultureInfo.InvariantCulture, $"{days:0.0} giorni su 7")),
+                (Math.Floor(days * 10 + 1e-9) / 10).ToString("0.0", It) + " giorni su 7"),
         };
         return new GateResult(checks.All(x => x.Ok), checks);
     }
@@ -104,22 +110,29 @@ public sealed class LiveGate
     public ActivationResult Activate(string confirm, string password)
     {
         var gate = Evaluate();
+        if (_state.Mode == BotMode.Live) return new(true, null, gate);   // already live: nothing changes
         if (!string.Equals(confirm, "ATTIVA", StringComparison.Ordinal)) return new(false, "confirm_required", gate);
         if (!gate.Eligible) return new(false, "live_not_allowed", gate);
         var hash = _config().Security.PasswordHash;
         if (hash is null || !PasswordHasher.Verify(password ?? "", hash)) return new(false, "wrong_password", gate);
 
-        _state.Mode = BotMode.Live; _state.Running = false;
-        _state.Save(_repo);
+        Switch(BotMode.Live);
         _journal.Write("mode", "Modalità REALE attivata: il bot è fermo, premi Avvia per iniziare");
         return new(true, null, gate);
+    }
+
+    // Running=false first, then Mode; if the save fails the in-memory state is restored and the error propagates (nothing is journaled).
+    void Switch(BotMode mode)
+    {
+        var (oldMode, oldRunning) = (_state.Mode, _state.Running);
+        try { _state.Running = false; _state.Mode = mode; _state.Save(_repo); }
+        catch { _state.Mode = oldMode; _state.Running = oldRunning; throw; }
     }
 
     /// <summary>Always allowed. The caller stops the bot first (CryptoBot.StopAsync while still live) so emergency stops stay on the exchange.</summary>
     public void SwitchToPaper(string source)
     {
-        _state.Mode = BotMode.Paper; _state.Running = false;
-        _state.Save(_repo);
+        Switch(BotMode.Paper);
         _journal.Write("mode", $"Modalità SIMULAZIONE ({source})");
     }
 }

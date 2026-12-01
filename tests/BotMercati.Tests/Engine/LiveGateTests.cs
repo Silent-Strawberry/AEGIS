@@ -10,6 +10,12 @@ public class LiveGateTests
 {
     static readonly DateTimeOffset T0 = new(2026, 12, 1, 9, 0, 0, TimeSpan.Zero);
     // Everything satisfied except what the arguments break; SIMULAZIONE ran from T0 to T0 + paperDays.
+    // The bot cycles at least daily: record activity after every elapsed day (gaps over 24 h restart the clock).
+    static void Elapse(EngineFixture f, LiveGate gate, double days)
+    {
+        for (var left = TimeSpan.FromDays(days); left > TimeSpan.Zero;)
+        { var step = left > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : left; f.Clock.Advance(step); gate.RecordPaperActivity(); left -= step; }
+    }
     static EngineFixture Setup(out LiveGate gate, bool backtest = true, double paperDays = 7)
     {
         var f = new EngineFixture(T0);
@@ -17,7 +23,7 @@ public class LiveGateTests
         f.Config.Security.PasswordHash = PasswordHasher.Hash("pass-1234");
         if (backtest) f.Repo.Backtests.Add(new BacktestRecord(0, T0, ["BTC/EUR"], "trend", StrategyFactory.Create(f.Config.Crypto.Strategy).ParamsHash, 0.1, -0.2, "{}"));
         gate = new LiveGate(f.Repo, f.Journal, f.State, () => f.Config, f.Clock);
-        gate.RecordPaperActivity(); f.Clock.Advance(TimeSpan.FromDays(paperDays)); gate.RecordPaperActivity();
+        gate.RecordPaperActivity(); Elapse(f, gate, paperDays);
         return f;
     }
     [Fact] public void FreshInstall_NotEligible_SixChecksInOrder()
@@ -50,7 +56,7 @@ public class LiveGateTests
         Assert.True(gate.Evaluate().Eligible);
         f.Config.Risk = f.Config.Risk with { MaxOrderEur = 400m }; gate.RecordPaperActivity();
         Assert.False(gate.Evaluate().Checks.Single(c => c.Id == "paper7d").Ok);
-        f.Clock.Advance(TimeSpan.FromDays(7)); gate.RecordPaperActivity();
+        Elapse(f, gate, 7);
         Assert.True(gate.Evaluate().Eligible);
     }
     [Fact] public void Activate_Refusals_ModeStaysPaper()
@@ -75,5 +81,74 @@ public class LiveGateTests
         f.Config.Security.PasswordHash = null;                            // going back to paper never needs checks or a password
         gate.SwitchToPaper("ui");
         Assert.Equal(BotMode.Paper, BotState.Load(f.Repo, f.Clock).Mode); Assert.Equal(2, f.Repo.Journal.Query(kind: "mode").Count);
+    }
+    static string Paper7d(LiveGate g) => g.Evaluate().Checks.Single(c => c.Id == "paper7d").Detail;
+
+    [Fact] public void GapOverTwentyFourHours_RestartsTheClock_AndJournalsOnce()
+    {
+        using var f = Setup(out var gate);
+        Assert.True(gate.Evaluate().Eligible);
+        f.Clock.Advance(TimeSpan.FromHours(25)); gate.RecordPaperActivity();
+        Assert.False(gate.Evaluate().Checks.Single(c => c.Id == "paper7d").Ok);
+        Assert.Equal("0,0 giorni su 7", Paper7d(gate));
+        Assert.Single(f.Repo.Journal.Query(kind: "alert"), e => e.Message.Contains("interrotta per più di 24 ore"));
+    }
+    [Fact] public void GapOfExactlyTwentyFourHours_IsTolerated()
+    {
+        using var f = Setup(out var gate);
+        f.Clock.Advance(TimeSpan.FromHours(24)); gate.RecordPaperActivity();
+        Assert.True(gate.Evaluate().Eligible);
+    }
+    [Fact] public void Detail_FloorsToOneDecimal_ItalianFormat()
+    {
+        using var f = Setup(out var gate, paperDays: 6.96);
+        Assert.Equal("6,9 giorni su 7", Paper7d(gate));
+    }
+    [Fact] public void RecordPaperActivity_IgnoredWhenStopped()
+    {
+        using var f = new EngineFixture(T0);
+        f.State.Running = false; f.State.Save(f.Repo);
+        var gate = new LiveGate(f.Repo, f.Journal, f.State, () => f.Config, f.Clock);
+        gate.RecordPaperActivity();
+        Assert.Null(f.Repo.Kv.Get("paper.since")); Assert.Null(f.Repo.Kv.Get("paper.last_seen")); Assert.Null(f.Repo.Kv.Get("paper.fingerprint"));
+    }
+    [Fact] public void DeletingTheFingerprint_RestartsTheClock()
+    {
+        using var f = Setup(out var gate);
+        Assert.True(gate.Evaluate().Eligible);
+        f.Repo.Kv.Delete("paper.fingerprint");                           // paper reset (Task 21)
+        gate.RecordPaperActivity();
+        Assert.False(gate.Evaluate().Checks.Single(c => c.Id == "paper7d").Ok);
+        Assert.Equal(f.Clock.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture), f.Repo.Kv.Get("paper.since"));
+    }
+    [Fact] public void SwitchToPaper_StopsARunningBot()
+    {
+        using var f = Setup(out var gate);
+        Assert.True(f.State.Running);
+        gate.SwitchToPaper("ui");
+        Assert.False(BotState.Load(f.Repo, f.Clock).Running);
+    }
+    [Fact] public void Activate_WhenAlreadyLive_ChangesNothing()
+    {
+        using var f = Setup(out var gate);
+        Assert.True(gate.Activate("ATTIVA", "pass-1234").Ok);
+        f.State.Running = true; f.State.Save(f.Repo);                    // user pressed Avvia
+        Assert.True(gate.Activate("", "").Ok);
+        Assert.True(BotState.Load(f.Repo, f.Clock).Running); Assert.Single(f.Repo.Journal.Query(kind: "mode"));
+    }
+    [Fact] public void Activate_WhenSaveFails_LeavesInMemoryStateUnchanged_AndDoesNotJournal()
+    {
+        using var f = Setup(out var gate);
+        using (var c = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={f.Dir.File("bm.db")}"))
+        {
+            c.Open(); using var cmd = c.CreateCommand();
+            cmd.CommandText = "CREATE TRIGGER no_mode_i BEFORE INSERT ON kv WHEN NEW.key='bot.mode' BEGIN SELECT RAISE(ABORT,'boom'); END;" +
+                              "CREATE TRIGGER no_mode_u BEFORE UPDATE ON kv WHEN NEW.key='bot.mode' BEGIN SELECT RAISE(ABORT,'boom'); END;";
+            cmd.ExecuteNonQuery();
+        }
+        Assert.ThrowsAny<Exception>(() => gate.Activate("ATTIVA", "pass-1234"));
+        Assert.Equal((BotMode.Paper, true), (f.State.Mode, f.State.Running));
+        Assert.Empty(f.Repo.Journal.Query(kind: "mode"));
+        Assert.Equal(BotMode.Paper, BotState.Load(f.Repo, f.Clock).Mode);
     }
 }

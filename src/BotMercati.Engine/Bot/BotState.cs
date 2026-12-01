@@ -41,8 +41,8 @@ public sealed class BotState
     public void Save(Repositories repo)
     {
         var kv = repo.Kv;
+        kv.Set(RunningKey, Running ? "1" : "0");   // running before mode: a failed save never leaves "live + running"
         kv.Set(ModeKey, Mode == BotMode.Live ? "live" : "paper");
-        kv.Set(RunningKey, Running ? "1" : "0");
         kv.Set(HaltedKey, Halted ? "1" : "0");
         if (HaltReason is null) kv.Delete(ReasonKey); else kv.Set(ReasonKey, HaltReason);
         if (AnomalyPauseUntil is { } until) kv.Set(AnomalyKey, until.ToString("O", CultureInfo.InvariantCulture)); else kv.Delete(AnomalyKey);
