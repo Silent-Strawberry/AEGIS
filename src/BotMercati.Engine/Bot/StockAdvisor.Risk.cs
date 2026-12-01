@@ -4,6 +4,7 @@ using BotMercati.Core.Model;
 using BotMercati.Core.Risk;
 using BotMercati.Core.Text;
 using BotMercati.Engine.Config;
+using BotMercati.Engine.Data;
 
 namespace BotMercati.Engine.Bot;
 
@@ -28,14 +29,40 @@ public sealed partial class StockAdvisor
         var complete = true;
         foreach (var p in _repo.StockPositions.All().Where(p => p.ManagedByBot))
         {
-            var point = _hub.GetQuote(p.Symbol);
-            if (point.Stale || point.Value is not { Last: > 0 } q) { complete = false; continue; }
-            decimal fx;
-            try { fx = await _fx.EurPerUnitAsync(p.Currency, MarketCalendar.LocalDate(InstrumentResolver.For(p.Symbol).Venue, now), ct).ConfigureAwait(false); }
-            catch (InvalidOperationException) { complete = false; continue; }
-            equity += p.Quantity * q.Last * fx - p.Quantity * p.AverageCostEur;
+            if (await ContributionAsync(p, now, ct).ConfigureAwait(false) is { } c) equity += c;
+            else complete = false;
         }
         return (equity, complete);
+    }
+
+    /// <summary>A managed position's unrealized result in EUR at the fresh quote and FX (0 when not managed); null when not known.</summary>
+    async Task<decimal?> ContributionAsync(StockPositionRecord? p, DateTimeOffset now, CancellationToken ct)
+    {
+        if (p is not { ManagedByBot: true } || p.Quantity <= 0m) return 0m;
+        var point = _hub.GetQuote(p.Symbol);
+        if (point.Stale || point.Value is not { Last: > 0 } q) return null;
+        decimal fx;
+        try { fx = await _fx.EurPerUnitAsync(p.Currency, MarketCalendar.LocalDate(InstrumentResolver.For(p.Symbol).Venue, now), ct).ConfigureAwait(false); }
+        catch (InvalidOperationException) { return null; }
+        return p.Quantity * q.Last * fx - p.Quantity * p.AverageCostEur;
+    }
+
+    /// <summary>
+    /// Final review residual R6 (the F8 rule): a managed holding handed over, edited or removed by hand is a deposit or a withdrawal, not
+    /// a trading result. The halt references move by the change of its contribution at the current fresh quote and FX; when that is not
+    /// known they restart from the next complete reading. Caller holds the gate.
+    /// </summary>
+    async Task ShiftHaltReferencesAsync(StockPositionRecord? before, StockPositionRecord? after, CancellationToken ct)
+    {
+        var now = _clock.UtcNow;
+        var day = RomeDate(now);
+        var b = await ContributionAsync(before, now, ct).ConfigureAwait(false);
+        var a = await ContributionAsync(after, now, ct).ConfigureAwait(false);
+        if (b is null || a is null) { HaltReferences.Forget(_repo.Kv, StocksAcct, day); return; }
+        var delta = a.Value - b.Value;
+        if (HaltReferences.Shift(_repo.Kv, StocksAcct, day, delta))
+            _journal.Write("config", $"Azioni: riferimenti dei limiti di perdita spostati come un versamento o un prelievo: {ItalianNumber.FormatEur(delta)}",
+                MarketKind.Stock, after?.Symbol ?? before?.Symbol, new { deltaEur = delta });
     }
 
     /// <summary>Once per stock cycle, only on fresh prices for every managed position.</summary>

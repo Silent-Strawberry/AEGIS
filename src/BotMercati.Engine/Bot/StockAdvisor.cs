@@ -108,11 +108,13 @@ public sealed partial class StockAdvisor
                 pos = ManageOnQuote(cfg, pos, quote, completed, symbol, romeDay);
                 state = pos.ToPositionState();
             }
-            // final review F4: a set kept from an earlier day ends with that day's partial bar: no decision on it
+            // final review F4: a set kept from an earlier day ends with that day's partial bar: no decision on it.
+            // Residual R4: only the candle-based decision waits; a held trend position's stop and take-profit need only the quote.
+            var heldTrend = pos is { Quantity: > 0 } && string.Equals(pos.StrategyId, "trend", StringComparison.OrdinalIgnoreCase);
             if (staleSet)
             {
                 OncePerDay(symbol, "nohistory-today", romeDay, "decision", $"storico di oggi non disponibile per {symbol}: decisione rinviata");
-                continue;
+                if (!heldTrend) continue;
             }
 
             values ??= await ManagedValuesAsync(today, ct).ConfigureAwait(false);
@@ -121,7 +123,9 @@ public sealed partial class StockAdvisor
             // final review F15 (spec 17.3): a position belongs to the strategy that opened it; only its own exits apply
             var configured = cfg.Stocks.Strategy.Kind.ToLowerInvariant();
             Signal signal;
-            if (pos is { Quantity: > 0 } && !string.Equals(pos.StrategyId, configured, StringComparison.OrdinalIgnoreCase))
+            if (staleSet)
+                signal = ExitRules.Evaluate(state!, quote, double.NaN, cfg.Stocks.Strategy.Trend ?? new TrendAtrParams(), symbol);
+            else if (pos is { Quantity: > 0 } && !string.Equals(pos.StrategyId, configured, StringComparison.OrdinalIgnoreCase))
             {
                 OncePerDay(symbol, "proprietario", romeDay, "decision", $"{symbol}: posizione della strategia {pos.StrategyId}, la strategia {configured} non la gestisce");
                 if (!string.Equals(pos.StrategyId, "trend", StringComparison.OrdinalIgnoreCase)) continue;
@@ -424,6 +428,7 @@ public sealed partial class StockAdvisor
             var updated = pos with { ManagedByBot = managed };
             _repo.StockPositions.Upsert(updated);
             _journal.Write("manual", $"{pos.Symbol}: {(managed ? "gestita dal bot" : "solo monitorata")}", MarketKind.Stock, pos.Symbol, new { id, managedByBot = managed });
+            if (pos.ManagedByBot != managed) await ShiftHaltReferencesAsync(pos, updated, ct).ConfigureAwait(false);   // final review residual R6
             return updated;
         }
         finally { _gate.Release(); }
@@ -502,6 +507,7 @@ public sealed partial class StockAdvisor
             _journal.Write("manual", replaced ? $"Posizione aggiornata dal CSV: {BotText.Num(quantity)} {symbol} a {BotText.Num(unitCostEur)} €"
                 : $"Posizione aggiunta: {BotText.Num(quantity)} {symbol} a {BotText.Num(unitCostEur)} € ({source})", MarketKind.Stock, symbol,
                 new { quantity, unitCostEur, feesEur, managedByBot, source });
+            await ShiftHaltReferencesAsync(pos, saved with { Id = id }, ct).ConfigureAwait(false);   // final review residual R6: a managed add is a deposit
             return saved with { Id = id };
         }
         finally { _gate.Release(); }

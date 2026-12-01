@@ -82,7 +82,10 @@ public sealed class MarketRefresher
         }, ct).ConfigureAwait(false);
     }
 
-    /// <summary>The CryptoBot's symbols: the watchlist and the current account's positions, plus the live positions while F12's live sync runs.</summary>
+    /// <summary>
+    /// The crypto symbols refreshed and kept in the hub: the watchlist and the current account's positions, plus the REALE positions while
+    /// in SIMULAZIONE (final review residual R3: refreshed with public quotes, so they never turn stale and the tax summary's value stays fresh).
+    /// </summary>
     List<string> TrackedCrypto(AppConfig cfg)
     {
         var positions = _repo?.Positions.All(_state.IsPaper).Select(p => p.Symbol) ?? [];
@@ -111,8 +114,7 @@ public sealed class MarketRefresher
     // The CryptoBot's symbol spelling (watchlist, then the current account's positions), so both write the same hub entries.
     async Task<bool> CryptoAsync(AppConfig cfg, CancellationToken ct)
     {
-        var positions = _repo?.Positions.All(_state.IsPaper).Select(p => p.Symbol) ?? [];
-        var symbols = cfg.Crypto.Watchlist.Concat(positions).Distinct(StringComparer.Ordinal).ToList();
+        var symbols = TrackedCrypto(cfg);
         if (symbols.Count == 0) return false;
         ICryptoExchange ex;
         try { ex = _exchangeFor(_state.Mode); }

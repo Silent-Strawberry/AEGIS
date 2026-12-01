@@ -83,13 +83,23 @@ public sealed class NotificationHub
             }
             due = _retries.Where(r => r.NextAt <= now).ToList();
         }
+        // final review residual R7: the channels side by side, and at most one timeout per channel per pass, so a stalled channel's
+        // backlog never holds up the queue or the working channel
+        await Task.WhenAll(due.GroupBy(r => r.Channel).Select(g => RetryChannelAsync(g.ToList(), ct))).ConfigureAwait(false);
+    }
+
+    /// <summary>One channel's due retries in order; after the first failure the rest move to their next backoff without being sent.</summary>
+    async Task RetryChannelAsync(List<Retry> due, CancellationToken ct)
+    {
+        var failed = false;
         foreach (var r in due)
         {
-            var ok = await TrySendAsync(r.Channel, r.Text, r.Buttons, ct).ConfigureAwait(false);
+            var ok = !failed && await TrySendAsync(r.Channel, r.Text, r.Buttons, ct).ConfigureAwait(false);
             lock (_gate)
             {
                 var now = _clock.UtcNow;
                 if (ok) { _retries.Remove(r); _sent[r.Text] = now; continue; }
+                failed = true;
                 r.Failures++;
                 var backoff = TimeSpan.FromTicks(FirstBackoff.Ticks * (1L << Math.Min(r.Failures - 1, 10)));
                 r.NextAt = now + (backoff < MaxBackoff ? backoff : MaxBackoff);

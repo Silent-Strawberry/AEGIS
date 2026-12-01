@@ -1245,7 +1245,7 @@ Done: stock equity = BudgetEur + Σ (proceeds − cost − fees) of realizations
 Tests: `StockAdvisorTests.ManagedPositionsDown4PctOfTheBudget_Halt_NoBuys_SalesContinue_UnhaltClears`, `ApiRulingsTests.StockBudgetEdit_DoesNotHalt_UnhaltClearsTheStockHalt_StatusShowsIt`.
 
 ## Final review — execution modal currency and date (M20, done with group C)
-Done: the Eseguito modal (shared with the F21 correction) labels the price `Prezzo (€)` or `Prezzo (USD)` from the symbol (`format.currencyOf`, also used by `format.price`), adds `Data esecuzione` (default today in Rome, or the validity day of an expired order) and sends `executedAt` as 12:00 Rome of that day when it is not today. The CSV hint already says `Prezzo medio` in € (group B).
+Done: the Eseguito modal (shared with the F21 correction) labels the price `Prezzo (€)` or `Prezzo (USD)` from the symbol (`format.currencyOf`, also used by `format.price`), adds `Data esecuzione` (default today in Rome, or the validity day of an expired order) and sends `executedAt` as 12:00 Rome of that day when it is not today. The CSV hint is corrected in "Final review residual — CSV hint in euro (R2)"; before that it did not say €.
 
 ## Final review — holes in the backtest candle cache (F24)
 Plan: the loader took the cache as complete when its first and last candles were within 4 days of the period's ends.
@@ -1345,3 +1345,45 @@ Plan: `DailyOnceAsync` runs the backup and the summary independently and rethrow
 Reality: when both failed in the same cycle, the summary's exception was dropped without a trace (`first ??= e`). This came up while investigating `BotRunnerTests.DailyLoop_FailingBackup_DoesNotBlockTheSummary`, which failed once in a full run and never again in 30 runs alone and 16 full runs. That test is single-threaded on a fake clock, with no delays or waits. The only things that could fail without a message are the two errors the runner keeps running past: the alert's journal write and a summary failure behind the failing backup.
 Done: the second failure is logged as a warning, "Riepilogo giornaliero non inviato", with its exception; the backup's failure is still the one thrown and alerted. The test now captures the runner's log and first asserts that the only line is the expected backup warning, so a recurrence names its cause. No retry and no longer wait were added.
 Tests: `BotRunnerTests.DailyLoop_BackupAndSummaryBothFail_SummaryFailureLogged` (red before the change); `DailyLoop_FailingBackup_DoesNotBlockTheSummary` gained the log assertion, and its existing assertions are unchanged.
+
+## Final review residual — assigned coins added to a bot-bought position (R1)
+Plan: F1 measures assigned holdings from the hand-over price.
+Reality: adding assigned coins to an existing REALE position blended their tax cost into AverageEntryPrice while ExitReference stayed null. A bot-bought trend position (distance > 0, so GiveStop never runs) then had the blended tax cost as its exit anchor. A high cost sold everything with a StopExit; a cost of 0 fired the take-profits at once.
+Done: `PlanHoldingChanges` sets `ExitReference = pos.ExitReference ?? pos.AverageEntryPrice` (the pre-blend anchor) when it increases a position, so the existing stops stay where they were; the blend stays in AverageEntryPrice for the cost.
+Test: `CryptoBotTests.BotBoughtTrendPosition_PlusAssignedHolding_NoStopExitNoTakeProfit` (cost 90 000 and cost 0).
+
+## Final review residual — CSV hint in euro (R2)
+Plan: M20 asked the CSV hint to say the prices are in euro.
+Reality: the hint read "Prezzo medio" with no €, and the M20 entry wrongly said it already did.
+Done: `CSV_HINT` (azioni.js) reads "Formato: Simbolo;Quantità;Prezzo medio (€);Data;Commissioni (€). Data e Commissioni sono facoltative; i prezzi in dollari vanno convertiti in euro prima dell'importazione. …"; the M20 entry is corrected.
+Test: `tests/ui/azioni.test.mjs` (residual R2).
+
+## Final review residual — REALE positions refreshed while in SIMULAZIONE (R3)
+Plan: F26 keeps in the hub only the symbols that are refreshed.
+Reality: the kept set included the REALE positions while in SIMULAZIONE, but nothing refreshed them. A REALE position off the watchlist turned stale about 120 s after the switch and raised "Dati non aggiornati per …" on Telegram.
+Done: the quote refresh and the kept set are one list (`TrackedCrypto`): the watchlist, the current account's positions and, in SIMULAZIONE, the REALE positions. They are quoted through the SIMULAZIONE adapter's public quotes, which also keeps the tax summary's REALE value fresh.
+Test: `BotRunnerTests.MarketRefresher_LiveOnlySymbol_AfterSwitchToPaper_StillRefreshed_NoFalseStaleAlert`.
+
+## Final review residual — stock exits on a day without fresh history (R4)
+Plan: F4 postpones the daily decision when the stored history ends with an earlier day's partial bar.
+Reality: the `continue` also skipped the quote-based exits. On a day when the refetch failed, a managed trend position got no stop or take-profit suggestion; a csv/manual holding switched to managed has no broker stop, so it had no protection.
+Done: with a stale set the decision line is still journaled once a day, and a held trend position (configured or owner "trend") is still evaluated with `ExitRules.Evaluate(state, quote, NaN, trend, symbol)`. A stop or take-profit becomes a suggestion as usual; the candle-based decisions still wait.
+Test: `StockAdvisorTests.Refetch_ReturnsNothing_QuoteBelowTheStop_OneStopExitSuggestion`.
+
+## Final review residual — a corrected sale takes the same lots (R5)
+Plan: F21 corrects an executed sale by putting back what it took and selling again.
+Reality: the lots were put back with a new id (or merged into another same-day lot), so a LIFO sale corrected for its price alone could take a different lot. In the example, the cost went from 2 000 € to 1 000 €.
+Done: the sale record (kv `stock.sale:{id}`) also keeps the lots before and after the sale, in order. A correction restores the lots exactly as the sale found them when the lots have not changed since. Otherwise it is refused with 422 "dopo questa vendita la posizione è cambiata: correggi la posizione con Modifica e Registra vendita", like a corrected buy after a later sale.
+Test: `StockAdvisorTests.CorrectedSell_PriceOnly_TwoSameDayLots_LifoCostUnchanged`.
+
+## Final review residual — stock halt references on manual portfolio changes (R6)
+Plan: F8 treats budget and assigned-holding changes as deposits for the halts; F23 applied it to the stock budget only.
+Reality: turning "Gestita dal bot" on or off, deleting a managed holding, or editing its quantity or cost moved the stock equity by the holding's unrealized result. The next cycle could halt with a false daily loss or drawdown.
+Done: under the advisor gate, `SetManagedByBotAsync`, `DeleteHoldingAsync`, `EditHoldingAsync` and `AddHoldingAsync` (a managed add) shift `bot.peak:stocks` and today's `bot.daystart:stocks` by the change of the holding's contribution. The contribution is valued at the fresh quote and FX, and the shift is journaled as `config`: "Azioni: riferimenti dei limiti di perdita spostati come un versamento o un prelievo: …". When the value is not known, both references restart from the next complete reading.
+Tests: `StockAdvisorTests.HoldingHandedOver_UnrealizedLoss10PctOfTheBudget_NoHalt`, `StockAdvisorTests.ManagedHoldingEditedOrRemoved_NoHalt`.
+
+## Final review residual — notification retries never hold up a working channel (R7)
+Plan: F25 retries a failed text on the channel that failed.
+Reality: every due retry was sent one after another, on the loop that drains the queue. A stalled channel cost its full timeout per retry, so a halt alert queued meanwhile waited for the whole pass (minutes) before reaching the working channel.
+Done: the due retries are grouped by channel and the channels run side by side. After a channel's first failure in a pass, its other due retries move to their next backoff without being sent. A pass therefore lasts at most one channel timeout.
+Test: `NotificationHubTests.HangingChannelWithManyDueRetries_NewTextReachesTheGoodChannelWithinAboutOneTimeout` (2,47 s before, under 1,5 s after).

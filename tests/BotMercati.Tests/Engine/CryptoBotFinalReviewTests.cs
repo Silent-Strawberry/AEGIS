@@ -577,4 +577,25 @@ public partial class CryptoBotTests
         Assert.Equal(1m, f.Repo.Positions.Get("BTC/EUR", true)!.Quantity);
         Assert.Single(f.Repo.Fills.Since(DateTimeOffset.MinValue, isPaper: true));
     }
+
+    // ---- final review residual R1: coins assigned to a bot-bought position keep its exit anchor ----
+
+    [Theory]
+    [InlineData(90_000)]
+    [InlineData(0)]
+    public async Task BotBoughtTrendPosition_PlusAssignedHolding_NoStopExitNoTakeProfit(int unitCost)
+    {
+        using var f = new EngineFixture(T0, live: true);
+        f.Ex.Candles["BTC/EUR"] = Flat(60_000m, 6_000m);
+        f.SeedPosition(new PositionState("BTC/EUR", 0.01m, 60_000m, 60_000m, 6_000m, 0, "trend", true));      // bought by the bot at 60 000
+        var holdings = new List<AssignedHolding> { new("BTC", 1m, unitCost) };
+        foreach (var c in BotMercati.Engine.Api.EndpointsCrypto.PlanHoldingChanges(f.Repo, [], holdings, "trend")) BotMercati.Engine.Api.EndpointsCrypto.Apply(f.Repo, c);
+        f.Config.Crypto.AssignedHoldings = holdings;
+        f.Ex.Balances["BTC"] = 1.01m;
+        var bot = f.NewBot(_ => S((s, p) => None(s)));
+        for (var i = 0; i < 3; i++) { f.Quote("BTC/EUR", 60_000m); await bot.RunCycleAsync(default); f.Clock.Advance(TimeSpan.FromSeconds(60)); }
+        Assert.DoesNotContain(f.Ex.Placed, o => o.Purpose is OrderPurpose.StopExit or OrderPurpose.TakeProfit);
+        var pos = f.Repo.Positions.Get("BTC/EUR", isPaper: false)!;
+        Assert.Equal((1.01m, (decimal?)60_000m), (pos.Quantity, pos.ExitReference));                          // the pre-blend anchor
+    }
 }

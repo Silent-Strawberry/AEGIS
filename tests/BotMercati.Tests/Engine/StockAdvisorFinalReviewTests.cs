@@ -300,4 +300,79 @@ public partial class StockAdvisorTests
         Assert.Single(f.Repo.Tax.Realizations(MarketKind.Stock, false));
         Assert.Equal(5m, f.Repo.StockPositions.GetBySymbol("ENI.MI")!.Quantity);
     }
+
+    // ---- final review residual R4: a stale history set still lets the quote-based exits through ----
+
+    [Fact] public async Task Refetch_ReturnsNothing_QuoteBelowTheStop_OneStopExitSuggestion()
+    {
+        using var f = new EngineFixture(At0910.AddMinutes(20));
+        f.Repo.StockPositions.Upsert(StockSamples.Pos("ENI.MI", 10m, 14m, managed: true) with { Source = "suggestion", InitialStopDistance = 1m });   // stop 13
+        var adv = f.Advisor(_ => S(new Signal(SignalAction.None, "ENI.MI", 0m, 0m, OrderPurpose.Entry, "x")));
+        f.StockQuote("ENI.MI", 13.98m, 14.00m, 14.00m);
+        Assert.Empty(await adv.RunAsync(default));                                                       // day 1: today's history, no exit
+        f.Clock.Advance(TimeSpan.FromDays(1)); f.StockData.SetDaily("ENI.MI", []);                       // day 2: 429 / timeout
+        f.StockQuote("ENI.MI", 12.48m, 12.50m, 12.50m);
+        var s = Assert.Single(await adv.RunAsync(default));
+        Assert.Equal((OrderSide.Sell, OrderPurpose.StopExit, 10m), (s.Side, s.Purpose, s.Quantity));
+        Assert.Single(f.Repo.Journal.Query(kind: "decision"), d => d.Message == "storico di oggi non disponibile per ENI.MI: decisione rinviata");
+    }
+
+    // ---- final review residual R5: a corrected sale takes the same lots ----
+
+    [Fact] public async Task CorrectedSell_PriceOnly_TwoSameDayLots_LifoCostUnchanged()
+    {
+        using var f = new EngineFixture(At0910);
+        f.Config.Stocks.Regime = TaxRegime.Dichiarativo;
+        var adv = f.Advisor();
+        await adv.AddHoldingAsync("ENI.MI", 10m, 100m, new DateOnly(2026, 11, 25), 0m, true, "manual", default);
+        await adv.MarkExecutedAsync(f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Buy, 10m, 200m)), 200m, 10m, 0m, Nov25, default);
+        var sell = f.Repo.Suggestions.Add(StockSamples.Sugg("ENI.MI", OrderSide.Sell, 10m, 250m));
+        await adv.MarkExecutedAsync(sell, 250m, 10m, 0m, f.Clock.UtcNow, default);
+        Assert.Equal(2_000m, Assert.Single(f.Repo.Tax.Realizations(MarketKind.Stock, false)).CostEur);   // LIFO: the 200 € lot
+        await adv.CorrectAsync(sell, 245m, 10m, 0m, f.Clock.UtcNow, default);                           // only the price was wrong
+        var r = Assert.Single(f.Repo.Tax.Realizations(MarketKind.Stock, false));
+        Assert.Equal((2_450m, 2_000m), (r.ProceedsEur, r.CostEur));
+        await adv.CorrectAsync(sell, 246m, 10m, 0m, f.Clock.UtcNow, default);                           // corrected again: the same lot
+        Assert.Equal(2_000m, Assert.Single(f.Repo.Tax.Realizations(MarketKind.Stock, false)).CostEur);
+        Assert.Equal((10m, 1_000m), (f.Repo.StockPositions.GetBySymbol("ENI.MI")!.Quantity, f.Repo.StockLots.ForSymbol("ENI.MI").Sum(l => l.CostEur)));
+        await adv.AddHoldingAsync("ENI.MI", 1m, 150m, null, 0m, true, "manual", default);                // the lots changed after the sale
+        await Assert.ThrowsAsync<ArgumentException>(() => adv.CorrectAsync(sell, 247m, 10m, 0m, f.Clock.UtcNow, default));
+    }
+
+    // ---- final review residual R6: handing over, editing or removing a managed holding is not a trading result ----
+
+    [Fact] public async Task HoldingHandedOver_UnrealizedLoss10PctOfTheBudget_NoHalt()
+    {
+        using var f = new EngineFixture(At0910.AddMinutes(20));
+        f.Config.Stocks.BudgetEur = 10_000m;
+        var adv = f.Advisor(_ => S(new Signal(SignalAction.None, "ENI.MI", 0m, 0m, OrderPurpose.Entry, "x")));
+        var held = await adv.AddHoldingAsync("ENI.MI", 500m, 15m, new DateOnly(2026, 6, 1), 0m, false, "csv", default);   // monitored, cost 15
+        f.StockQuote("ENI.MI", 12.98m, 13.00m, 13.00m);                                                  // −1 000 €: 10 % of the budget
+        await adv.RunAsync(default);                                                                    // references at 10 000
+        await adv.SetManagedByBotAsync(held.Id, true, default);
+        f.Clock.Advance(TimeSpan.FromMinutes(1)); f.StockQuote("ENI.MI", 12.98m, 13.00m, 13.00m);
+        await adv.RunAsync(default);
+        Assert.False(adv.StocksHalted);
+        Assert.Empty(f.Repo.Journal.Query(kind: "halt"));
+    }
+    [Fact] public async Task ManagedHoldingEditedOrRemoved_NoHalt()
+    {
+        using var f = new EngineFixture(At0910.AddMinutes(20));
+        f.Config.Stocks.BudgetEur = 10_000m;
+        var adv = f.Advisor(_ => S(new Signal(SignalAction.None, "ENI.MI", 0m, 0m, OrderPurpose.Entry, "x")));
+        f.StockQuote("ENI.MI", 12.98m, 13.00m, 13.00m);
+        var held = await adv.AddHoldingAsync("ENI.MI", 500m, 11m, new DateOnly(2026, 6, 1), 0m, true, "csv", default);    // managed, +1 000 €
+        await adv.RunAsync(default);                                                                    // references at 11 000
+        await adv.EditHoldingAsync(held.Id, null, 15m, null, default);                                  // the real cost was 15: −2 000 €
+        f.Clock.Advance(TimeSpan.FromMinutes(1)); f.StockQuote("ENI.MI", 12.98m, 13.00m, 13.00m);
+        await adv.RunAsync(default);
+        Assert.False(adv.StocksHalted);
+        await adv.EditHoldingAsync(held.Id, null, 11m, null, default);                                  // back to a gain, then removed
+        await adv.RunAsync(default);
+        await adv.DeleteHoldingAsync(held.Id, default);
+        f.Clock.Advance(TimeSpan.FromMinutes(1)); f.StockQuote("ENI.MI", 12.98m, 13.00m, 13.00m);
+        await adv.RunAsync(default);
+        Assert.False(adv.StocksHalted);
+        Assert.Empty(f.Repo.Journal.Query(kind: "halt"));
+    }
 }

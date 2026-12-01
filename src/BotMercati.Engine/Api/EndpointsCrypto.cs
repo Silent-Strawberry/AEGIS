@@ -315,13 +315,13 @@ internal static class EndpointsCrypto
     }
 
     /// <summary>One live position change: <c>After</c> null with a negative delta = delete (when <c>Before</c> exists).</summary>
-    sealed record HoldingChange(string Symbol, decimal Delta, PositionState? Before, PositionState? After);
+    internal sealed record HoldingChange(string Symbol, decimal Delta, PositionState? Before, PositionState? After);
 
     /// <summary>
     /// Ruling P50: live positions change only by the quantity delta of each assigned holding; stops, highest price and steps
     /// stay. Planned from the old list and the stored positions, written only after config.json is saved.
     /// </summary>
-    static List<HoldingChange> PlanHoldingChanges(Repositories repo, IReadOnlyList<AssignedHolding> before, IReadOnlyList<AssignedHolding> after, string strategyId)
+    internal static List<HoldingChange> PlanHoldingChanges(Repositories repo, IReadOnlyList<AssignedHolding> before, IReadOnlyList<AssignedHolding> after, string strategyId)
     {
         static decimal Qty(IReadOnlyList<AssignedHolding> list, string asset) =>
             list.Where(h => string.Equals(h.Asset, asset, StringComparison.OrdinalIgnoreCase)).Sum(h => h.Quantity);
@@ -341,7 +341,12 @@ internal static class EndpointsCrypto
                 else
                 {
                     var q = pos.Quantity + delta;
-                    next = pos with { Quantity = q, AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + delta * cost) / q };
+                    // final review residual R1: the blended tax cost never becomes the exit anchor; the stops stay where they were
+                    next = pos with
+                    {
+                        Quantity = q, AverageEntryPrice = (pos.Quantity * pos.AverageEntryPrice + delta * cost) / q,
+                        ExitReference = pos.ExitReference ?? pos.AverageEntryPrice,
+                    };
                 }
             }
             else
@@ -354,7 +359,7 @@ internal static class EndpointsCrypto
         return changes;
     }
 
-    static void Apply(Repositories repo, HoldingChange c)
+    internal static void Apply(Repositories repo, HoldingChange c)
     {
         if (c.After is not null) repo.Positions.Upsert(c.After, isPaper: false);
         else if (c.Before is not null)

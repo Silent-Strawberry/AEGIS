@@ -133,4 +133,35 @@ public class NotificationHubTests
     }
     sealed class ThrowingNotifier : INotifier
     { public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct) => throw new IOException("giù"); }
+
+    [Fact] public async Task HangingChannelWithManyDueRetries_NewTextReachesTheGoodChannelWithinAboutOneTimeout()   // final review residual R7
+    {
+        var clock = new FakeClock(T0); var good = new ListNotifier(); var hanging = new CountedHangingNotifier();
+        var hub = new NotificationHub([hanging, good], clock, null, TimeSpan.FromMilliseconds(300));
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(i => hub.NotifyAsync($"avviso {i}", null, default)));   // each failed on the hanging channel
+        Assert.Equal(8, hub.PendingRetries);
+        clock.Advance(TimeSpan.FromSeconds(30));                                                       // all eight are due
+        using var cts = new CancellationTokenSource();
+        hub.Enqueue("primo");
+        var run = hub.RunAsync(cts.Token);
+        await WaitFor(() => good.Texts.Contains("primo") && hanging.Calls >= 10);                          // 8 + "primo" + the retry pass has begun
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        hub.Enqueue("Blocco di rischio: drawdown");
+        await WaitFor(() => good.Texts.Contains("Blocco di rischio: drawdown"));
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1.5), $"consegnato dopo {sw.Elapsed}");          // about one timeout, not 8 × 0,3 s
+        cts.Cancel(); await run;
+    }
+    sealed class CountedHangingNotifier : INotifier
+    {
+        int _calls;
+        public int Calls => Volatile.Read(ref _calls);
+        public Task SendAsync(string text, IReadOnlyList<(string Label, string Data)>? buttons, CancellationToken ct)
+        { Interlocked.Increment(ref _calls); return Task.Delay(Timeout.Infinite, CancellationToken.None); }
+    }
+    static async Task WaitFor(Func<bool> condition)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!condition() && sw.Elapsed < TimeSpan.FromSeconds(20)) await Task.Delay(10);
+        Assert.True(condition());
+    }
 }

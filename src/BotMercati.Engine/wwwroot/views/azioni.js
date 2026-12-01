@@ -23,6 +23,9 @@ const TELEGRAM_STEPS = [
 export const SUGGESTION_TABS = [{ id: 'pending', label: 'In attesa' }, { id: 'executed', label: 'Eseguiti' }, { id: 'expired', label: 'Scaduti' }, { id: 'ignored', label: 'Ignorati' }];
 /** Final review M20: the price field names the instrument's currency. */
 export const priceLabel = symbol => `Prezzo (${currencyOf(symbol) === 'EUR' ? '€' : 'USD'})`;
+/** Final review residual R2: the import reads every price as euro, so the hint says so (a USD broker export must be converted first). */
+export const CSV_HINT = 'Formato: Simbolo;Quantità;Prezzo medio (€);Data;Commissioni (€). Data e Commissioni sono facoltative; i prezzi in dollari vanno convertiti in euro prima dell\'importazione. '
+  + 'Con il separatore ; numeri all\'italiana come 1.234,56; con il separatore , numeri semplici senza punti delle migliaia (1234.56).';
 /** Final review M20/F21: the execution day as an instant (12:00 in Rome); today → null (the engine uses now, or the validity end of an expired order). */
 export function executedAtFor(day, today = todayRome()) {
   if (!day || day === today) return null;
@@ -263,7 +266,7 @@ export async function mount(root, { signal } = {}) {
     h('div', { class: 'form-grid' }, field('Titolo', f.symbol), field('Quantità', f.quantity), field('Prezzo medio (€)', f.cost), field('Data', f.date), field('Commissioni (€)', f.fees)),
     addErr, h('div', { class: 'form-actions' }, h('button', { class: 'btn', attrs: { type: 'button' }, text: 'Aggiungi', on: { click: addHolding } })),
     h('h4', { class: 'sub-title', text: 'Importa CSV' }),
-    h('div', { class: 'hint', text: 'Formato: Simbolo;Quantità;Prezzo medio;Data;Commissioni (Data e Commissioni sono facoltative). Con il separatore ; numeri all\'italiana come 1.234,56; con il separatore , numeri semplici senza punti delle migliaia (1234.56).' }),
+    h('div', { class: 'hint', text: CSV_HINT }),
     h('div', { class: 'hint', text: 'Esempio: ENI.MI;1.200;13,456;15/03/2025;2,95' }),
     h('div', { class: 'form-actions' }, fileIn, importMode, h('button', { class: 'btn', attrs: { type: 'button' }, text: 'Importa CSV', on: { click: importCsv } })),
     importBox);

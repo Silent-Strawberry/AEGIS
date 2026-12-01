@@ -258,6 +258,20 @@ public class BotRunnerTests
         Assert.DoesNotContain(f.Repo.Journal.Query(kind: "alert"), a => a.Message.Contains("ETH/EUR"));
         Assert.DoesNotContain("ETH/EUR", f.Hub.Symbols);
     }
+    [Fact] public async Task MarketRefresher_LiveOnlySymbol_AfterSwitchToPaper_StillRefreshed_NoFalseStaleAlert()   // final review residual R3
+    {
+        using var f = new EngineFixture(T0, live: true);
+        f.Config.Crypto.Watchlist = ["BTC/EUR"]; f.Config.Stocks.Watchlist = [];
+        f.Repo.Positions.Upsert(new PositionState("SOL/EUR", 2m, 20m, 20m, 0m, 0, "trend", true), isPaper: false);   // a REALE position off the watchlist
+        f.Quote("BTC/EUR", 100m); f.Quote("SOL/EUR", 20m);
+        var r = new MarketRefresher(_ => f.Ex, f.State, f.StockData, _ => Task.FromResult<FearGreedReading?>(null), _ => Task.FromResult(true),
+            f.Hub, () => f.Config, f.Clock, f.Repo, null, f.Journal);
+        await r.RefreshAsync(default);
+        f.State.Mode = BotMode.Paper; f.State.Save(f.Repo);                                                     // Torna alla SIMULAZIONE
+        for (var i = 0; i < 8; i++) { f.Clock.Advance(TimeSpan.FromSeconds(20)); f.Quote("BTC/EUR", 100m); f.Quote("SOL/EUR", 20m); await r.RefreshAsync(default); }
+        Assert.DoesNotContain(f.Repo.Journal.Query(kind: "alert"), a => a.Message.Contains("SOL/EUR"));
+        Assert.False(f.Hub.GetQuote("SOL/EUR").Stale);                                                          // the tax summary's REALE value stays fresh
+    }
     [Fact] public async Task MarketRefresher_FailingSource_OneAlertPerStreak_QuotesLoopKeepsCadence()      // fix round 1 (2d)
     {
         using var f = new EngineFixture(new DateTimeOffset(2026, 12, 1, 15, 40, 0, TimeSpan.Zero));        // 16:40 Rome: the ECB refresh is due

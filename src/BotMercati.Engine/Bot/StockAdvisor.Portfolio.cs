@@ -19,8 +19,16 @@ public sealed partial class StockAdvisor
     static readonly TimeSpan ExpiredConfirmWindow = TimeSpan.FromDays(7);
     internal const string ExpiredTooLongMessage = "Ordine scaduto da più di 7 giorni: registra la vendita dalla posizione";
 
-    /// <summary>What a suggestion's sale took (kv <c>stock.sale:{id}</c>), so a correction can put it back.</summary>
-    internal sealed record SaleRecord(List<StockLot> Consumed, StockPositionRecord Before);
+    /// <summary>
+    /// What a suggestion's sale took (kv <c>stock.sale:{id}</c>), so a correction can put it back. Final review residual R5: the lots
+    /// before and after the sale, in order, so the correction restores exactly the lots the sale found.
+    /// </summary>
+    internal sealed record SaleRecord(List<StockLot> Consumed, StockPositionRecord Before, List<StockLot>? LotsBefore = null, List<StockLot>? LotsAfter = null);
+
+    /// <summary>The same lots in the same order (the ids are renumbered at every write, so they are not compared).</summary>
+    static bool SameLots(IReadOnlyList<StockLot> a, IReadOnlyList<StockLot> b) =>
+        a.Count == b.Count && a.Zip(b).All(p => p.First.Date == p.Second.Date && p.First.Quantity == p.Second.Quantity && p.First.CostEur == p.Second.CostEur
+            && p.First.Source == p.Second.Source && p.First.SuggestionId == p.Second.SuggestionId);
 
     static DateTimeOffset At(DateOnly d) => new(d.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
 
@@ -120,7 +128,8 @@ public sealed partial class StockAdvisor
     {
         var symbol = pos.Symbol;
         var category = CategoryFor(cfg, symbol, RomeDate(_clock.UtcNow));
-        var (cost, remaining, consumed) = SellLots(LotsOf(pos), quantity, CostLedgerFactory.MethodFor(cfg.Stocks.Regime, category), date);
+        var lotsBefore = LotsOf(pos);
+        var (cost, remaining, consumed) = SellLots(lotsBefore, quantity, CostLedgerFactory.MethodFor(cfg.Stocks.Regime, category), date);
         _repo.Tax.AddRealization(MarketKind.Stock, false, new Realization(symbol, category, date, proceedsEur, cost, feesEur), suggestionId,
             managed: suggestionId is not null || pos.ManagedByBot);
         if (pos.Quantity - quantity <= 0m)                                                           // ruling P42
@@ -139,7 +148,8 @@ public sealed partial class StockAdvisor
                 TakeProfitStepsDone = takeProfit ? pos.TakeProfitStepsDone + 1 : pos.TakeProfitStepsDone,
             });
         }
-        if (suggestionId is { } sid) _repo.Kv.SetJson($"stock.sale:{sid}", new SaleRecord(consumed, pos));
+        if (suggestionId is { } sid)
+            _repo.Kv.SetJson($"stock.sale:{sid}", new SaleRecord(consumed, pos, lotsBefore, pos.Quantity - quantity <= 0m ? [] : remaining));
     }
 
     async Task<decimal> FxForAsync(Instrument inst, DateOnly date, CancellationToken ct)
@@ -211,15 +221,12 @@ public sealed partial class StockAdvisor
     {
         var record = _repo.Kv.GetJson<SaleRecord>($"stock.sale:{s.Id}")
             ?? throw new ArgumentException("dati della vendita non disponibili: correggi la posizione con Modifica e Registra vendita");
-        // undo: the lots the sale took come back (merged into the same lot when it still exists) and its realization goes
-        var lots = pos is null ? new List<StockLot>() : LotsOf(pos);
-        foreach (var back in record.Consumed)
-        {
-            var i = lots.FindIndex(l => l.Date == back.Date && l.Source == back.Source && l.SuggestionId == back.SuggestionId);
-            if (i >= 0) lots[i] = lots[i] with { Quantity = lots[i].Quantity + back.Quantity, CostEur = lots[i].CostEur + back.CostEur };
-            else lots.Add(back with { Id = 0 });
-        }
-        lots = lots.OrderBy(l => l.Date).ThenBy(l => l.Id).ToList();
+        // undo (final review residual R5): the lots exactly as the sale found them, in their order, so the corrected sale takes the same
+        // lots; refused once the lots changed after the sale (a later buy or sale)
+        var current = pos is null ? new List<StockLot>() : LotsOf(pos);
+        if (record.LotsBefore is not { } lotsBefore || record.LotsAfter is not { } lotsAfter || !SameLots(current, lotsAfter))
+            throw new ArgumentException("dopo questa vendita la posizione è cambiata: correggi la posizione con Modifica e Registra vendita");
+        var lots = lotsBefore.ToList();
         var restoredQty = (pos?.Quantity ?? 0m) + oldQty;
         if (quantity > restoredQty) throw new ArgumentException("la quantità venduta supera la posizione");
         if (_repo.Tax.RealizationIdForSuggestion(s.Id) is { } rid) _repo.Tax.DeleteRealization(rid);
@@ -251,6 +258,7 @@ public sealed partial class StockAdvisor
                 _repo.Kv.Delete($"stock.review:{pos.Id}");
             });
             _journal.Write("manual", $"Posizione rimossa: {BotText.Num(pos.Quantity)} {pos.Symbol}", MarketKind.Stock, pos.Symbol, new { id, quantity = pos.Quantity });
+            await ShiftHaltReferencesAsync(pos, null, ct).ConfigureAwait(false);                       // final review residual R6
             return true;
         }
         finally { _gate.Release(); }
@@ -285,6 +293,7 @@ public sealed partial class StockAdvisor
             });
             _journal.Write("manual", $"Posizione modificata: {pos.Symbol} {BotText.Num(q)} a {BotText.Num(c)} € (prima {BotText.Num(pos.Quantity)} a {BotText.Num(pos.AverageCostEur)} €)",
                 MarketKind.Stock, pos.Symbol, new { id, quantity = q, averageCostEur = c, openedOn = d });
+            await ShiftHaltReferencesAsync(pos, updated, ct).ConfigureAwait(false);                    // final review residual R6
             return updated;
         }
         finally { _gate.Release(); }
