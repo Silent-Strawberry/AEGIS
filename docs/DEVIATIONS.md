@@ -1412,3 +1412,12 @@ The halt base values the assigned coins of a merged position (bot-bought plus as
 Plan: the "BotMercati Engine" task runs at boot without logon, registered with the user's stored Windows password.
 Reality: NERV's Windows account has no password. Windows refuses a stored blank password for a background (batch) logon, so the plan's registration cannot succeed there.
 Done: install.ps1 accepts an empty password in the credential prompt. It then registers the same task with an Interactive principal and an AtLogOn trigger for that user, keeping the same 30 s delay, 5-minute repetition and settings. On an account without a password, Windows signs in automatically at boot, so the engine still starts with the PC. It runs in the user's session, not session 0, and keeps the same DPAPI keys and %LOCALAPPDATA%. An account with a password keeps the boot-without-logon task.
+
+## Richiesta utente 2026-12-01 — Interruttore SIMULAZIONE/REALE, colori per modalità, niente STOP nella barra laterale
+Plan: spec 13 has a red STOP always visible at the bottom of the rail, plus a mode pill (SIMULAZIONE amber / REALE red) that opens Crypto. The watermark shows only in SIMULAZIONE.
+Reality: after installing, the user asked for these changes in the UI (explicit user decision, not a plan defect).
+Done:
+- The rail STOP button is gone. The only STOP in the page is the topbar toggle: "Avvia bot" becomes "Stop bot", which runs the same STOP flow (confirm; cancels open entry and take-profit orders; emergency stops stay). The tray menu "Ferma bot" is unchanged.
+- The mode pill is now a switch: SIMULAZIONE | REALE. It never activates REALE by itself. Towards REALE it opens the Crypto view, where the requirements and the protected activation are (password + ATTIVA). Towards SIMULAZIONE it asks first, then posts mode=paper.
+- The watermark shows in both modes ("SIMULAZIONE" / "REALE") in the mode colour.
+- The accent colour follows the mode: orange (#f97316) in SIMULAZIONE and purple (#8b5cf6) in REALE. It colours primary buttons, the active view, tabs, focus, inputs, button hover edges and checkboxes.

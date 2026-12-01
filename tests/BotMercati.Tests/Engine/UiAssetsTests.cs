@@ -37,8 +37,9 @@ public class UiAssetsTests
         Assert.Empty(Regex.Matches(html, "<script(?![^>]*\\ssrc=)"));
         Assert.DoesNotContain("<style", html); Assert.DoesNotContain("style=", html);
         Assert.Empty(Regex.Matches(html, "\\son[a-z]+\\s*="));
-        foreach (var id in new[] { "rail", "nav", "stop-btn", "topbar", "banners", "view", "live", "watermark", "log-panel", "toasts", "modal" })
+        foreach (var id in new[] { "rail", "nav", "topbar", "banners", "view", "live", "watermark", "log-panel", "toasts", "modal" })
             Assert.Contains($"id=\"{id}\"", html);
+        Assert.DoesNotContain("id=\"stop-btn\"", html);   // user request 2026-12-01: the only STOP is the topbar "Stop bot"
     }
     [Fact] public void Sources_FollowCsp_AndUseKairaTokens()
     {

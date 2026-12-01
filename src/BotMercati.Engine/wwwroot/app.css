@@ -27,8 +27,6 @@ button, input, select { font: inherit; color: inherit; }
 .rail nav a { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--r-md); color: var(--text-3); text-decoration: none; transition: background var(--t-fast), color var(--t-fast); }
 .rail nav a:hover { background: var(--bg-3); color: var(--text); }
 .rail nav a.active { background: var(--bg-4); color: var(--accent-light); box-shadow: inset 2px 0 0 var(--accent); }
-.stop { flex: none; width: 100%; margin-top: auto; padding: 10px 0 12px; display: flex; flex-direction: column; align-items: center; gap: 2px; background: var(--loss); color: var(--text); border: 0; border-top: 1px solid var(--border-strong); font-weight: 700; font-size: 11px; letter-spacing: .06em; cursor: pointer; transition: filter var(--t-fast); }
-.stop:hover { filter: brightness(1.12); }
 .topbar { grid-column: 2; grid-row: 1; display: flex; align-items: center; gap: 10px; padding: 0 16px; background: var(--bg-1); border-bottom: 1px solid var(--border); min-width: 0; }
 .topbar h1 { font-size: 18px; margin-right: 8px; white-space: nowrap; }
 .banners { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; }
@@ -60,8 +58,20 @@ button.pill { cursor: pointer; }
 .markets { display: flex; gap: 6px; }
 
 /* ---- watermark ---- */
-.watermark { position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%) rotate(-30deg); font-size: 14vw; font-weight: 800; letter-spacing: .05em; color: var(--warn); opacity: .07; pointer-events: none; user-select: none; z-index: 30; display: none; white-space: nowrap; }
-body.mode-paper .watermark { display: block; }
+.watermark { position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%) rotate(-30deg); font-size: 14vw; font-weight: 800; letter-spacing: .05em; color: var(--accent); opacity: .07; pointer-events: none; user-select: none; z-index: 30; display: none; white-space: nowrap; }
+body.mode-paper .watermark, body.mode-live .watermark { display: block; }
+
+/* ---- mode colours (user request 2026-12-01): orange in SIMULAZIONE, purple in REALE ---- */
+body.mode-paper { --accent:#f97316; --accent-light:#fb923c; --accent-soft:rgb(249 115 22 / .14); }
+body.mode-live { --accent:#8b5cf6; --accent-light:#a78bfa; --accent-soft:rgb(139 92 246 / .16); }
+
+/* ---- mode switch ---- */
+.mode-switch { display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--accent); background: var(--accent-soft, var(--bg-3)); color: var(--text-3); font-size: 12px; font-weight: 700; letter-spacing: .03em; cursor: pointer; white-space: nowrap; transition: border-color var(--t), background var(--t); }
+.mode-switch:hover { filter: brightness(1.12); }
+.mode-track { position: relative; width: 34px; height: 18px; border-radius: 999px; background: var(--bg-1); border: 1px solid var(--accent); flex: none; }
+.mode-knob { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); transition: transform var(--t); }
+.mode-switch[aria-checked="true"] .mode-knob { transform: translateX(16px); }
+.mode-switch[aria-checked="false"] .mode-opt-paper, .mode-switch[aria-checked="true"] .mode-opt-live { color: var(--accent-light); }
 
 /* ---- tones ---- */
 .gain { color: var(--gain); } .loss { color: var(--loss); } .warn { color: var(--warn); } .muted { color: var(--text-3); }
@@ -70,7 +80,7 @@ body.sse-down [data-live] { opacity: .5; }
 
 /* ---- buttons ---- */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 14px; border-radius: var(--r-md); border: 1px solid var(--border-strong); background: var(--bg-3); color: var(--text); cursor: pointer; font-weight: 600; transition: background var(--t-fast), border-color var(--t-fast), filter var(--t-fast); }
-.btn:hover { background: var(--bg-4); }
+.btn:hover { background: var(--bg-4); border-color: var(--accent); }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
 .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--text); }
 .btn-primary:hover { background: var(--accent); filter: brightness(1.12); }
@@ -106,6 +116,7 @@ input:focus, select:focus { border-color: var(--accent); }
 .tab.active { color: var(--accent-light); border-bottom-color: var(--accent); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { padding: 3px 10px; border-radius: 999px; background: var(--bg-3); border: 1px solid var(--border-strong); color: var(--text-2); font-size: 12px; }
+input[type=checkbox], input[type=radio], input[type=range], progress { accent-color: var(--accent); }
 .error-list { margin: 8px 0 0; padding-left: 18px; color: var(--loss); }
 
 /* ---- banners and states ---- */

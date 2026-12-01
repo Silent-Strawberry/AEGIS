@@ -55,7 +55,10 @@ async function route() {
 window.addEventListener('hashchange', route);
 
 // ---------------- topbar ----------------
-const modePill = h('button', { class: 'pill', attrs: { id: 'mode-pill', type: 'button', title: 'Modalità: apri Crypto' }, text: '—', on: { click: () => { location.hash = '#/crypto'; } } });
+// Mode switch (user request 2026-12-01): SIMULAZIONE | REALE. It never activates REALE by itself: towards REALE it opens the
+// Crypto view, where the requirements and the protected activation (password + ATTIVA) are; towards SIMULAZIONE it asks first.
+const modeSwitch = h('button', { class: 'mode-switch', attrs: { id: 'mode-switch', type: 'button', role: 'switch', 'aria-checked': 'false', title: 'Modalità' }, on: { click: onModeSwitch } },
+  h('span', { class: 'mode-opt mode-opt-paper', text: 'SIMULAZIONE' }), h('span', { class: 'mode-track' }, h('span', { class: 'mode-knob' })), h('span', { class: 'mode-opt mode-opt-live', text: 'REALE' }));
 const marketPills = [['borsaItaliana', 'Milano'], ['nyse', 'NYSE'], ['crypto', 'Crypto']].map(([key, name]) => {
   const dot = h('span', { class: 'dot' });
   return { key, el: h('span', { class: 'pill', attrs: { title: '' } }, dot, name), dot };
@@ -64,7 +67,7 @@ const lastUpdate = h('span', { class: 'last-update', attrs: { id: 'last-update' 
 const botToggle = h('button', { class: 'btn btn-primary', attrs: { id: 'bot-toggle', type: 'button' }, text: 'Avvia bot', on: { click: onBotToggle } });
 const logToggle = h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, on: { click: () => toggleLog() } }, icon('terminal', 16), 'Log');
 const liveToggle = h('button', { class: 'btn btn-ghost btn-live-toggle', attrs: { type: 'button' }, on: { click: () => document.body.classList.toggle('live-open') } }, icon('panel-right', 16), 'Mercato');
-$('topbar').append(titleEl, modePill, h('div', { class: 'markets' }, marketPills.map(p => p.el)), lastUpdate, botToggle, logToggle, liveToggle);
+$('topbar').append(titleEl, modeSwitch, h('div', { class: 'markets' }, marketPills.map(p => p.el)), lastUpdate, botToggle, logToggle, liveToggle);
 
 function staleQuotes() { return [...state.quotes.values()].filter(q => q.stale && q.asOf); }
 
@@ -72,8 +75,9 @@ function renderTopbar() {
   const s = currentStatus();
   if (s) {
     const live = s.mode === 'live';
-    modePill.textContent = live ? 'REALE' : 'SIMULAZIONE';
-    modePill.className = `pill ${live ? 'pill-live' : 'pill-paper'}`;
+    modeSwitch.setAttribute('aria-checked', String(live));
+    modeSwitch.title = live ? 'Modalità REALE: clic per tornare alla SIMULAZIONE' : 'SIMULAZIONE: clic per i requisiti della modalità REALE';
+    $('watermark').textContent = live ? 'REALE' : 'SIMULAZIONE';
     document.body.classList.toggle('mode-paper', !live);
     document.body.classList.toggle('mode-live', live);
     for (const p of marketPills) {
@@ -83,7 +87,7 @@ function renderTopbar() {
     }
     lastUpdate.textContent = `Dati ${fmt.time(s.lastDataAt)}`;
     lastUpdate.title = fmt.ago(s.lastDataAt);
-    botToggle.textContent = s.running ? 'Ferma bot' : 'Avvia bot';
+    botToggle.textContent = s.running ? 'Stop bot' : 'Avvia bot';
     botToggle.className = `btn ${s.running ? 'btn-danger' : 'btn-primary'}`;
   }
   setStale(lastUpdate, staleQuotes().length > 0);    // P64: follows the per-quote flags of the server
@@ -115,8 +119,18 @@ async function onBotToggle() {
   if (s.mode === 'live' && !(await confirmModal({ title: 'Avviare il bot?', text: "Avviare il bot in modalità REALE? Invierà ordini veri sull'exchange.", confirmLabel: 'Avvia' }))) return;
   try { await post('/api/bot/start'); await refreshStatus(); } catch { /* post toasts its own error; a failed refresh is retried by the poll */ }
 }
-$('stop-btn').prepend(icon('square-stop', 22));
-$('stop-btn').addEventListener('click', stopFlow);
+async function onModeSwitch() {
+  let s = currentStatus();
+  if (!s) { try { s = await refreshStatus(); } catch { /* handled below */ } }
+  if (!s) { toast('Stato del motore non disponibile, riprova', 'warn'); return; }
+  if (s.mode === 'live') {
+    if (!(await confirmModal({ title: 'Tornare alla SIMULAZIONE?', text: "Il bot si ferma; gli stop di emergenza restano sull'exchange.", confirmLabel: 'Torna alla SIMULAZIONE', danger: true }))) return;
+    try { await post('/api/crypto/mode', { mode: 'paper' }); await refreshStatus(); } catch { /* post toasts its own error */ }
+    return;
+  }
+  location.hash = '#/crypto';
+  toast('Per passare alla modalità REALE servono i requisiti nella scheda Modalità della vista Crypto.', 'info');
+}
 
 // ---------------- banners ----------------
 let bannerSig = '';
