@@ -223,11 +223,11 @@ Each PNG was opened and checked:
 
 The headless instance was stopped through its own process tree; the user's Brave was not touched.
 
-### Step 8: Telegram test. IN ATTESA (serve l'utente)
+### Step 8: Telegram test. N/A (Telegram not configured, by the user's decision; see Phase 2)
 
 Needs the user's bot token and chat id, typed by the user into Azioni → Notifiche, and a phone. Not run in Phase 1.
 
-### Step 9: suggestion and Eseguito from Telegram. IN ATTESA (serve l'utente)
+### Step 9: suggestion and Eseguito from Telegram. N/A for Telegram (user decision); Eseguito/Ignora stay in the web UI, still to be seen during a Borsa session
 
 Needs Step 8, and the user pressing Eseguito/Ignora and `/stop` in Telegram during a Borsa session. Rulings P76 (start the bot before saving the PAC rules) and P59/P64 apply when it runs.
 
@@ -270,19 +270,19 @@ Needs Step 8, and the user pressing Eseguito/Ignora and `/stop` in Telegram duri
 - `%LOCALAPPDATA%\BotMercati` does not exist; scheduled task `BotMercati Engine` not registered; no `BotMercati` Run value.
 - `%TEMP%\bm-shots` (screenshot profile): see Punti aperti.
 
-### Step 12: install on NERV. IN ATTESA (consenso dell'utente)
+### Step 12: install on NERV. OK (see Phase 2)
 
 [ASK USER FIRST]. The controller runs it later with the user; ruling P71 applies.
 
-### Step 13: real configuration for the reboot test. IN ATTESA (serve l'utente)
+### Step 13: real configuration. OK (password, Bitvavo key, budget; no Telegram; see Phase 2)
 
 The user sets their own password and the Telegram token after Step 12.
 
-### Step 14: kill test on the installed engine. IN ATTESA (consenso dell'utente)
+### Step 14: kill test on the installed engine. OK (see Phase 2)
 
 [ASK USER FIRST].
 
-### Step 15: reboot NERV. IN ATTESA (consenso dell'utente)
+### Step 15: reboot NERV. OK (shutdown and power-on; see Phase 2)
 
 [ASK USER FIRST].
 
@@ -329,3 +329,31 @@ The test classes above all exist and pass in the 489-test suite.
 8. **Step 13 (real password and Telegram after install).** IN ATTESA (serve l'utente).
 9. **GUI clicks.** Steps 3, 4 and 11 used the API equivalents (DEVIATIONS `Task 29 — GUI steps through the API`). The Esci dialog text and the tray menu are still to be seen by the user, with `08-tray.png`.
 10. **Leftover `%TEMP%\bm-shots\Default`.** The screenshot profile could not be deleted: 234 files answer "Accesso negato", although no process holds them (Restart Manager lists none) and the user's own Brave was not touched. They are temp files of the throw-away profile; delete the folder after the next logon or reboot.
+
+## Phase 2: installed on NERV (01/12/2026, afternoon)
+
+Package versions installed in order: `6a61b90`, `54f58dc` (UI), `89bc908` (console), `5030d70` (install folder). Every step that changes the system had the user's consent in the session.
+
+- **Step 12, install.** NERV's Windows account has no password, so `install.ps1` gained a fallback: an empty password registers the task with an interactive logon and an AtLogOn trigger (`528e1a7`, DEVIATIONS `Task 29 — Account Windows senza password`). Windows signs this account in automatically at boot.
+  - The first run, launched from Claude's tool shell, ran inside its sandbox. The copy into `%LOCALAPPDATA%` was virtualized, and the task failed with `0x80070002`. This was diagnosed with Task Scheduler history, event 203.
+  - The second run used the user's own terminal and worked: task Running, Run value, both shortcuts.
+- **User requests after install.**
+  - `54f58dc`: SIMULAZIONE/REALE switch, colours orange/purple, no rail STOP; "Stop bot" is the only STOP.
+  - `5030d70`: install folder `C:\Users\SHC\Desktop\BotMercati` through `install.ps1 -Root`. A `BotMercati.home` marker identifies the folder. Data and webview2 were moved, and the old `%LOCALAPPDATA%\BotMercati` was removed. Verified live: the engine writes its log in the new `data\logs`.
+- **Console window.** Under the interactive task the engine had a visible console. The user closed it twice, which ended the engine with `0xC000013A`. Fixed in `89bc908`: the engine calls `FreeConsole` when started with `--headless` on its own console. Verified: task-started engine, no window.
+- **Step 13, real configuration.**
+  - App password set by the user.
+  - Bitvavo API key: view only, confirmed by e-mail, no-withdraw confirmation ticked. Test OK at 17:48 with capabilities clientOrderId, stopLimit, eurPairs and fetchMyTrades; 1440 candles per request.
+  - Crypto budget 1.000 € (paper), Trend strategy on BTC/EUR and ETH/EUR, bot running. The daily decision so far is "prezzo sotto SMA200".
+  - Backtest #1 (Trend, 3 years): CAGR −3,3 %, max DD −8,2 %, 92 trades. Live eligibility is 5/6; the 7 paper days are counting.
+  - Telegram is N/A by the user's decision: notifications are read in the web UI.
+- **Step 14, kill.** The user closed the engine's console window, which is equivalent to a kill (15:52:33). The desktop watchdog restarted it through the task in 4 s (15:52:37), with one `restart` entry and a clean reconciliation.
+- **Step 15, shutdown and power-on.** `LastBootUpTime` stayed 28/11 because of Windows fast startup, so this was a shutdown with hybrid boot. At sign-in:
+  - Run key → desktop `--tray` at 18:03:39;
+  - watchdog → task at 18:03:44;
+  - engine up at 18:03:47;
+  - bot `running=true`, paper, not halted, data fresh;
+  - one `Motore avviato dopo un arresto imprevisto` entry. The logoff ends the session's engine, and the reconciliation found nothing to change.
+
+  The logon-trigger instance was then refused by IgnoreNew (`0x800710E0`, harmless).
+- **Still open.** `08-tray.png` (optional). Eseguito/Ignora on a real stock suggestion during a Borsa session. 7 paper days before REALE can be considered: the user's decision, never Claude's.
