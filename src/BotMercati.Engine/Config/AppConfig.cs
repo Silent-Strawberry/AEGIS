@@ -44,6 +44,17 @@ public sealed class StockSettings
     public StrategyConfig Strategy { get; set; } = new("trend", new TrendAtrParams(), null, null);
     public TaxRegime Regime { get; set; } = TaxRegime.Amministrato;
     public Dictionary<string, string> StooqSymbols { get; set; } = new();
+    public decimal StockFeeRate { get; set; } = 0.0019m;
+    public decimal StockFeeMinEur { get; set; } = 2.95m;
+    /// <summary>Per-symbol tax category (ruling P39): upper-case symbol → Financial | GovBond | Fund. Missing = Financial.</summary>
+    public Dictionary<string, TaxCategory> TaxCategories { get; set; } = new();
+
+    public TaxCategory TaxCategoryFor(string symbol)
+    {
+        var key = symbol.ToUpperInvariant();
+        foreach (var (k, v) in TaxCategories) if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase)) return v;
+        return TaxCategory.Financial;
+    }
 }
 
 public sealed class TaxSettings

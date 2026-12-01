@@ -17,6 +17,8 @@ public sealed class EngineFixture : IDisposable
     public readonly TempDir Dir = new();
     public readonly FakeClock Clock; public readonly Repositories Repo; public readonly Journal Journal; public readonly MarketDataHub Hub; public readonly FakeExchange Ex;
     public readonly AppConfig Config = new();
+    public readonly ScriptedStockData StockData = new();
+    public readonly FixedFxRates Fx = new();
     public BotState State; public Reconciler? Reconciler;
     public EngineFixture(DateTimeOffset start, bool live = false)
     {
@@ -27,6 +29,8 @@ public sealed class EngineFixture : IDisposable
         Config.Crypto.BudgetEur = 10_000m; Config.Crypto.Watchlist = ["BTC/EUR"]; Config.Tax.CryptoRegime = TaxRegime.Dichiarativo;
         var month = SyntheticCandles.FromCloses(Enumerable.Repeat(100m, 31), new DateTimeOffset(2026, 11, 1, 0, 0, 0, TimeSpan.Zero)); // 1 Nov … 1 Dec
         foreach (var s in new[] { "BTC/EUR", "ETH/EUR" }) { Ex.Candles[s] = month; Ex.Rules[s] = new MarketRules(8, 2, 0.0001m, 5m); }
+        Config.Stocks.BudgetEur = 10_000m; Config.Stocks.Watchlist = ["ENI.MI"];
+        StockData.SetDaily("ENI.MI", SyntheticCandles.FromCloses(Enumerable.Repeat(14m, 30), new DateTimeOffset(2026, 10, 31, 0, 0, 0, TimeSpan.Zero)));
         State = BotState.Load(Repo, Clock); State.Mode = live ? BotMode.Live : BotMode.Paper; State.Running = true; State.Save(Repo);
     }
     public void Quote(string symbol, decimal last, DateTimeOffset? at = null)          // bid/ask ± 0,10 at `at` (default now)
@@ -38,5 +42,7 @@ public sealed class EngineFixture : IDisposable
         Reconciler = new Reconciler(_ => Ex, Repo, Journal, State, () => Config, Clock);
         return new CryptoBot(_ => Ex, Reconciler, Repo, Journal, Hub, State, () => Config, Clock, strategyFor);
     }
+    public StockAdvisor Advisor(Func<string, IStrategy>? s = null) => new(StockData, Fx, Hub, Repo, Journal, () => Config, Clock, s);
+    public void StockQuote(string sym, decimal bid, decimal ask, decimal last) => Hub.UpdateQuote(MarketKind.Stock, sym, new Quote(sym, bid, ask, last, Clock.UtcNow), null);
     public void Dispose() { SqliteConnection.ClearAllPools(); Dir.Dispose(); }
 }

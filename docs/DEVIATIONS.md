@@ -429,3 +429,63 @@ Done: the hash serializes with a private `JsonConverter<decimal>` writing `ToStr
 Plan: `paper7d` = `last_seen − since`; `RecordPaperActivity` only restarted the clock on a changed fingerprint, so two cycles 7 days apart passed even if the bot was off in between.
 Reality: that contradicts spec 17.7 ("almeno 7 giorni di SIMULAZIONE").
 Done: `RecordPaperActivity` restarts `since` when `now − last_seen > 24 h` (tolerance for reboots/short crashes) and journals an `alert` once ("SIMULAZIONE interrotta per più di 24 ore: il conteggio dei 7 giorni riparte"). The pinned test `Setup` and `Eligible_AfterSevenDays_...` now record activity daily (helper `Elapse`) instead of one 7-day jump. Also: `since` is written before the fingerprint; the `paper7d` detail floors to one decimal in it-IT ("6,9 giorni su 7"); `BotState.Save` writes `bot.running` before `bot.mode`; `LiveGate.Switch` sets `Running=false` before `Mode`, restores memory and rethrows on a failed save, journals only after success; `Activate` when already Live returns success without changes.
+
+## Task 19 — duplicate suggestions found with GetByKey (ruling P21)
+Plan: `Add`'s unique key blocks a second suggestion for the same symbol, side and day.
+Reality: `Add` returns the existing id, so the journal entry and `SuggestionCreated` would fire again every cycle.
+Done: `RunAsync` looks the key `{symbol}|{side}|{Rome date}` up with `Suggestions.GetByKey` before the limit, quantity, risk, fee and tax steps and before any journal entry.
+
+## Task 19 — a missing ECB rate degrades (ruling P22)
+Plan: the per-symbol fx call was not guarded.
+Reality: `EurPerUnitAsync` throws `InvalidOperationException` when no rate exists within 7 days.
+Done: `RunAsync` skips that symbol (no review alert, no suggestion) and journals one `alert` per currency and Rome day (kv `alert.fx:{currency}:{date}`). `MarkExecutedAsync` fetches fx after the id/argument checks and before `UpdateState`, rethrowing as `ArgumentException`. `AddHoldingAsync` retries with today's rate (only `AverageEntryPrice` needs it), then throws `ArgumentException` before any write.
+
+## Task 19 — stock tax ledger replays in date order (ruling P28)
+Plan: `StocksLedger()` replayed the stored realizations as returned.
+Reality: `MarkExecutedAsync` accepts a caller-supplied `executedAt` that may precede stored realizations, and `TaxLedger.Record` needs date order.
+Done: `StocksLedger()` replays with a stable `OrderBy(r => r.Date)`.
+
+## Task 19 — buy suggestions capped at MaxOrderEur (ruling P29)
+Plan: buy quantity `floor(BuyAmountEur / (limit × fx))`.
+Reality: an amount above the 500 € cap would be refused by the risk check every cycle.
+Done: `floor(Math.Min(BuyAmountEur, Risk.MaxOrderEur) / (limit × fx))`.
+
+## Task 19 — non-protective sells capped at MaxOrderEur (ruling C01)
+Plan: sell quantity `floor(qty × SellFraction)`.
+Reality: spec 17.1 caps every single order at 500 €; the risk check would refuse the sell on every cycle.
+Done: non-protective sells use `min(qty × SellFraction, floor(MaxOrderEur / (limit × fx)))`; when the cap bites the reason gets " — ridotto al massimo per ordine (500 €)". StopExit (protective) sells are not capped.
+
+## Task 19 — short history never aborts the cycle when giving a stop (ruling P30)
+Plan: a managed trend position with stop distance 0 gets 3 × ATR.
+Reality: with too little history the ATR is NaN or missing.
+Done: only a finite ATR above 0 sets `InitialStopDistance`; otherwise it stays 0 and one `decision` "dati insufficienti per lo stop di {symbol}" is journaled per symbol and Rome day (kv `once:stock:...`).
+
+## Task 19 — shared review-alert helper (ruling P34)
+Plan: own thresholds and text.
+Reality: Task 17 provides `ReviewAlerts`.
+Done: `ReviewAlerts.NextLevel` and `ReviewAlerts.Message` with the brief's drop formula and kv key `stock.review:{id}`.
+
+## Task 19 — per-symbol stock tax category (ruling P39)
+Plan: `inst.TaxCategory` (always Financial for stocks).
+Reality: ETF/fund gains are capital income and government bonds are taxed at 12.5 %.
+Done: `StockSettings.TaxCategories` (JSON `stocks.taxCategories`) and `TaxCategoryFor(symbol)`, used by the sell tax preview and by the realization in `MarkExecutedAsync`. Also `StockFeeRate` 0.0019 and `StockFeeMinEur` 2.95 as in the brief.
+
+## Task 19 — monitored-only holdings get no suggestions (ruling P40)
+Plan: monitored positions were passed as `null` and their Sell signals dropped.
+Reality: spec 17.1 says imported or manual holdings are only monitored until "Gestita dal bot" is on, so a Buy for them would be wrong too.
+Done: after the review alerts and the candle fetch the symbol is skipped when its position has `ManagedByBot == false`; no strategy runs.
+
+## Task 19 — AddHoldingAsync takes an explicit source (ruling P41)
+Plan: `Source` was derived (manual or csv) without a parameter.
+Reality: the caller (Task 21) knows the origin.
+Done: `AddHoldingAsync(symbol, quantity, unitCostEur, date, feesEur, managedByBot, string source, ct)`; `source` must be "manual" or "csv" (else `ArgumentException`, before any write); a merge keeps the existing row's `Source`.
+
+## Task 19 — a stock position sold to zero is deleted (ruling P42)
+Plan: the reduced quantity was upserted.
+Reality: a zero-quantity row would linger and keep its review state.
+Done: after the realization, a sale of the whole quantity deletes the row and kv `stock.review:{id}`; otherwise the reduced quantity is upserted.
+
+## Task 19 — suggestionsEnabled, candle cache and CSV line endings (controller carry-overs)
+Plan: `RunAsync(ct)`; candles per cycle; CSV split on `\r\n|\n`.
+Reality: Task 22 needs to pause suggestions while keeping the review alerts; the Stooq fallback downloads a full CSV; git autocrlf changes fixture line endings and `ItalianNumber` does not trim CR/LF.
+Done: `RunAsync(ct, bool suggestionsEnabled = true)` (false: review alerts only, no expiry, no candle fetch); daily candles fetched at most once per Rome day per symbol (in memory, kv `stock.candles:{symbol}` after a restart, retry after 15 min when empty) and stored under source "stocks"; CSV lines split on CRLF, LF or CR and every field trimmed.
