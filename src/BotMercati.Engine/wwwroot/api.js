@@ -57,8 +57,8 @@ export async function request(method, path, body, { timeoutMs = 30000, quiet = f
   }
   const timeout = AbortSignal.timeout(timeoutMs);
   const sig = signal ? AbortSignal.any([timeout, signal]) : timeout;
-  let res;
-  try { res = await fetch(path, { method, headers, body: payload, signal: sig }); }
+  let res; let text = '';
+  try { res = await fetch(path, { method, headers, body: payload, signal: sig }); text = await res.text(); }   // a lost body is a timeout/offline error, never a success
   catch (e) {
     if (signal?.aborted) throw new ApiError(0, 'aborted', 'Richiesta annullata.');
     const err = timeout.aborted
@@ -68,8 +68,6 @@ export async function request(method, path, body, { timeoutMs = 30000, quiet = f
     throw err;
   }
   let data = null;
-  let text = '';
-  try { text = await res.text(); } catch { /* body lost */ }
   if (text) { try { data = JSON.parse(text); } catch { data = null; } }
   if (res.ok) return data;
   const err = new ApiError(res.status, data?.error ?? 'error', data?.message ?? `Errore ${res.status}`, data);
@@ -109,7 +107,9 @@ async function askNewPassword() {
   return r ? r.values.p1 : null;
 }
 export async function secured(method, path, body, opts = {}) {
-  const sec = await get('/api/settings/security', { quiet: true });
+  let sec;
+  try { sec = await get('/api/settings/security', { quiet: true }); }
+  catch (e) { if (e.code !== 'unauthorized' && e.code !== 'aborted') toast(e.message, 'error'); throw e; }
   let password;
   if (!sec?.passwordSet) {
     password = await askNewPassword();
@@ -139,6 +139,7 @@ export const currentStatus = () => status;
 const listeners = new Map();
 function emit(evt, data) { for (const fn of [...(listeners.get(evt) ?? [])]) { try { fn(data); } catch (e) { console.error(e); } } }
 export function on(evt, fn, signal) {
+  if (signal?.aborted) return () => {};
   let set = listeners.get(evt);
   if (!set) listeners.set(evt, set = new Set());
   set.add(fn);

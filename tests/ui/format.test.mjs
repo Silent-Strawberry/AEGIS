@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as f from '../../src/BotMercati.Engine/wwwroot/format.js';
-const NB = ' ';
+const NB = String.fromCodePoint(0xa0);
 test('money, numbers and percent: it-IT with grouping, dash for missing', () => {
   assert.equal(f.eur(1234.56), `1.234,56${NB}€`); assert.equal(f.eur(-3.2), `-3,20${NB}€`); assert.equal(f.eur(1234567.891), `1.234.567,89${NB}€`);
   for (const v of [null, undefined, NaN, Infinity]) assert.equal(f.eur(v), '—');

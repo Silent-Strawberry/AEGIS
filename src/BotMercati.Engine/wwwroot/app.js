@@ -30,6 +30,10 @@ async function route() {
     a.classList.toggle('active', active);
     if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
+  // the header follows the target view even when its module fails to load
+  const navTitle = NAV.find(n => n[0] === name)[1];
+  titleEl.textContent = navTitle;
+  document.title = `${navTitle} · Bot Mercati`;
   try {
     const mod = await import(`./views/${name}.js`);
     if (mine !== navToken) return;
@@ -38,7 +42,9 @@ async function route() {
     await mod.mount(view, { signal: viewAbort.signal });
   } catch (e) {
     if (mine !== navToken) return;
-    view.replaceChildren(h('div', { class: 'error-box', text: `Impossibile aprire la vista: ${e?.message ?? e}` }));
+    console.error(e);
+    view.replaceChildren(h('div', { class: 'error-box' }, 'Impossibile caricare la vista. Riprova.',
+      h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Riprova', on: { click: () => route() } })));
   }
 }
 window.addEventListener('hashchange', route);
@@ -53,7 +59,7 @@ const lastUpdate = h('span', { class: 'last-update', attrs: { id: 'last-update' 
 const botToggle = h('button', { class: 'btn btn-primary', attrs: { id: 'bot-toggle', type: 'button' }, text: 'Avvia bot', on: { click: onBotToggle } });
 const logToggle = h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, on: { click: () => toggleLog() } }, icon('terminal', 16), 'Log');
 const liveToggle = h('button', { class: 'btn btn-ghost btn-live-toggle', attrs: { type: 'button' }, on: { click: () => document.body.classList.toggle('live-open') } }, icon('panel-right', 16), 'Mercato');
-$('topbar').append(titleEl, h('div', { class: 'markets' }, marketPills.map(p => p.el)), modePill, lastUpdate, botToggle, logToggle, liveToggle);
+$('topbar').append(titleEl, modePill, h('div', { class: 'markets' }, marketPills.map(p => p.el)), lastUpdate, botToggle, logToggle, liveToggle);
 
 function staleQuotes() { return [...state.quotes.values()].filter(q => q.stale && q.asOf); }
 
@@ -94,10 +100,12 @@ async function stopFlow() {
   }
 }
 async function onBotToggle() {
-  const s = currentStatus();
-  if (s?.running) { await stopFlow(); return; }
-  if (s?.mode === 'live' && !(await confirmModal({ title: 'Avviare il bot?', text: "Avviare il bot in modalità REALE? Invierà ordini veri sull'exchange.", confirmLabel: 'Avvia' }))) return;
-  try { await post('/api/bot/start'); await refreshStatus(); } catch { /* the error toast is already shown */ }
+  let s = currentStatus();
+  if (!s) { try { s = await refreshStatus(); } catch { /* handled below */ } }
+  if (!s) { toast('Stato del motore non disponibile, riprova', 'warn'); return; }   // never start without knowing the mode
+  if (s.running) { await stopFlow(); return; }
+  if (s.mode === 'live' && !(await confirmModal({ title: 'Avviare il bot?', text: "Avviare il bot in modalità REALE? Invierà ordini veri sull'exchange.", confirmLabel: 'Avvia' }))) return;
+  try { await post('/api/bot/start'); await refreshStatus(); } catch { /* post toasts its own error; a failed refresh is retried by the poll */ }
 }
 $('stop-btn').prepend(icon('square-stop', 22));
 $('stop-btn').addEventListener('click', stopFlow);
@@ -134,7 +142,7 @@ async function unhalt() {
   try {
     const r = await secured('POST', '/api/bot/unhalt', {}, { title: 'Sbloccare il bot?', text: 'Il bot potrà di nuovo aprire posizioni.' });
     if (r !== null) await refreshStatus();
-  } catch { /* the error toast is already shown */ }
+  } catch { /* secured already toasted the error (401 unauthorized is handled by the reload or login flow) */ }
 }
 function rerender() { renderTopbar(); renderBanners(); }
 
@@ -209,13 +217,18 @@ function toggleLog(open) {
   if (!logPanel.hidden) logLines.scrollTop = logLines.scrollHeight;
 }
 function addLogLine(e) {
-  if (e?.id !== undefined && e.id !== null) { if (seen.has(e.id)) return; seen.add(e.id); }
+  const jid = e?.id !== undefined && e.id !== null ? String(e.id) : null;
+  if (jid !== null) { if (seen.has(jid)) return; seen.add(jid); }
   const atBottom = logLines.scrollHeight - logLines.scrollTop - logLines.clientHeight < 8;
   const cls = e.kind === 'alert' ? 'warn' : e.kind === 'halt' || e.kind === 'stop' ? 'loss' : '';
-  logLines.append(h('div', { class: `log-line ${cls}` },
+  logLines.append(h('div', { class: `log-line ${cls}`, dataset: jid !== null ? { jid } : undefined },
     h('span', { class: 'log-time', text: fmt.time(e.time) }), h('span', { class: 'log-kind', text: fmt.label('journalKind', e.kind) }),
     h('span', { text: e.symbol ?? '' }), h('span', { text: e.message ?? '' })));
-  while (logLines.children.length > 200) logLines.firstElementChild.remove();
+  while (logLines.children.length > 200) {    // the id set shrinks with the 200-line cap
+    const old = logLines.firstElementChild;
+    if (old.dataset.jid !== undefined) seen.delete(old.dataset.jid);
+    old.remove();
+  }
   if (atBottom) logLines.scrollTop = logLines.scrollHeight;
 }
 async function loadLog() {
@@ -228,9 +241,9 @@ async function loadLog() {
 on('journal', addLogLine);
 
 document.addEventListener('keydown', e => {
-  if (e.key !== 'Escape') return;
+  if (e.key !== 'Escape' || $('modal').open) return;    // with a modal open, Escape closes only the modal (its own cancel handler)
   if (!logPanel.hidden) toggleLog(false);
-  document.body.classList.remove('live-open');    // an open dialog handles its own Escape
+  document.body.classList.remove('live-open');
 });
 
 // ---------------- boot ----------------

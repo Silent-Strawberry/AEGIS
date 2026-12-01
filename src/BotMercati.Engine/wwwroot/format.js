@@ -4,7 +4,9 @@ export const TAX_NOTE = 'Stima, da verificare con un commercialista.';
 export const ESTIMATES_BANNER = 'Stime statistiche basate sul passato, non previsioni.';
 
 const ok = v => typeof v === 'number' && Number.isFinite(v);
-const fixSpaces = s => s.replace(/[  ]/g, ' ');
+const NBSP = String.fromCodePoint(0xa0), NNBSP = String.fromCodePoint(0x202f);   // written as code points: invisible characters stay reviewable
+const fixSpaces = s => s.split(NNBSP).join(NBSP).split(' ').join(NBSP);
+const TRIM_RE = new RegExp(`^[ 	${NBSP}${NNBSP}]+|[ 	${NBSP}${NNBSP}]+$`, 'g');
 
 const cache = new Map();
 function nf(opts) {
@@ -85,7 +87,7 @@ export function isStale(asOf, maxAgeSec, nowMs = Date.now()) {
 const NUMBER_RE = /^[+-]?(?:[0-9]{1,3}(?:\.[0-9]{3})+|[0-9]+)(?:,[0-9]+)?$/;
 export function parseNumber(text) {
   if (text === null || text === undefined) return null;
-  const s = String(text).replace(/€/g, '').replace(/^[ \t  ]+|[ \t  ]+$/g, '');
+  const s = String(text).replace(/€/g, '').replace(TRIM_RE, '');
   if (!NUMBER_RE.test(s)) return null;
   const n = Number(s.replace(/\./g, '').replace(',', '.'));
   return Number.isFinite(n) ? n : null;

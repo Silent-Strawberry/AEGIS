@@ -46,7 +46,7 @@ export function openModal({ title, text, body, fields = [], actions, validate, e
     const showError = msg => { errBox.textContent = msg ?? ''; errBox.hidden = !msg; };
     const values = () => Object.fromEntries([...inputs].map(([k, i]) => [k, i.value]));
     const rows = fields.map(f => {
-      const input = h('input', { attrs: { type: f.type ?? 'text', name: f.name, value: f.value ?? '', placeholder: f.placeholder, autocomplete: f.autocomplete ?? (f.type === 'password' ? 'off' : 'off') } });
+      const input = h('input', { attrs: { type: f.type ?? 'text', name: f.name, value: f.value ?? '', placeholder: f.placeholder, autocomplete: f.autocomplete ?? 'off' } });
       inputs.set(f.name, input);
       return h('label', { class: 'field' }, h('span', { text: f.label }), input);
     });
@@ -80,7 +80,8 @@ export function openModal({ title, text, body, fields = [], actions, validate, e
     dlg.replaceChildren(form);
     dlg.oncancel = e => { e.preventDefault(); finish(null); };
     dlg.showModal();
-    (inputs.values().next().value ?? buttons[buttons.length - 1])?.focus();
+    // without fields a confirm modal starts on its cancel button, so a stray Enter never confirms
+    (inputs.values().next().value ?? buttons[Math.max(0, acts.findIndex(a => a.cancel))] ?? buttons[0])?.focus();
   });
 }
 export async function confirmModal({ title, text, confirmLabel = 'Conferma', danger = false } = {}) {
@@ -99,22 +100,30 @@ export function card(title, { actions, cls } = {}) {
 }
 
 export async function loadInto(target, fetcher, render, { isEmpty, emptyText = 'Nessun dato.', signal } = {}) {
+  // Contract: render(data, target) either returns a Node / string / array (appended; null, undefined and false are skipped)
+  // or returns nothing and fills target itself. A throw from fetcher or render shows the error box with Riprova.
+  const showError = e => target.replaceChildren(h('div', { class: 'error-box' }, `Impossibile caricare: ${e?.message ?? e}`,
+    h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Riprova', on: { click: () => { run().catch(() => {}); } } })));
   const run = async () => {
     target.replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Caricamento…'));
-    let data;
-    try { data = await fetcher(); }
-    catch (e) {
-      if (signal?.aborted || e?.code === 'aborted' || e?.name === 'AbortError') return;
-      target.replaceChildren(h('div', { class: 'error-box' }, `Impossibile caricare: ${e?.message ?? e}`,
-        h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Riprova', on: { click: run } })));
-      return;
+    try {
+      let data;
+      try { data = await fetcher(); }
+      catch (e) {
+        if (signal?.aborted || e?.code === 'aborted' || e?.name === 'AbortError') return;
+        throw e;
+      }
+      if (signal?.aborted) return;
+      const empty = isEmpty ? isEmpty(data) : data === null || data === undefined;
+      target.replaceChildren();
+      if (empty) { target.append(h('div', { class: 'empty', text: emptyText })); return; }
+      const out = await render(data, target);
+      if (signal?.aborted) return;
+      appendAll(target, [out]);
+    } catch (e) {
+      if (signal?.aborted) return;
+      showError(e);
     }
-    if (signal?.aborted) return;
-    const empty = isEmpty ? isEmpty(data) : data === null || data === undefined;
-    target.replaceChildren();
-    if (empty) { target.append(h('div', { class: 'empty', text: emptyText })); return; }
-    const out = render(data, target);
-    if (out) target.append(...(Array.isArray(out) ? out : [out]));
   };
   await run();
 }

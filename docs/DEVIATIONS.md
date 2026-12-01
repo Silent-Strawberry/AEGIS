@@ -789,3 +789,8 @@ Done: both follow the `stale` flags of the live-column quotes (`/api/hud` plus S
 Plan: SSE `quote` updates rows.
 Reality: SSE quotes carry no `spark`.
 Done: the live column merges an SSE quote into the existing row by `symbol` (last, change, asOf, stale) and never overwrites or clears `spark`.
+
+## Task 23 — topbar order and narrow-width behaviour (fix round 1)
+Plan: spec 13 and the brief put the mode pill first, then the market pills; the Mercato button shows below 1100 px.
+Reality: the first version put the market pills before the mode pill. Below 1100 px the topbar has no room for three market pills next to the mode pill, `Dati`, the bot toggle, Log and Mercato.
+Done: order is title, mode pill, market pills, `Dati`, buttons. Below 1100 px the market pills (`.markets`) are hidden; the live column, which has the same data, opens through `Mercato`.
