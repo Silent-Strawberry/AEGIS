@@ -28,6 +28,18 @@ public class BacktesterTests
         : NoSig(s));
     static List<Candle> Flat(int n) => SyntheticCandles.FromCloses(Enumerable.Repeat(100m, n), Start);
 
+    [Fact] public void BelowSma_SellsHalfOnTheDayAfterTheCrossing_OncePerEpisode()                    // final review F5
+    {
+        var trend = new TrendAtrStrategy(new TrendAtrParams());
+        var closes = Enumerable.Repeat(100m, 216).Append(97m).Concat(Enumerable.Repeat(97m, 9)).ToList();   // crossing on day 216
+        var c = SyntheticCandles.FromCloses(closes, Start, wick: 0m);
+        var strat = new ScriptedStrategy((s, p) => p is null
+            ? (s.Daily.Count - 1 == 210 ? BuySig(s) : NoSig(s))
+            : trend.Evaluate(s, p, new PortfolioContext(10_000m, 10_000m, new Dictionary<string, decimal>(), s.Now)));
+        var sells = Backtester.Run(Cfg(Eni, c), strat).Trades.Where(t => t.Side == OrderSide.Sell).ToList();
+        var sale = Assert.Single(sells);
+        Assert.Equal((c[217].Time, TrendAtrStrategy.BelowSmaReason), (sale.Time, sale.Reason));
+    }
     [Fact] public void SignalOnClose_ExecutesNextOpen_WithSlippageAndFee()
     {
         var c = Flat(10);

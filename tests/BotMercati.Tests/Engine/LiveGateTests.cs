@@ -26,6 +26,18 @@ public class LiveGateTests
         gate.RecordPaperActivity(); Elapse(f, gate, paperDays);
         return f;
     }
+    [Fact] public async Task Activate_ForgetsAnOldLivePeak_FirstLiveCycleDoesNotHalt()                 // final review F8
+    {
+        using var f = Setup(out var gate);
+        var today = $"bot.daystart:live:{f.Clock.UtcNow.AddHours(1):yyyy-MM-dd}";
+        f.Repo.Kv.Set("bot.peak:live", "5000"); f.Repo.Kv.Set(today, "5000");                      // an earlier REALE period with a larger budget
+        Assert.True(gate.Activate("ATTIVA", "pass-1234").Ok);
+        Assert.Null(f.Repo.Kv.Get("bot.peak:live")); Assert.Null(f.Repo.Kv.Get(today));
+        var bot = f.NewBot(_ => new BotMercati.Tests.Core.ScriptedStrategy((s, p) => new Signal(SignalAction.None, s.Instrument.Symbol, 0m, 0m, OrderPurpose.Entry, "x")));
+        f.State.Running = true; f.State.Save(f.Repo);
+        f.Quote("BTC/EUR", 100m); await bot.RunCycleAsync(default);
+        Assert.False(f.State.Halted);
+    }
     [Fact] public void FreshInstall_NotEligible_SixChecksInOrder()
     {
         using var f = new EngineFixture(T0);

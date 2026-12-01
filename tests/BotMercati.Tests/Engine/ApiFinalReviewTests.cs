@@ -1,0 +1,133 @@
+using System.Globalization;
+using BotMercati.Core.Model;
+using BotMercati.Engine.Bot;
+using BotMercati.Engine.Config;
+using BotMercati.Engine.Data;
+using BotMercati.Engine.Exchange;
+
+namespace BotMercati.Tests.Engine;
+
+/// <summary>Final whole-branch review (final-review-fixlist.md): items tested through the in-process engine.</summary>
+public partial class ApiRulingsTests
+{
+    static string Inv(decimal v) => v.ToString(CultureInfo.InvariantCulture);
+    const string Today = "2026-12-01";
+
+    // ---- F12: removing emergency stops ----
+
+    static async Task<string> LiveEmergencyStop(Ctx c)
+    {
+        c.Repo.Positions.Upsert(new PositionState("BTC/EUR", 1m, 100m, 100m, 9m, 0, "trend", true), isPaper: false);
+        var req = new OrderRequest("es-live-1", "BTC/EUR", OrderSide.Sell, 1m, 81.59m, OrderPurpose.EmergencyStop, "stop di emergenza", 82m);
+        await c.Ex.PlaceStopLimitOrderAsync(req, default);
+        c.Repo.Orders.Upsert(new OrderRecord(req, c.Ex.ExchangeId, false, OrderState.Open, "x-es", 0m, null, null, T0, T0));
+        return req.ClientOrderId;
+    }
+
+    [Fact] public async Task RemoveEmergencyStops_RunningInReale_409_NothingCancelled()
+    {
+        await using var c = await Start(password: true);
+        var id = await LiveEmergencyStop(c);
+        var state = c.S<BotState>(); state.Mode = BotMode.Live; state.Running = true; state.Save(c.Repo);
+        var j = await Expect(c.Send(Post, "/api/bot/remove-emergency-stops", new { password = Pw }), 409, "bot_running");
+        Assert.Equal("Ferma il bot prima di rimuovere gli stop di emergenza.", j.GetProperty("message").GetString());
+        Assert.Empty(c.Ex.Cancelled);
+        Assert.Equal(OrderState.Open, c.Repo.Orders.GetByClientId(id)!.State);
+    }
+    [Fact] public async Task RemoveEmergencyStops_AfterSwitchingToPaper_CancelsTheLiveOnes()
+    {
+        await using var c = await Start(password: true);
+        var id = await LiveEmergencyStop(c);
+        var state = c.S<BotState>(); state.Mode = BotMode.Paper; state.Running = true; state.Save(c.Repo);
+        var j = await Expect(c.Send(Post, "/api/bot/remove-emergency-stops", new { password = Pw }), 200);
+        Assert.Equal(1, j.GetProperty("cancelled").GetInt32());
+        Assert.Equal(new[] { id }, c.Ex.Cancelled);
+        Assert.Equal(OrderState.Cancelled, c.Repo.Orders.GetByClientId(id)!.State);
+    }
+
+    // ---- F13: a missing REALE emergency stop is shown and pushed ----
+
+    [Fact] public async Task RejectedEmergencyStop_ShownAsNotPlaced_OneAlert_ThenTheOpenStopShowsItsPrice()
+    {
+        await using var c = await Start(cfg => cfg.Crypto.Watchlist = []);
+        var state = c.S<BotState>(); state.Mode = BotMode.Live; state.Running = true; state.Save(c.Repo);
+        c.Repo.Positions.Upsert(new PositionState("BTC/EUR", 1m, 100m, 100m, 9m, 0, "trend", true), isPaper: false);
+        c.Ex.FailNext(nameof(ICryptoExchange.PlaceStopLimitOrderAsync), new ArgumentException("quantità non valida"));
+        await c.S<CryptoBot>().RunCycleAsync(default);
+        var row = (await c.Read("/api/crypto/positions")).EnumerateArray().Single();
+        Assert.Equal((System.Text.Json.JsonValueKind.False, System.Text.Json.JsonValueKind.Null),
+            (row.GetProperty("emergencyStopPlaced").ValueKind, row.GetProperty("emergencyStopPrice").ValueKind));
+        Assert.Single(c.Repo.Journal.Query(kind: "alert"), e => e.Message.StartsWith("Stop di emergenza su BTC/EUR non piazzato"));
+        c.Clock.Advance(TimeSpan.FromMinutes(16)); c.Ex.SetQuote("BTC/EUR", 99.9m, 100.1m, 100m);
+        await c.S<CryptoBot>().RunCycleAsync(default);
+        row = (await c.Read("/api/crypto/positions")).EnumerateArray().Single();
+        Assert.Equal((true, 82m), (row.GetProperty("emergencyStopPlaced").GetBoolean(), row.GetProperty("emergencyStopPrice").GetDecimal()));
+        state.Mode = BotMode.Paper; state.Save(c.Repo);
+        c.Repo.Positions.Upsert(new PositionState("ETH/EUR", 1m, 100m, 100m, 9m, 0, "trend", true), isPaper: true);
+        row = (await c.Read("/api/crypto/positions")).EnumerateArray().Single();
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, row.GetProperty("emergencyStopPlaced").ValueKind);   // SIMULAZIONE places none (P32)
+    }
+
+    // ---- F15: settings warn when positions keep another strategy ----
+
+    [Fact] public async Task StrategySwitch_WithPositionsOfTheOldStrategy_Warns()
+    {
+        await using var c = await Start(password: true);
+        const string warning = "Le posizioni esistenti restano della strategia precedente: escono solo con le sue regole o a mano";
+        var j = await Expect(c.Send(Put, "/api/crypto/settings", CryptoRules(new { kind = "trend" })), 200);
+        Assert.DoesNotContain(warning, j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()));
+        c.Repo.Positions.Upsert(new PositionState("BTC/EUR", 1m, 100m, 100m, 9m, 0, "trend", true), isPaper: true);
+        j = await Expect(c.Send(Put, "/api/crypto/settings", CryptoRules(new { kind = "pac", pac = new { amountEur = 50, everyDays = 7 } })), 200);
+        Assert.Contains(warning, j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()));
+        c.Repo.StockPositions.Upsert(StockSamples.Pos("ENI.MI", 10m, 10m, managed: true));
+        j = await Expect(c.Send(Put, "/api/stocks/settings", new { budgetEur = 1000, watchlist = new[] { "ENI.MI" }, strategy = new { kind = "pac", pac = new { amountEur = 50, everyDays = 7 } }, password = Pw }), 200);
+        Assert.Contains(warning, j.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()));
+    }
+
+    // ---- F8: budget and assigned-holding edits are deposits or withdrawals ----
+
+    [Fact] public async Task BudgetHalved_NoPositions_NoHaltThatDayOrTheNext()
+    {
+        await using var c = await Start(cfg => cfg.Crypto.Watchlist = [], password: true);
+        await Expect(c.Send(Put, "/api/crypto/settings", CryptoRules(new { kind = "trend" }, watchlist: [], budget: 1000m)), 200);
+        var bot = c.S<CryptoBot>(); var state = c.S<BotState>();
+        state.Running = true; state.Save(c.Repo);
+        await bot.RunCycleAsync(default);
+        Assert.Equal("1000", c.Repo.Kv.Get("bot.peak:paper"));
+        await Expect(c.Send(Put, "/api/crypto/settings", CryptoRules(new { kind = "trend" }, watchlist: [], budget: 500m)), 200);
+        Assert.Equal((500m, 500m), (decimal.Parse(c.Repo.Kv.Get("bot.peak:paper")!, CultureInfo.InvariantCulture),
+            decimal.Parse(c.Repo.Kv.Get($"bot.daystart:paper:{Today}")!, CultureInfo.InvariantCulture)));
+        Assert.Contains(c.Repo.Journal.Query(kind: "config"), e => e.Message.Contains("versamento o un prelievo"));
+        await bot.RunCycleAsync(default);
+        c.Clock.Advance(TimeSpan.FromDays(1)); await bot.RunCycleAsync(default);
+        Assert.False(state.Halted);
+        Assert.Empty(c.Repo.Journal.Query(kind: "halt"));
+    }
+    [Fact] public async Task Unassigning550EurOfBtc_NoHalt()
+    {
+        await using var c = await Start(cfg => cfg.Crypto.Watchlist = [], password: true);
+        await Expect(c.Send(Put, "/api/crypto/settings", CryptoRules(new { kind = "trend" }, watchlist: [], budget: 1000m,
+            holdings: [new { asset = "BTC", quantity = 5.5m, unitCostEur = 80m }])), 200);
+        var state = c.S<BotState>();
+        state.Mode = BotMode.Live; state.Running = true; state.Save(c.Repo);
+        c.Repo.Kv.Set("bot.peak:live", "1550"); c.Repo.Kv.Set($"bot.daystart:live:{Today}", "1550");   // 1 000 € + 5,5 BTC at 100 €
+        c.S<BotMercati.Engine.Market.MarketDataHub>().UpdateQuote(MarketKind.Crypto, "BTC/EUR", new Quote("BTC/EUR", 99.9m, 100.1m, 100m, c.Clock.UtcNow), null);
+        await Expect(c.Send(Put, "/api/crypto/settings", CryptoRules(new { kind = "trend" }, watchlist: [], budget: 1000m)), 200);
+        Assert.Equal("1000.0", c.Repo.Kv.Get("bot.peak:live"));
+        await c.S<CryptoBot>().RunCycleAsync(default);
+        Assert.False(state.Halted);
+    }
+    [Fact] public async Task RealTradingLoss_StillHalts()
+    {
+        await using var c = await Start(cfg => cfg.Crypto.Watchlist = [], password: true);
+        await Expect(c.Send(Put, "/api/crypto/settings", CryptoRules(new { kind = "trend" }, watchlist: [], budget: 1000m)), 200);
+        var state = c.S<BotState>(); state.Running = true; state.Save(c.Repo);
+        c.Repo.Positions.Upsert(new PositionState("BTC/EUR", 1m, 100m, 100m, 0m, 0, "manual", true), isPaper: true);
+        var bot = c.S<CryptoBot>();
+        await bot.RunCycleAsync(default);                                                                   // 1 000 + 100
+        c.Ex.SetQuote("BTC/EUR", 59.9m, 60.1m, 60m);                                                        // −40 €: 4 % of the budget
+        c.Clock.Advance(TimeSpan.FromMinutes(10)); c.Ex.SetQuote("BTC/EUR", 59.9m, 60.1m, 60m);
+        await bot.RunCycleAsync(default);
+        Assert.True(state.Halted);
+    }
+}

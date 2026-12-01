@@ -324,6 +324,7 @@ Done: only a finite ATR > 0 sets the stop; otherwise the stop stays 0 (no stop, 
 Plan: daily candles fetched at most once per symbol per Rome day.
 Reality: crypto daily candles close at 00:00 UTC, while the Rome day starts at 23:00/22:00 UTC.
 Done: the in-memory cache (keyed by exchange and symbol) refetches `GetDailyCandlesAsync(symbol, now − 400 d)` when absent or when the cached fetch's UTC date is before today's UTC date, and upserts every fetch into `Candles` with the exchange id as source. A failed refresh keeps the cached set and retries next cycle. Only completed candles with positive prices reach the strategies.
+Correction (final review F4): the last sentence was wrong for a kept set, whose newest candle was still in progress when it was fetched. See `Final review — daily candle cache`.
 
 ## Task 17 — the emergency stop is refreshed every live cycle (ruling P32)
 Plan: the emergency stop was refreshed only after a TryPlace.
@@ -1072,3 +1073,132 @@ Done: the same headless Brave, with the same throw-away `--user-data-dir=%TEMP%\
 - the viewport then grows to the height of the scrolling `.view` (at most 4000 px), so each PNG shows the whole view, for example the risk limits in Impostazioni;
 - `Page.captureScreenshot` writes the PNG;
 - only that instance's process tree is stopped, never the user's Brave.
+
+## Final review — assigned holdings (F1, ruling to tell the user)
+Plan: an assigned holding became a live position whose AverageEntryPrice is the tax cost (`new PositionState(symbol, delta, cost, cost, 0, 0, strategy, true)`); stop, emergency stop, take-profit, the weight trim and the halts treated it like a bot purchase.
+Reality: a cost far above the market sold the whole holding on the first cycle; a cost of 0 fired the +2R/+3R take-profits within minutes (taxed on the whole proceeds); the weight trim sold 500 € a day of a holding larger than the budget; a 1 % move of a holding worth 10× the budget halted the bot. Assigned holdings exist only in REALE, so SIMULAZIONE never showed it.
+Done (ruling): assigned coins are capital handed to the bot for protection.
+- Exits are measured from the hand-over price. `PositionState` has a new optional `ExitReference` (nullable column `exit_reference` in `positions` and `stock_positions`, migration 2). ExitRules uses `anchor = ExitReference ?? AverageEntryPrice` for the stop, the emergency stop, the take-profit levels and the "stop iniziale"/"trailing stop" wording.
+- `CryptoBot.GiveStop` now takes the quote: when it gives the ATR stop to a position without a reference it also sets `ExitReference = HighestPriceSinceEntry = Last`, in the same write. A larger assigned quantity keeps the reference; a new assigned position is anchored on its first cycle.
+- Weight rules never sell assigned coins: the strategies see `PositionValuesEur` without `min(position, Σ assigned of the asset) × price`, and a non-protective `Rebalance` sell is capped at `position − assigned` (skipped at ≤ 0). The below-SMA half sale is a `Rebalance` order, so it too leaves the assigned coins alone. StopExit, EmergencyStop and TakeProfit still cover the whole position.
+- The halts (live account only) use `BudgetEur + Σ assigned × (ExitReference ?? Last)` as their base; order checks keep `BudgetEur`.
+- The tax cost stays only in the cost ledger (`Reconciler.CostLedger`). The −20 %/−35 % review alerts still compare with the average entry (tax) price.
+- Stocks: a `manual` or `csv` holding switched to "Gestita dal bot" is anchored at Last (and its highest price reset) when it gets its stop.
+- A bot-bought trend position has no reference and behaves exactly as before.
+Tests: `ExitRulesTests.ExitReference_AnchorsStopEmergencyStopTakeProfitAndWording`; CryptoBotTests `AssignedHolding_CostAboveTheMarket_…`, `AssignedHolding_CostZero_…`, `AssignedHolding_TwentyTimesTheBudget_…`, `AssignedHolding_RebalanceSellNeverSellsAssignedCoins`, `BotBoughtTrendPosition_NoExitReference_SameStopsAsBefore`; `StockAdvisorTests.CsvHolding_SwitchedToManaged_AnchoredAtLast`.
+
+## Final review — one transaction per fill and per stock execution (F2)
+Plan: every repository call opened its own connection; ApplyFill wrote the fill row, the realization, the order and the position in four commits, and MarkExecuted wrote the suggestion state, the position and the realization in three.
+Reality: the fill row is the idempotency key, so a crash in between (13 unclean shutdowns in 90 days on NERV) left coins with no position, a phantom position or a missing realization, for good.
+Done: `Db.InTransaction(Action)` opens one connection, runs `BEGIN IMMEDIATE` and keeps (Db, connection, transaction) in a `[ThreadStatic]` slot; a nested call joins it. Every repository call goes through `Db.Lease()`, which returns the ambient connection (not closed on dispose) or a fresh one, and enlists the command in the ambient transaction. The three methods that opened their own transaction (candles, FX, carried losses) now use `InTransaction`. `Reconciler.ApplyFill` writes the fill, the realization, the order and the position in one transaction and journals (fill line, uncovered-sale alert) after the commit; the tax of the fill is computed after the commit. `StockAdvisor.MarkExecutedCoreAsync` reads the FX rate first and writes the state change, the position and the realization in one transaction, journaling after the commit. `Repositories.Db` exposes the database for this.
+Tests: `CryptoBotTests.ApplyFill_CrashBeforeThePositionWrite_PersistsNothing_NextSyncAppliesOnce`, `StockAdvisorTests.MarkExecuted_CrashOnThePositionWrite_SuggestionStaysPending_NoRealization`. The fault hook is `EngineFixture.FailWrites(table)`: SQLite triggers that `RAISE(ABORT)` on insert and update until disposed (no production hook).
+
+## Final review — schema migration 2
+Plan: one schema version.
+Done: migration 2 adds `positions.exit_reference`, `positions.below_sma_sold_on`, the same two columns on `stock_positions`, `fills.trade_id`, `tax_realizations.suggestion_id` and `tax_realizations.managed` (F21/F23), and the table `stock_lots(id, symbol, date, quantity, cost_eur, source, suggestion_id)` with one lot per existing stock position (OpenedOn, Quantity, Quantity × AverageCostEur), computed in decimal by a code step of the migration (migrations may now carry one). Old rows keep nulls. The pinned `DbTests.Migrate_CreatesSchema_Idempotent_Wal` asserted schema version 1: it now asserts 2 and lists `stock_lots` (forced by the migration the fix list requires).
+
+## Final review — fill key with the trade id (F3)
+Plan: `fill_key = clientOrderId|time_ms|qty|price|paper`.
+Reality: two equal trades of one order in the same millisecond (a marketable limit matching two resting makers) merged into one: quantity, fee, cost and emergency-stop size were understated with no alert.
+Done: `Fill` has an optional `TradeId`, stored in the new `fills.trade_id`. ccxt fills take `t.id`; the paper adapter numbers its fills `paper-{n}` with the counter persisted in its kv snapshot (never reset, also across a paper reset); FakeExchange numbers them too. The key is `{clientOrderId}|t:{TradeId}|{paper}` when the id is known, else the old composite key. `Add` and `Exists` also treat a fill as stored when a row with the old composite key exists, so a fill stored before the upgrade and fetched again with an id is not applied twice.
+Tests: `CryptoBotTests.TwoEqualTradesOfOneOrder_SameMillisecond_BothApplied`, `LegacyKeyFill_FetchedAgainWithATradeId_NotAppliedAgain`.
+
+## Final review — daily candle cache (F4)
+Plan (P31): a failed refresh keeps the cached set; only completed candles reach the strategies.
+Reality: the kept set was fetched on the previous day's first cycle and held that day's candle in progress; the filter `Time + 1 d ≤ now` then took it as complete, the strategy ran on it and the eval marker hid the real candle. A short or empty fetch was cached for the whole day, losing its decision. Stocks did the same with yesterday's set after a 429.
+Done:
+- Crypto: a candle counts as completed only if `Time + 1 d ≤ FetchedAt` of its set (and ≤ now). A fetch becomes the day's set only when it holds UTC yesterday's candle; otherwise what came back is still stored, the previous set and its fetch time stay, and the fetch is retried at most every 5 minutes (a per-key next-retry time, also after an error). With no previous set the symbol gets no candles (the existing "candele giornaliere mancanti" alert) until a complete fetch arrives.
+- Stocks: completed = before the Rome day of the fetch. When the set in memory was fetched on an earlier day, no decision is made for the symbol and one `decision` per symbol and day says `storico di oggi non disponibile per {symbol}: decisione rinviata`; the 15-minute retry stays. A symbol with no history at all is unchanged (the strategy runs on no candles, as the pinned `Pac_LowerCaseWatchlist_DoesNotRepeatTheNextDay` needs).
+- The P31 entry above is corrected.
+Tests: `CryptoBotTests.DailyCandles_RefetchFails_KeptSetNeverFeedsYesterdaysPartialCandle`, `DailyCandles_ShortFetch_NotCachedForTheDay_DecisionRunsOnYesterdaySameDay`; `StockAdvisorTests.Refetch_ReturnsNothing_NoSuggestionThatDay_OneDecision`.
+
+## Final review — below-SMA half sale once per episode (F5, pinned test changed)
+Plan: the half sale fired only on the crossing candle (`closes[^2] ≥ sma[^2] && closes[^1] < sma[^1]`), and a halt, anomaly or spread refusal used up the daily marker.
+Reality: a day of downtime, a STOP over a weekend or a refusal lost the exit for that episode; the backtester evaluates every candle, so backtest and live diverged.
+Done:
+- `TrendAtrStrategy` computes the episode start (the date of the first close of the trailing run of closes below the SMA) and sells half when the last close is below the SMA and `BelowSmaSoldOn` is null or older than that start, after ExitRules and before the trim. The reason is `TrendAtrStrategy.BelowSmaReason = "chiusura sotto SMA200"`; the signal carries `EpisodeStart` (new optional `Signal` field).
+- `PositionState.BelowSmaSoldOn` (column `below_sma_sold_on`) is set to the episode start by CryptoBot when the sale's ack is not Rejected, by StockAdvisor when it creates the suggestion and by the Backtester when it executes the sale. An unfilled below-SMA sale cancelled as no longer marketable (F10) clears it, so the next daily decision may place it again.
+- CryptoBot treats `pausa per prezzi anomali`, `spread troppo ampio` and (F7) `prezzi anomali su questo simbolo` as postponing reasons: the signal is re-run, not used up.
+- Upgrade note: a paper position already past the crossing day with its half sale done has no mark, so it may sell one more half once.
+The pinned `TrendAtrStrategyTests.BelowSma_SellsHalfOnlyOnCrossingDay` became `BelowSma_SellsHalfOncePerEpisode`: the next candle still below the SMA now sells unless the episode is marked as sold, and a new episode sells again. Other tests: BacktesterTests `BelowSma_SellsHalfOnTheDayAfterTheCrossing_OncePerEpisode`; CryptoBotTests `BelowSma_CrossingCandleMissed_HalfSaleOnTheNextEvaluation`, `BelowSma_RefusedWhileHaltedOnTheCrossingDay_SellsAfterTheUnhalt`, `DailyEntry_RefusedForAnAnomalyPause_RerunAfterThePause`; `StockAdvisorTests.BelowSmaSuggestion_UsesUpTheEpisode`.
+
+## Final review — PAC on calendar dates (F6, pinned test changed)
+Plan: due when `now − lastBuy ≥ EveryDays` days.
+Reality: lastBuy is the fill time, always a few seconds after the evaluation that placed it, so the next evaluation (same offset after 00:00 UTC) was seconds short and the buy slipped a day: a daily PAC bought every other day.
+Done: due when the UTC calendar dates differ by at least `EveryDays` (also for the stock PAC). The pinned case in `PacRebalanceStrategyTests.Pac_BuysWhenNeverBoughtOrDue_NeverSells` (last buy 7 days minus 1 minute ago) now expects a buy; a 6-date case expects none. New `CryptoBotTests.Pac_BuysEveryNDays_FillSecondsAfterThePlacement` (EveryDays 7 → days 0, 7, 14; EveryDays 1 → every day).
+
+## Final review — stop exits and anomalous prices (F7)
+Plan: the plan's `AnomalyPause_RefusesNonProtective` let every protective order through an anomaly.
+Reality: spec section 4 forbids orders on anomalous (flash-crash) prices; the tick that starts a pause could send a whole-position StopExit at the bottom of the wick, uncapped and with no depth check.
+Done: `RiskContext` has an optional `SymbolAnomalous`. `RiskManager.Check` refuses a StopExit (never an EmergencyStop) on it, after the invalid-quote rule, with `prezzi anomali su questo simbolo: uscita rinviata`. CryptoBot passes `IsAnomalous` of that symbol's own price window, not the global pause, so one coin's spike never delays the others' stops; the reason postpones, so the stop is re-checked every cycle and goes out once the window no longer holds the spike and the price is still below the stop.
+Trade-off: in a real crash the stop exit can wait up to about 5 minutes (AnomalyWindowMinutes); the resting emergency stop keeps covering REALE meanwhile.
+Tests: `RiskManagerTests.SymbolAnomalous_PostponesStopExit_NeverTheEmergencyStop`; CryptoBotTests `StopExit_PostponedWhileTheSymbolIsAnomalous_ExitsOnceTheSpikeLeavesTheWindow`, `StopExit_WickRecovered_NoSale`.
+
+## Final review — budget and assigned-holding edits move the halt references (F8)
+Plan: equity = BudgetEur + Σ fill cash + positions, while `bot.peak:{acct}` and `bot.daystart:{acct}:{date}` never moved on a configuration change.
+Reality: halving the budget, or unassigning a holding, halted the bot; an old `bot.peak:live` halted a later REALE with a smaller budget on its first cycle.
+Done (same reasoning as ruling C02): inside the crypto settings edit, the budget delta shifts the existing peak and today's day start of both accounts, and `Σ Δquantity × price` of the holding changes (the hub's last fresh price, else the unit cost) shifts the live ones; one `config` line names the shift. `LiveGate.Activate` deletes `bot.peak:live` and today's live day start after the switch. Helper `HaltReferences` (BotState.cs).
+Tests: ApiRulingsTests `BudgetHalved_NoPositions_NoHaltThatDayOrTheNext`, `Unassigning550EurOfBtc_NoHalt`, `RealTradingLoss_StillHalts`; `LiveGateTests.Activate_ForgetsAnOldLivePeak_FirstLiveCycleDoesNotHalt`.
+
+## Final review — cash reserved for buys (F9)
+Plan: `c.Cash` was computed once per cycle from fills only.
+Reality: every symbol saw the same cash and open buys were not subtracted, so the bot could spend beyond its budget (in REALE, the user's other EUR).
+Done: at the start of the cycle the cash available to strategies and orders excludes the remaining notional of the account's open buys × (1 + 0.25 %) (no crypto fee rate is configured, so Bitvavo's base taker fee is the reserve); equity keeps it. Each placed, non-rejected buy lowers the cash at once. A buy is clamped to the cash left and, when the clamp takes it below the exchange minimum, skipped with no client id used and one `decision` per symbol and day.
+Tests: `CryptoBotTests.Pac100OnTwoSymbols_150OfCash_OneBuy`, `OpenUnfilledBuy_Reserved_NextBuyAtMost50`.
+
+## Final review — unfilled exits (F10)
+Plan: one open order per symbol and purpose; ids k ≤ first + 4.
+Reality: a StopExit, TakeProfit or Rebalance limit at bid × 0,995 left above a falling market stayed open for good, and the emergency stop, sized `position − open sells`, covered nothing.
+Done: each running cycle, per symbol and before the decisions, an open StopExit whose limit is above the bid, or that survived a cycle, is cancelled (only on a confirmed cancel, and only after the replacement passed the risk checks) and placed again at the current marketable limit with the next id; the exit stays committed even if the price bounced. StopExit may use 50 ids per symbol and day. Open TakeProfit and Rebalance sells whose limit is above the bid are cancelled with one `decision` each; the live rules or the next daily decision re-fire them, and the emergency-stop refresh of the same cycle covers the freed coins.
+Tests: `CryptoBotTests.UnfilledStopExit_BidBelowItsLimit_CancelledAndReplacedAtTheNewBid`, `StaleTakeProfit_Cancelled_EmergencyStopCoversTheWholePositionAgain`.
+
+## Final review — STOP keeps the emergency stops covering (F11, controller ruling, pinned test changed)
+Plan: a stopped cycle only retried the STOP cancels.
+Reality: STOP cancels the take-profits and rebalance sells that the emergency stop was sized around, and an entry filled while stopped got no stop at all; spec 17.4 asks for an emergency stop on every real position, which STOP keeps.
+Done (ruling): in REALE, after the STOP cancel retry, a stopped cycle reads quotes for the live positions only and runs a coverage-only pass of `RefreshEmergencyStopAsync`: a live position with a stop whose open emergency stops hold less than `RoundAmount(position − open sells)` gets a replacement for the remainder at the existing stop price (no ratchet while stopped), or a new one at the computed price. The risk guards and the 15-minute retry throttle still apply. Nothing else is traded while stopped.
+The pinned `CryptoBotTests.Stop_CancelsEntriesKeepsEmergencyStops` now expects, at its stopped cycle, a replacement emergency stop for quantity 1 at 87 and the old one cancelled (it previously expected nothing new). New `EntryFilledDuringStop_EmergencyStopPlacedOnTheNextStoppedCycle`.
+
+## Final review — leaving REALE (F12)
+Plan: "Rimuovi stop di emergenza" cancelled the current mode's stops and recorded nothing; the reconciler synced only the current account.
+Reality: a running REALE cycle placed them again within a minute; after "Torna alla SIMULAZIONE" nothing live was cancelled and the live rows blocked unassigning holdings and changing exchange; a REALE stop that filled while in SIMULAZIONE was never imported or notified.
+Done:
+- `POST /api/bot/remove-emergency-stops` answers 409 `bot_running` (`Ferma il bot prima di rimuovere gli stop di emergenza.`) while running in REALE; otherwise it cancels the live emergency stops whatever the mode, through the live adapter (no keys → 422 as before), and records kv `es.removed`: the stopped coverage pass (F11) places nothing until the next Avvia. A leftover paper emergency-stop row is cancelled too (SIMULAZIONE never places one, P32; the pinned `BotRoutes_UnhaltRemoveStops_…` seeds one). The UI disables the button while running in REALE and shows the reason.
+- While in SIMULAZIONE with live open orders or positions, every cycle also syncs the live fills and orders (`Reconciler.SyncAccountAsync(isPaper: false)`); a failure is one `alert` per streak and never blocks the paper cycle; without keys it does nothing.
+- The fill journal data carries `isPaper`; NotificationHub sends `REALE: …` by the fill's own account (older entries without it fall back to the mode).
+Tests: ApiRulingsTests `RemoveEmergencyStops_RunningInReale_409_NothingCancelled`, `RemoveEmergencyStops_AfterSwitchingToPaper_CancelsTheLiveOnes`; CryptoBotTests `LiveEmergencyStopFill_WhileInPaper_Imported_RealeNotification`, `RemovedEmergencyStops_NotReplacedWhileStopped_BackAfterStart`; `crypto.test.mjs`.
+
+## Final review — a missing REALE emergency stop is shown and pushed (F13)
+Plan: `emergencyStopPrice = open stop ?? computed`; emergency-stop and stop-exit failures were `decision` lines.
+Reality: a rejected, below-minimum, removed or never-placed stop still showed a price, and the failures reached neither Telegram nor the HUD (spec 17.4, anti-goal 4).
+Done: `PositionDto` has `emergencyStopPlaced` (null in SIMULAZIONE and without a stop). In REALE the price comes only from an open emergency-stop order; the UI shows `non piazzato` in the danger colour when it is false. An exchange rejection of the emergency stop keeps its `decision` line (the pinned `RejectedEmergencyStop_RetriedAtMostEvery15Minutes` counts it) and adds an `alert` `Stop di emergenza su {symbol} non piazzato: rifiutato dall'exchange (…)`, with the existing per-symbol/error/day dedupe; "Stop di emergenza su {symbol} non piazzabile" (below the minimum), the risk refusal that leaves no stop at all, and StopExit rejections (deduped per symbol, error and day) are now `alert` lines.
+Test: `ApiRulingsTests.RejectedEmergencyStop_ShownAsNotPlaced_OneAlert_ThenTheOpenStopShowsItsPrice`; `crypto.test.mjs`.
+
+## Final review — one failing fill fetch no longer stops the crypto loop (F14)
+Plan: any exception of `GetFillsSinceAsync` aborted the sync and the cycle, before the quote, halt, StopExit and emergency-stop steps.
+Reality: a delisted market (BadSymbol) or one malformed trade did it every cycle.
+Done:
+- The ccxt adapter skips a symbol absent from the markets it has already loaded (no extra request) or answering BadSymbol, and a trade it cannot read, with one `alert` per symbol or trade id through a journal sink (`ExchangeProvider` passes the engine's Journal); other errors are unchanged.
+- When the sync of an already reconciled account fails with a non-transient ExchangeException, the cycle runs protective-only (quotes, StopExit, emergency stops; no daily decision, take-profit, rebalance or PAC) and journals once per streak `Sincronizzazione delle esecuzioni non riuscita: solo uscite protettive finché non torna (…)` as an alert. A transient (network) failure still fails the cycle as before, so the runner's one alert per outage stays (pinned `BotRunnerTests.Startup_ReconcileFails_…`).
+Tests: `CryptoBotTests.FillSyncFails_ProtectiveOnly_StopExitPlaced_NoEntry_JournaledOncePerStreak`; `CcxtExchangeAdapterTests.Fills_DelistedSymbolAndMalformedTrade_Skipped_OneAlertEach_OthersApplied`.
+
+## Final review — one strategy per position (F15)
+Plan: the daily decision always ran the configured strategy on the existing position.
+Reality: after PAC → Trend the trend sold PAC coins (SMA half sale, trim); after Trend → PAC the PAC bought into the trend position, which the trailing stop later sold (against spec 17.3).
+Done: when a position exists and its `StrategyId` differs from the configured strategy, the daily strategy is skipped for that symbol (no marker) and one `decision` per symbol and day says `{symbol}: posizione della strategia {owner}, la strategia {new} non la gestisce`. Only the owner's exits apply: `trend` → the live ExitRules (crypto) or ExitRules on the quote (stocks); `pac`, `rebalance`, `manual` → none. Nothing is ever bought into it. The owner is compared with the configured strategy kind, which equals `strategy.Id` for every real strategy (tests that inject a scripted strategy keep the configured kind). PUT crypto and stock settings return the warning `Le posizioni esistenti restano della strategia precedente: escono solo con le sue regole o a mano` when such positions exist (`StockSettingsDto` gained an optional `warnings`).
+Tests: CryptoBotTests `SwitchPacToTrend_PacPositionBelowSmaAndOverweight_NotSold_OneDecisionPerDay`, `SwitchTrendToPac_NoPacBuyIntoTheTrendPosition`; `StockAdvisorTests.PositionOfAnotherStrategy_NotTradedByTheConfiguredOne_OwnerExitsStillApply`; `ApiRulingsTests.StrategySwitch_WithPositionsOfTheOldStrategy_Warns`.
+
+## Final review — dust after a full exit (F16)
+Plan: a position was deleted only at quantity ≤ 0.
+Reality: with the fee charged in coins (OKX, Binance) a full exit, floored to the amount step, left a remainder that could never be sold, kept the emergency stop "non piazzabile" and blocked every new trend entry.
+Done: with no open order on the symbol, a position that is the remainder of the bot's own sale (the symbol's latest fill on the account is a sell) and that the exchange would refuse (`RoundAmount(quantity) == 0` or below the minimum at the bid) is deleted with kv `crypto.review`, journaled as `Residuo trascurabile di {qty} {symbol} rimosso dalla posizione del bot (sotto il minimo dell'exchange)`. The cost ledger is untouched. The "latest fill is a sell" condition is an addition: a small seeded or assigned position is never removed (the pinned `BelowMinimum_SkippedWithReason_NotRetried` holds such a position).
+Test: `CryptoBotTests.FeeInBaseBuy_ThenFullStopExit_ResidueRemoved_NewEntryAllowed`.
+
+## Final review — REALE order paths and Bitvavo "not found" (F17)
+Plan: `FindOrderAsync` counted `OrderNotFound` from the client-id lookup as "closed orders checked".
+Reality: Bitvavo has no `fetchClosedOrders`; if its client-id lookup sees open orders only, an "esito incerto" order that filled at once was marked Cancelled and bought again.
+Done:
+- Checked offline on `ccxt.bitvavo` (constructor only): `has.fetchOrders` is true, `has.fetchClosedOrders` is not. When an exchange lacks `fetchClosedOrders` but has `fetchOrders`, `FindOrderAsync` also scans `FetchOrders(symbol, now − 7 d)`; "closed orders checked" comes only from a successful closed or history scan, and `OrderNotFound` alone counts only on an exchange with neither.
+- Before marking Cancelled an order with no exchange order id, the reconciler checks whether this sync saw `ext-` trades on its symbol and side after it was created; then it stays Pending with one `alert`.
+- README "Prima volta in REALE": not tested against the exchange during development; small budget and Importo massimo per ordine (e.g. 50 €) at first; check the first order and emergency stop on the exchange website; on OKX check that an emergency-stop execution appears in the Diario as "Eseguito".
+- The opt-in `BitvavoPublicSmokeTests` (still skipped unless `BOTMERCATI_LIVE_TESTS=1`) gains `BitvavoPublic_PriceAndAmountPrecision`: BTC/EUR and ETH/EUR rules, decimals in 0..8, no price tick above 1, values printed.
+Tests: CcxtExchangeAdapterTests `Bitvavo_HasFetchOrders_NotFetchClosedOrders_CheckedOffline`, `FindOrder_OrderNotFoundButTheHistoryListsIt_ReturnsTheFill_NullOnlyAfterTheHistoryScan`; CryptoBotTests `UncertainOrderMissing_ExtTradeSameSideAfterIt_StaysPending_OneAlert`, `UncertainOrderMissing_NoExtTrades_MarkedCancelled`.

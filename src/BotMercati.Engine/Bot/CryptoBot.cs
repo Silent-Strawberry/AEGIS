@@ -23,6 +23,10 @@ public sealed record CryptoEquity(decimal CashEur, decimal PositionsEur, decimal
 public sealed class CryptoBot
 {
     static readonly TimeSpan EmergencyRetryEvery = TimeSpan.FromMinutes(15);
+    /// <summary>Final review F9: the fee reserved on top of a buy's notional (Bitvavo's base taker fee; no crypto fee is configured).</summary>
+    const decimal BuyFeeReserve = 0.0025m;
+    /// <summary>Final review F10: StopExit client ids per symbol and day (an unfilled exit is re-placed every cycle).</summary>
+    const int MaxStopExitIds = 50;
 
     readonly Func<BotMode, ICryptoExchange> _exchangeFor;
     readonly Reconciler _reconciler;
@@ -38,6 +42,8 @@ public sealed class CryptoBot
     // state that spans cycles (ruling P36)
     readonly Dictionary<string, List<(DateTimeOffset Time, decimal Price)>> _prices = new(StringComparer.Ordinal);
     readonly Dictionary<string, (DateTimeOffset FetchedAt, List<Candle> Candles)> _daily = new(StringComparer.Ordinal);
+    readonly Dictionary<string, DateTimeOffset> _dailyRetryAt = new(StringComparer.Ordinal);       // final review F4
+    static readonly TimeSpan DailyRetryEvery = TimeSpan.FromMinutes(5);
     ICryptoExchange? _capsFor;
     ExchangeCapabilities? _caps;
     long? _skewMs;
@@ -55,10 +61,17 @@ public sealed class CryptoBot
         public required bool IsPaper;
         public required DateTimeOffset Now;
         public string Acct => CryptoAccount.Tag(IsPaper);
+        /// <summary>Final review F14: the fill sync failed: stop exits and emergency stops only.</summary>
+        public bool ProtectiveOnly;
         public long SkewMs;
         public bool SkewUnknown;                                           // REALE before the first server-time read (fix round 1, A3)
         public decimal Cash, Equity, Peak, DayStart;
         public IReadOnlyDictionary<string, decimal> PositionValues = new Dictionary<string, decimal>();
+        /// <summary>Final review F1: position values without the assigned coins (what the strategies' weight rules see).</summary>
+        public IReadOnlyDictionary<string, decimal> StrategyValues = new Dictionary<string, decimal>();
+        /// <summary>Final review F1: per live symbol, min(position, Σ assigned holdings of the asset); empty in SIMULAZIONE.</summary>
+        public readonly Dictionary<string, decimal> Assigned = new(StringComparer.Ordinal);
+        public decimal AssignedQty(string symbol) => Assigned.GetValueOrDefault(symbol);
         public readonly Dictionary<string, MarketRules> Rules = new(StringComparer.Ordinal);
     }
 
@@ -80,29 +93,128 @@ public sealed class CryptoBot
     {
         var cfg = _config();
         // 1. never place anything before the exchange's orders and fills are applied (Review Focus 1)
+        var protectiveOnly = false;
         if (!_reconciler.Reconciled) await _reconciler.ReconcileAsync(ct).ConfigureAwait(false);
-        else await _reconciler.SyncAsync(ct).ConfigureAwait(false);
+        else protectiveOnly = !await SyncOrProtectAsync(ct).ConfigureAwait(false);
         if (!_reconciler.Reconciled) return;                                  // the mode changed during the sync: reconcile first, next cycle
         var mode = _state.Mode;
         var isPaper = mode == BotMode.Paper;
         var ex = _exchangeFor(mode);
+        // final review F12: after leaving REALE the live account still has orders or positions; its fills keep being imported
+        if (isPaper && (_repo.Orders.GetOpen(false).Count > 0 || _repo.Positions.All(false).Count > 0)) await SyncLiveWhilePaperAsync(ct).ConfigureAwait(false);
         if (!_state.Running)
         {
             // STOP retries what it could not cancel (e.g. an "esito incerto" order the reconciler found open), journaling each one
             await CancelOpenAsync(ex, isPaper, o => StopCancels(o.Request.Purpose), ct, o => _journal.Write("stop",
                 $"STOP: annullato l'ordine {o.Request.ClientOrderId} ({o.Request.Purpose}) confermato in ritardo", MarketKind.Crypto, o.Request.Symbol,
                 new { clientOrderId = o.Request.ClientOrderId, purpose = o.Request.Purpose })).ConfigureAwait(false);
+            // final review F11: spec 17.4 keeps an emergency stop on every real position while stopped (coverage only, no ratchet)
+            if (!isPaper) await CoverWhileStoppedAsync(cfg, ex, ct).ConfigureAwait(false);
             return;
         }
 
-        var c = new Cycle
-        {
-            Cfg = cfg, Rm = new RiskManager(cfg.Risk), Trend = cfg.Crypto.Strategy.Trend ?? new TrendAtrParams(),
-            StrategyFor = _strategyFor ?? (_ => StrategyFactory.Create(cfg.Crypto.Strategy, symbol => LastPacFill(symbol, isPaper))),
-            Ex = ex, IsPaper = isPaper, Now = _clock.UtcNow,
-        };
+        var c = NewCycle(cfg, ex, isPaper);
+        c.ProtectiveOnly = protectiveOnly;
 
         // 2. clock skew: the last measurement is kept when the call fails; in REALE it is unknown until the first read
+        await MeasureSkewAsync(c, ct).ConfigureAwait(false);
+
+        // 3. quotes: the hub raises the single stale-data alert; stale or missing → no order and no eval marker
+        var positions = _repo.Positions.All(isPaper);
+        var symbols = cfg.Crypto.Watchlist.Concat(positions.Select(p => p.Symbol)).Distinct(StringComparer.Ordinal).ToList();
+        var fresh = await FreshQuotesAsync(c, symbols, watchAnomaly: true, ct).ConfigureAwait(false);
+
+        // 4. equity, peak, day start, halt
+        await EquityAndHaltAsync(c, positions, fresh, ct).ConfigureAwait(false);
+
+        // 5. per fresh symbol, watchlist first
+        foreach (var symbol in symbols)
+            if (fresh.TryGetValue(symbol, out var quote))
+                await HandleSymbolAsync(c, symbol, quote, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Final review F14: a persistent (non-transient) sync failure of an account that is already reconciled no longer aborts every
+    /// cycle: it runs protective-only (quotes, stop exits, emergency stops), journaled once per streak. False = protective only.
+    /// </summary>
+    async Task<bool> SyncOrProtectAsync(CancellationToken ct)
+    {
+        const string streakKey = "alert.syncfail";
+        try
+        {
+            await _reconciler.SyncAsync(ct).ConfigureAwait(false);
+            if (_repo.Kv.Get(streakKey) is not null) _repo.Kv.Delete(streakKey);
+            return true;
+        }
+        catch (ExchangeException e) when (!e.Transient)                           // a network outage fails the cycle as before (the runner alerts once)
+        {
+            if (_repo.Kv.Get(streakKey) is null)
+            {
+                _repo.Kv.Set(streakKey, _clock.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                _journal.Write("alert", $"Sincronizzazione delle esecuzioni non riuscita: solo uscite protettive finché non torna ({e.Message})", MarketKind.Crypto, null);
+            }
+            return false;
+        }
+    }
+
+    /// <summary>Final review F12: the live fills and orders sync while in SIMULAZIONE; a failure is journaled once per streak and never blocks the paper cycle.</summary>
+    async Task SyncLiveWhilePaperAsync(CancellationToken ct)
+    {
+        const string streakKey = "alert.livesync";
+        try
+        {
+            await _reconciler.SyncAccountAsync(isPaper: false, ct).ConfigureAwait(false);
+            if (_repo.Kv.Get(streakKey) is not null) _repo.Kv.Delete(streakKey);
+        }
+        catch (ExchangeException e) when (e.Message == ExchangeProvider.NoKeysMessage) { }        // no keys: nothing to read
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            if (_repo.Kv.Get(streakKey) is not null) return;
+            _repo.Kv.Set(streakKey, _clock.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            _journal.Write("alert", $"Sincronizzazione del conto REALE non riuscita: {e.Message}. Gli ordini e gli stop di emergenza REALI restano sull'exchange; nuovo tentativo a ogni ciclo.",
+                MarketKind.Crypto, null);
+        }
+    }
+
+    Cycle NewCycle(AppConfig cfg, ICryptoExchange ex, bool isPaper) => new()
+    {
+        Cfg = cfg, Rm = new RiskManager(cfg.Risk), Trend = cfg.Crypto.Strategy.Trend ?? new TrendAtrParams(),
+        StrategyFor = _strategyFor ?? (_ => StrategyFactory.Create(cfg.Crypto.Strategy, symbol => LastPacFill(symbol, isPaper))),
+        Ex = ex, IsPaper = isPaper, Now = _clock.UtcNow,
+    };
+
+    /// <summary>Final review F11: while stopped in REALE, every live position with a stop keeps an emergency stop for all its coins.</summary>
+    async Task CoverWhileStoppedAsync(AppConfig cfg, ICryptoExchange ex, CancellationToken ct)
+    {
+        if (_repo.Kv.Get(EmergencyStopsRemovedKey) is not null) return;       // final review F12: the user removed them; back at the next start
+        var held = _repo.Positions.All(false).Where(p => p is { Quantity: > 0, InitialStopDistance: > 0 }).Select(p => p.Symbol).ToList();
+        if (held.Count == 0) return;
+        var c = NewCycle(cfg, ex, isPaper: false);
+        await MeasureSkewAsync(c, ct).ConfigureAwait(false);
+        foreach (var (symbol, quote) in await FreshQuotesAsync(c, held, watchAnomaly: false, ct).ConfigureAwait(false))
+            if (IsValid(quote)) await RefreshEmergencyStopAsync(c, symbol, quote, ct, coverageOnly: true).ConfigureAwait(false);
+    }
+
+    async Task<Dictionary<string, Quote>> FreshQuotesAsync(Cycle c, IEnumerable<string> symbols, bool watchAnomaly, CancellationToken ct)
+    {
+        var fresh = new Dictionary<string, Quote>(StringComparer.Ordinal);
+        foreach (var symbol in symbols)
+        {
+            Quote? quote = null; string? error = null;
+            try { quote = await c.Ex.GetQuoteAsync(symbol, ct).ConfigureAwait(false); }
+            catch (ExchangeException e) { error = e.Message; }
+            _hub.UpdateQuote(MarketKind.Crypto, symbol, quote, error);
+            var point = _hub.GetQuote(symbol);
+            if (point.Stale || point.Value is null) continue;
+            fresh[symbol] = point.Value;
+            if (watchAnomaly && IsValid(point.Value)) WatchAnomaly(c, symbol, point.Value);
+        }
+        return fresh;
+    }
+
+    async Task MeasureSkewAsync(Cycle c, CancellationToken ct)
+    {
+        var cfg = c.Cfg; var ex = c.Ex; var isPaper = c.IsPaper;
         try { _skewMs = await ex.GetServerTimeMsAsync(ct).ConfigureAwait(false) - c.Now.ToUnixTimeMilliseconds(); }
         catch (ExchangeException) { }
         c.SkewMs = _skewMs ?? 0;
@@ -121,30 +233,6 @@ public sealed class CryptoBot
             }
             else if (_repo.Kv.Get(skewKey) is not null) _repo.Kv.Delete(skewKey);
         }
-
-        // 3. quotes: the hub raises the single stale-data alert; stale or missing → no order and no eval marker
-        var positions = _repo.Positions.All(isPaper);
-        var symbols = cfg.Crypto.Watchlist.Concat(positions.Select(p => p.Symbol)).Distinct(StringComparer.Ordinal).ToList();
-        var fresh = new Dictionary<string, Quote>(StringComparer.Ordinal);
-        foreach (var symbol in symbols)
-        {
-            Quote? quote = null; string? error = null;
-            try { quote = await ex.GetQuoteAsync(symbol, ct).ConfigureAwait(false); }
-            catch (ExchangeException e) { error = e.Message; }
-            _hub.UpdateQuote(MarketKind.Crypto, symbol, quote, error);
-            var point = _hub.GetQuote(symbol);
-            if (point.Stale || point.Value is null) continue;
-            fresh[symbol] = point.Value;
-            if (IsValid(point.Value)) WatchAnomaly(c, symbol, point.Value);
-        }
-
-        // 4. equity, peak, day start, halt
-        await EquityAndHaltAsync(c, positions, fresh, ct).ConfigureAwait(false);
-
-        // 5. per fresh symbol, watchlist first
-        foreach (var symbol in symbols)
-            if (fresh.TryGetValue(symbol, out var quote))
-                await HandleSymbolAsync(c, symbol, quote, ct).ConfigureAwait(false);
     }
 
     // ---- step 3: anomaly guard ----
@@ -169,8 +257,17 @@ public sealed class CryptoBot
         var values = positions.ToDictionary(p => p.Symbol, p => p.Quantity * PriceOf(p, fresh), StringComparer.Ordinal);
         var positionsEur = values.Values.Sum();
         c.PositionValues = values;
+        // final review F1: assigned coins are capital handed over for protection; weight rules never see them, the halts count them
+        if (!c.IsPaper)
+            foreach (var p in positions)
+                if (AssignedQuantity(cfg, p) is > 0m and var a) c.Assigned[p.Symbol] = a;
+        c.StrategyValues = positions.ToDictionary(p => p.Symbol, p => (p.Quantity - c.AssignedQty(p.Symbol)) * PriceOf(p, fresh), StringComparer.Ordinal);
+        var haltBase = cfg.Crypto.BudgetEur + positions.Sum(p => c.AssignedQty(p.Symbol) * (p.ExitReference ?? PriceOf(p, fresh)));
         c.Cash = Cash(cfg, c.IsPaper);
         c.Equity = c.Cash + positionsEur;
+        // final review F9: what open buys will still spend is not available (the equity keeps it: it is still the account's cash)
+        c.Cash -= _repo.Orders.GetOpen(c.IsPaper).Where(o => o.Request.Side == OrderSide.Buy)
+            .Sum(o => Math.Max(0m, o.Request.Quantity - o.FilledQuantity) * o.Request.LimitPrice * (1 + BuyFeeReserve));
 
         var peakKey = $"bot.peak:{c.Acct}";
         var dayKey = $"bot.daystart:{c.Acct}:{RomeDate(c.Now):yyyy-MM-dd}";
@@ -182,7 +279,7 @@ public sealed class CryptoBot
 
         if (peak is null || c.Equity > peak) { _repo.Kv.Set(peakKey, Inv(c.Equity)); c.Peak = c.Equity; }
         if (dayStart is null) _repo.Kv.Set(dayKey, Inv(c.Equity));
-        var d = c.Rm.CheckHaltConditions(new RiskContext(cfg.Crypto.BudgetEur, c.Equity, c.Peak, c.DayStart, 0, 0m,
+        var d = c.Rm.CheckHaltConditions(new RiskContext(haltBase, c.Equity, c.Peak, c.DayStart, 0, 0m,
             new Quote("", 0m, 0m, 0m, c.Now), c.Now, c.SkewMs, _state.Halted, false));
         if (d.TriggerHalt && !_state.Halted)
         {
@@ -227,6 +324,7 @@ public sealed class CryptoBot
             return;
         }
         if (_repo.Kv.Get(badKey) is not null) _repo.Kv.Delete(badKey);
+        await RepriceExitsAsync(c, symbol, quote, ct).ConfigureAwait(false);
 
         var pos = _repo.Positions.Get(symbol, c.IsPaper);
         // during an anomaly pause a bad tick must not drag the trailing and emergency stops up (fix round 1, A6d)
@@ -234,6 +332,15 @@ public sealed class CryptoBot
         {
             pos = pos with { HighestPriceSinceEntry = quote.Last };
             _repo.Positions.Upsert(pos, c.IsPaper);
+        }
+        if (pos is { Quantity: > 0 } && await IsDustAsync(c, symbol, pos, quote, ct).ConfigureAwait(false))
+        {
+            // final review F16: what a full exit leaves behind (a fee paid in coins) can never be sold and would block new entries
+            _repo.Positions.Delete(symbol, c.IsPaper);
+            _repo.Kv.Delete($"crypto.review:{c.Acct}:{symbol}");
+            _journal.Write("decision", $"Residuo trascurabile di {BotText.Num(pos.Quantity)} {symbol} rimosso dalla posizione del bot (sotto il minimo dell'exchange)",
+                MarketKind.Crypto, symbol, new { quantity = pos.Quantity });
+            pos = null;
         }
         if (pos is { Quantity: > 0, AverageEntryPrice: > 0 }) ReviewAlert(c, pos, quote);
 
@@ -249,14 +356,19 @@ public sealed class CryptoBot
         }
         else if (_repo.Kv.Get(candlesKey) is not null) _repo.Kv.Delete(candlesKey);
 
-        if (pos is { StrategyId: "trend", InitialStopDistance: 0, Quantity: > 0 }) pos = GiveStop(c, symbol, pos, completed);
+        if (pos is { StrategyId: "trend", InitialStopDistance: 0, Quantity: > 0 }) pos = GiveStop(c, symbol, pos, completed, quote);
 
         // the daily decision runs once per completed candle (eval marker)
         Signal? daily = null;
         IStrategy? strategy = null;
         var markerKey = $"eval:{c.Acct}:{symbol}";
         DateOnly? evaluated = null;
-        if (completed.Count > 0)
+        // final review F15 (spec 17.3): a position belongs to the strategy that opened it; another strategy never trades it
+        var configured = c.Cfg.Crypto.Strategy.Kind.ToLowerInvariant();
+        var foreign = pos is { Quantity: > 0 } && !string.Equals(pos.StrategyId, configured, StringComparison.OrdinalIgnoreCase);
+        if (foreign)
+            JournalOncePerDay(c, symbol, "proprietario", "decision", $"{symbol}: posizione della strategia {pos!.StrategyId}, la strategia {configured} non la gestisce");
+        if (completed.Count > 0 && !c.ProtectiveOnly && !foreign)             // F14: no daily decision (and no marker) without the fills
         {
             var newest = DateOnly.FromDateTime(completed[^1].Time.UtcDateTime);
             var known = DateOnly.TryParseExact(_repo.Kv.Get(markerKey), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var marker);
@@ -266,7 +378,7 @@ public sealed class CryptoBot
                 try
                 {
                     strategy = c.StrategyFor(symbol);
-                    var portfolio = new PortfolioContext(c.Cfg.Crypto.BudgetEur, Math.Max(0m, c.Cash), c.PositionValues, c.Now);
+                    var portfolio = new PortfolioContext(c.Cfg.Crypto.BudgetEur, Math.Max(0m, c.Cash), c.StrategyValues, c.Now);
                     daily = strategy.Evaluate(new MarketSnapshot(InstrumentResolver.For(symbol), completed, quote, c.Now), pos, portfolio);
                     var loggedKey = $"eval.logged:{c.Acct}:{symbol}";                // a postponed decision is re-run, journaled once per candle
                     var candle = newest.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
@@ -286,6 +398,7 @@ public sealed class CryptoBot
         }
 
         var live = pos is { StrategyId: "trend", Quantity: > 0 } ? ExitRules.Evaluate(pos, quote, double.NaN, c.Trend, symbol) : null;
+        if (c.ProtectiveOnly && live is { Purpose: not OrderPurpose.StopExit }) live = null;
         var signal = daily is { Action: not SignalAction.None } ? daily : live;
         var postponed = signal is { Action: SignalAction.Buy or SignalAction.Sell }
             && await TryPlaceAsync(c, symbol, signal, pos, quote, strategy?.Id, ct).ConfigureAwait(false);
@@ -294,6 +407,20 @@ public sealed class CryptoBot
 
         // ruling P32; this cycle passed the Running gate, and replacing a stop is part of keeping it (fix round 1, A1)
         if (!c.IsPaper) await RefreshEmergencyStopAsync(c, symbol, quote, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Final review F16: a remainder of the bot's own sale (the symbol's latest fill is a sell) that the exchange would refuse to sell
+    /// (below the minimum, or nothing left after rounding), with no order open on the symbol. Seeded or assigned positions never count.
+    /// </summary>
+    async Task<bool> IsDustAsync(Cycle c, string symbol, PositionState pos, Quote quote, CancellationToken ct)
+    {
+        if (_repo.Orders.GetOpen(c.IsPaper).Any(o => o.Request.Symbol == symbol)) return false;
+        var lastFill = _repo.Fills.Since(CryptoAccount.FillsFrom(_repo.Kv, c.IsPaper), c.IsPaper, symbol).LastOrDefault();
+        if (lastFill is not { Side: OrderSide.Sell }) return false;
+        if (await RulesAsync(c, symbol, ct).ConfigureAwait(false) is not { } rules) return false;
+        var qty = rules.RoundAmount(pos.Quantity);
+        return qty == 0m || rules.Validate(qty, quote.Bid) is not null;
     }
 
     void ReviewAlert(Cycle c, PositionState pos, Quote quote)
@@ -307,32 +434,46 @@ public sealed class CryptoBot
     }
 
     // Ruling P31: refetched on the first cycle of each UTC day (crypto daily candles close at 00:00 UTC); stored for /api/hud and /api/estimates.
+    // Final review F4: a fetch becomes the day's set only when it holds UTC yesterday's candle; otherwise (an error, or an exchange
+    // that has not published it yet) the previous set and its fetch time stay, and the fetch is retried at most every 5 minutes.
+    // A candle counts as completed only if it had closed when its set was fetched, so a kept set never offers its in-progress candle.
     async Task<List<Candle>> CompletedCandlesAsync(Cycle c, string symbol, CancellationToken ct)
     {
         var key = $"{c.Ex.ExchangeId}|{symbol}";
-        if (!_daily.TryGetValue(key, out var cached) || cached.FetchedAt.UtcDateTime.Date < c.Now.UtcDateTime.Date)
+        var have = _daily.TryGetValue(key, out var cached);
+        var today = c.Now.UtcDateTime.Date;
+        if ((!have || cached.FetchedAt.UtcDateTime.Date < today) && !(_dailyRetryAt.TryGetValue(key, out var retryAt) && c.Now < retryAt))
         {
             try
             {
                 var candles = await c.Ex.GetDailyCandlesAsync(symbol, c.Now.AddDays(-400), ct).ConfigureAwait(false);
                 _repo.Candles.Upsert(c.Ex.ExchangeId, symbol, candles);
-                _daily[key] = cached = (c.Now, candles.ToList());
+                if (candles.Any(k => k.Time.UtcDateTime.Date == today.AddDays(-1)))
+                {
+                    _daily[key] = cached = (c.Now, candles.ToList());
+                    have = true;
+                    _dailyRetryAt.Remove(key);
+                }
+                else _dailyRetryAt[key] = c.Now + DailyRetryEvery;
             }
-            catch (ExchangeException) when (_daily.ContainsKey(key)) { }      // keep yesterday's set; retried next cycle
-            catch (ExchangeException) { return []; }
+            catch (ExchangeException) { _dailyRetryAt[key] = c.Now + DailyRetryEvery; }
         }
+        if (!have) return [];
         // completed and sane only: Indicators are NaN-sticky
-        return cached.Candles.Where(k => k.Time.AddDays(1) <= c.Now && k.Open > 0 && k.High > 0 && k.Low > 0 && k.Close > 0).OrderBy(k => k.Time).ToList();
+        return cached.Candles.Where(k => k.Time.AddDays(1) <= cached.FetchedAt && k.Time.AddDays(1) <= c.Now && k.Open > 0 && k.High > 0 && k.Low > 0 && k.Close > 0)
+            .OrderBy(k => k.Time).ToList();
     }
 
     // Ruling P30: an assigned "trend" holding gets a k × ATR stop; with too little history it keeps 0 (no stop, no emergency stop).
-    PositionState GiveStop(Cycle c, string symbol, PositionState pos, List<Candle> completed)
+    // Final review F1: a position without an exit reference is anchored at the current price (the hand-over price), in the same write.
+    PositionState GiveStop(Cycle c, string symbol, PositionState pos, List<Candle> completed, Quote quote)
     {
         double[] atr = completed.Count > 0 ? Ind.Atr(completed, c.Trend.AtrPeriod) : [];
         var last = atr.Length > 0 ? atr[^1] : double.NaN;
         if (double.IsFinite(last) && last > 0)
         {
             pos = pos with { InitialStopDistance = ExitRules.InitialStopDistance(last, c.Trend.AtrStopMultiplier) };
+            if (pos.ExitReference is null) pos = pos with { ExitReference = quote.Last, HighestPriceSinceEntry = quote.Last };
             _repo.Positions.Upsert(pos, c.IsPaper);
             return pos;
         }
@@ -365,12 +506,25 @@ public sealed class CryptoBot
         if (side == OrderSide.Buy)
         {
             if (signal.BuyAmountEur <= 0) return false;
-            qty = rules.RoundAmount(Math.Min(signal.BuyAmountEur, maxOrder) / price);
+            var wanted = Math.Min(signal.BuyAmountEur, maxOrder);
+            var amount = Math.Min(wanted, Math.Max(0m, c.Cash) / (1 + BuyFeeReserve));       // final review F9: never beyond the cash left
+            qty = rules.RoundAmount(amount / price);
+            if (amount < wanted && rules.Validate(qty, price) is not null)
+            {
+                JournalOncePerDay(c, symbol, "liquidita", "decision", $"Ordine {purpose} su {symbol} non inviato: liquidità disponibile insufficiente (ordini di acquisto già aperti o appena inviati)");
+                return false;
+            }
         }
         else
         {
             if (pos is not { Quantity: > 0 }) return false;
             var raw = Math.Min(pos.Quantity * signal.SellFraction, pos.Quantity - OpenSellQuantity(c, symbol));
+            if (purpose == OrderPurpose.Rebalance)                            // final review F1: a weight sell never sells assigned coins
+            {
+                var free = pos.Quantity - c.AssignedQty(symbol);
+                if (free <= 0) return false;
+                raw = Math.Min(raw, free);
+            }
             if (raw <= 0) return false;                                       // already on its way out
             if (!protective && raw > maxOrder / price)
             {
@@ -385,8 +539,9 @@ public sealed class CryptoBot
         if (open.Any(o => o.Request.Symbol == symbol && o.Request.Purpose == purpose)) return false;
         var day = RomeDate(c.Now);
         var first = purpose == OrderPurpose.TakeProfit ? (pos?.TakeProfitStepsDone ?? 0) * 5 : 0;
+        var last = purpose == OrderPurpose.StopExit ? first + MaxStopExitIds - 1 : first + 4;   // final review F10: re-priced stop exits
         string? id = null;
-        for (var k = first; k <= first + 4 && id is null; k++)
+        for (var k = first; k <= last && id is null; k++)
         {
             var candidate = ClientOrderIds.For(c.Ex.ExchangeId, symbol, purpose, day, k);
             var rec = _repo.Orders.GetByClientId(candidate);
@@ -432,7 +587,8 @@ public sealed class CryptoBot
         var valueAfter = side == OrderSide.Buy ? valueNow + qty * price : Math.Max(0m, valueNow - qty * quote.Last);
         var decision = c.Rm.Check(request, new RiskContext(c.Cfg.Crypto.BudgetEur, c.Equity, c.Peak, c.DayStart,
             _repo.Orders.CountCreatedSince(RomeMidnightUtc(day), c.IsPaper, nonProtectiveOnly: true), valueAfter, quote, c.Now, c.SkewMs,
-            _state.Halted, _state.AnomalyPauseUntil > c.Now));
+            _state.Halted, _state.AnomalyPauseUntil > c.Now,
+            SymbolAnomalous: _prices.TryGetValue(symbol, out var window) && c.Rm.IsAnomalous(window, c.Now)));   // final review F7: this symbol only
         if (!decision.Allowed)
         {
             var message = $"Ordine rifiutato dal gestore del rischio: {decision.Reason}";
@@ -448,8 +604,48 @@ public sealed class CryptoBot
             return Postpone(c, symbol, "annullamento-stop", $"Ordine {purpose} su {symbol} rinviato: annullamento dello stop di emergenza non confermato");
         if (side == OrderSide.Buy)
             _repo.Kv.SetJson($"order.meta:{id}", new OrderMeta(strategyId ?? "manual", signal.StopPrice is { } stop ? Math.Max(0m, quote.Last - stop) : 0m));
-        await PlaceAsync(c, request, stopLimit: false, journalRejection: true, ct).ConfigureAwait(false);
+        var ack = await PlaceAsync(c, request, stopLimit: false, journalRejection: true, ct).ConfigureAwait(false);
+        if (side == OrderSide.Buy && ack.State != OrderState.Rejected) c.Cash -= qty * price * (1 + BuyFeeReserve);   // final review F9
+        // final review F5: the below-SMA half sale is used up for its episode once it is on its way
+        if (ack.State != OrderState.Rejected && signal.Reason == TrendAtrStrategy.BelowSmaReason && signal.EpisodeStart is { } episode
+            && _repo.Positions.Get(symbol, c.IsPaper) is { } held)
+            _repo.Positions.Upsert(held with { BelowSmaSoldOn = episode }, c.IsPaper);
         return false;
+    }
+
+    /// <summary>
+    /// Final review F10, before the decisions. An open StopExit that is no longer marketable (limit above the bid) or survived a cycle
+    /// is cancelled and re-placed at the current marketable limit: the exit stays committed even if the price bounced. Open
+    /// TakeProfit and Rebalance sells that are no longer marketable are cancelled (the live rules or the next daily decision re-fire
+    /// them); the emergency-stop refresh later in the cycle re-covers what they held.
+    /// </summary>
+    async Task RepriceExitsAsync(Cycle c, string symbol, Quote quote, CancellationToken ct)
+    {
+        var sells = _repo.Orders.GetOpen(c.IsPaper).Where(o => o.Request.Symbol == symbol && o.Request.Side == OrderSide.Sell
+            && o.State is OrderState.Open or OrderState.PartiallyFilled).ToList();
+        foreach (var o in sells.Where(o => o.Request.Purpose is OrderPurpose.TakeProfit or OrderPurpose.Rebalance && quote.Bid < o.Request.LimitPrice))
+        {
+            if ((await CancelAsync(c.Ex, o, ct).ConfigureAwait(false))?.State != OrderState.Cancelled) continue;
+            _journal.Write("decision", $"Ordine {o.Request.Purpose} {o.Request.ClientOrderId} su {symbol} annullato: non più eseguibile (denaro {BotText.Num(quote.Bid)} sotto il limite {BotText.Num(o.Request.LimitPrice)})",
+                MarketKind.Crypto, symbol, new { clientOrderId = o.Request.ClientOrderId, purpose = o.Request.Purpose });
+            // an unfilled below-SMA half sale is not used up: the next daily decision may place it again
+            if (o.Request.Reason.StartsWith(TrendAtrStrategy.BelowSmaReason, StringComparison.Ordinal) && o.FilledQuantity == 0m
+                && _repo.Positions.Get(symbol, c.IsPaper) is { BelowSmaSoldOn: not null } held)
+                _repo.Positions.Upsert(held with { BelowSmaSoldOn = null }, c.IsPaper);
+        }
+        foreach (var o in sells.Where(o => o.Request.Purpose == OrderPurpose.StopExit && (o.Request.LimitPrice > quote.Bid || o.CreatedAt < c.Now)))
+        {
+            if (_repo.Positions.Get(symbol, c.IsPaper) is not { Quantity: > 0 } pos) continue;
+            // the replacement must be allowed before the old exit goes (stale data, clock, an anomalous wick)
+            var probe = new OrderRequest(o.Request.ClientOrderId, symbol, OrderSide.Sell, o.Request.Quantity, c.Rm.MarketableLimitPrice(OrderSide.Sell, quote), OrderPurpose.StopExit, o.Request.Reason);
+            var check = c.Rm.Check(probe, new RiskContext(c.Cfg.Crypto.BudgetEur, c.Equity, c.Peak, c.DayStart, 0, 0m, quote, c.Now, c.SkewMs, _state.Halted, false,
+                SymbolAnomalous: _prices.TryGetValue(symbol, out var window) && c.Rm.IsAnomalous(window, c.Now)));
+            if (!check.Allowed) { Postpone(c, symbol, "riprezzo-" + (DataCategory(check.Reason) ?? "rischio"), $"Uscita su {symbol} non riprezzata: {check.Reason}; resta l'ordine aperto"); continue; }
+            if ((await CancelAsync(c.Ex, o, ct).ConfigureAwait(false))?.State != OrderState.Cancelled) continue;
+            _journal.Write("decision", $"Uscita {o.Request.ClientOrderId} su {symbol} non eseguita a {BotText.Num(o.Request.LimitPrice)}: riprezzata al denaro attuale",
+                MarketKind.Crypto, symbol, new { clientOrderId = o.Request.ClientOrderId, bid = quote.Bid });
+            await TryPlaceAsync(c, symbol, new Signal(SignalAction.Sell, symbol, 1m, 0m, OrderPurpose.StopExit, o.Request.Reason), pos, quote, null, ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>A refusal for this client id, journaled once per (id, message).</summary>
@@ -476,12 +672,18 @@ public sealed class CryptoBot
         _journal.Write(kind, message, MarketKind.Crypto, symbol, new { category });
     }
 
-    /// <summary>Risk reasons that are about the data, not the order: their text carries measured numbers, so they dedupe by category.</summary>
+    /// <summary>
+    /// Risk reasons that are about the data or the moment, not the order: the signal is postponed (no eval marker) and they dedupe by
+    /// category. Final review F5/F7: an anomaly pause, a wide spread and anomalous prices on the symbol postpone too.
+    /// </summary>
     static string? DataCategory(string? reason) =>
         reason is null ? null
         : reason.StartsWith("orologio", StringComparison.Ordinal) ? "orologio"
         : reason.StartsWith("dati vecchi", StringComparison.Ordinal) ? "dati-vecchi"
         : reason.StartsWith("quotazione non valida", StringComparison.Ordinal) ? "quotazione-non-valida"
+        : reason.StartsWith("pausa per prezzi anomali", StringComparison.Ordinal) ? "pausa-anomalia"
+        : reason.StartsWith("spread troppo ampio", StringComparison.Ordinal) ? "spread"
+        : reason.StartsWith("prezzi anomali su questo simbolo", StringComparison.Ordinal) ? "prezzi-anomali"
         : null;
 
     /// <summary>Stores the order as Pending before sending it, then the ack (FilledQuantity comes from fills only, ruling P35).</summary>
@@ -502,13 +704,26 @@ public sealed class CryptoBot
         _journal.Write("order", $"Ordine {BotText.Side(req.Side)} {BotText.Num(req.Quantity)} {req.Symbol} a {BotText.Num(req.LimitPrice)} € ({req.Purpose}): {req.Reason}",
             MarketKind.Crypto, req.Symbol, new { clientOrderId = req.ClientOrderId, isPaper = c.IsPaper, stopPrice = req.StopPrice, state = ack.State });
         if (ack.State == OrderState.Rejected && journalRejection)
-            _journal.Write("decision", $"Ordine {req.Purpose} su {req.Symbol} rifiutato dall'exchange: {ack.Error}", MarketKind.Crypto, req.Symbol, new { clientOrderId = req.ClientOrderId });
+        {
+            var text = $"Ordine {req.Purpose} su {req.Symbol} rifiutato dall'exchange: {ack.Error}";
+            if (req.Purpose != OrderPurpose.StopExit) _journal.Write("decision", text, MarketKind.Crypto, req.Symbol, new { clientOrderId = req.ClientOrderId });
+            else                                                                 // final review F13: a protective exit that failed is pushed
+            {
+                var key = $"alert.stopexit:{c.Acct}:{req.Symbol}:{RomeDate(c.Now):yyyy-MM-dd}";
+                if (_repo.Kv.Get(key) != (ack.Error ?? ""))
+                {
+                    _repo.Kv.Set(key, ack.Error ?? "");
+                    _journal.Write("alert", text, MarketKind.Crypto, req.Symbol, new { clientOrderId = req.ClientOrderId });
+                }
+            }
+        }
         return ack;
     }
 
     // ---- emergency stop (REALE, spec 17.4, ruling P32) ----
 
-    async Task RefreshEmergencyStopAsync(Cycle c, string symbol, Quote quote, CancellationToken ct)
+    /// <param name="coverageOnly">Final review F11 (stopped): only when the open stops hold less than the free coins; the existing stop price is kept (no ratchet).</param>
+    async Task RefreshEmergencyStopAsync(Cycle c, string symbol, Quote quote, CancellationToken ct, bool coverageOnly = false)
     {
         var pos = _repo.Positions.Get(symbol, isPaper: false);
         if (pos is not { Quantity: > 0, InitialStopDistance: > 0 }) return;
@@ -526,13 +741,23 @@ public sealed class CryptoBot
         if (existing.Any(o => o.State == OrderState.Pending)) return;          // wait for the reconciler to resolve it
         var qty = rules.RoundAmount(pos.Quantity - OpenSellQuantity(c, symbol));
         var stop = rules.RoundPrice(ExitRules.EmergencyStopPrice(pos, c.Trend), OrderSide.Sell);
+        if (coverageOnly)
+        {
+            if (existing.Sum(o => o.Request.Quantity - o.FilledQuantity) >= qty) return;                    // covered
+            if (existing.Select(o => o.Request.StopPrice).FirstOrDefault(s => s is > 0) is { } kept) stop = kept;
+        }
         var limit = rules.RoundPrice(stop * (1 - c.Cfg.Risk.MaxLimitOffset), OrderSide.Sell);
         var belowMinimum = rules.Validate(qty, limit) is not null;
         if (stop <= 0 || limit <= 0 || belowMinimum)
         {
+            if (coverageOnly)                                                   // stopped: what is on the exchange stays
+            {
+                if (belowMinimum && qty > 0) JournalOncePerDay(c, symbol, "es-minimo", "alert", $"Stop di emergenza su {symbol} non piazzabile: quantità sotto il minimo dell'exchange");
+                return;
+            }
             foreach (var o in existing) await CancelAsync(c.Ex, o, ct).ConfigureAwait(false);
-            if (belowMinimum && qty > 0)                                       // fix round 1 (A6b); qty 0 = the position is already being sold
-                JournalOncePerDay(c, symbol, "es-minimo", "decision", "Stop di emergenza non piazzabile: quantità sotto il minimo dell'exchange");
+            if (belowMinimum && qty > 0)                                       // fix round 1 (A6b); qty 0 = the position is already being sold; F13: an alert
+                JournalOncePerDay(c, symbol, "es-minimo", "alert", $"Stop di emergenza su {symbol} non piazzabile: quantità sotto il minimo dell'exchange");
             return;
         }
         if (existing.Count == 1 && existing[0].Request.Quantity - existing[0].FilledQuantity == qty
@@ -553,7 +778,8 @@ public sealed class CryptoBot
         var decision = c.Rm.Check(request, new RiskContext(c.Cfg.Crypto.BudgetEur, c.Equity, c.Peak, c.DayStart, 0, 0m, quote, c.Now, c.SkewMs, _state.Halted, false));
         if (!decision.Allowed)
         {
-            JournalOncePerDay(c, symbol, "es-" + (DataCategory(decision.Reason) ?? decision.Reason), "decision", existing.Count > 0
+            // final review F13: a refusal that leaves the position without any stop is an alert
+            JournalOncePerDay(c, symbol, "es-" + (DataCategory(decision.Reason) ?? decision.Reason), existing.Count > 0 ? "decision" : "alert", existing.Count > 0
                 ? $"Stop di emergenza su {symbol} non aggiornato: {decision.Reason}; resta quello già sull'exchange"
                 : $"Stop di emergenza su {symbol} non piazzato: {decision.Reason}");
             return;
@@ -569,6 +795,9 @@ public sealed class CryptoBot
         if (_repo.Kv.Get(errorKey) == (ack.Error ?? "")) return;
         _repo.Kv.Set(errorKey, ack.Error ?? "");
         _journal.Write("decision", $"Stop di emergenza su {symbol} rifiutato dall'exchange: {ack.Error}", MarketKind.Crypto, symbol, new { clientOrderId = id });
+        // final review F13: pushed to Telegram and the HUD (anti-goal 4: no silent failure)
+        _journal.Write("alert", $"Stop di emergenza su {symbol} non piazzato: rifiutato dall'exchange ({ack.Error}). La posizione non ha uno stop sull'exchange.",
+            MarketKind.Crypto, symbol, new { clientOrderId = id });
     }
 
     async Task<bool> CancelEmergencyStopsAsync(Cycle c, string symbol, CancellationToken ct)
@@ -597,13 +826,31 @@ public sealed class CryptoBot
         finally { _gate.Release(); }
     }
 
+    /// <summary>Final review F12: set by <see cref="RemoveEmergencyStopsAsync"/>; the stopped coverage pass places nothing until the next <see cref="Start"/>.</summary>
+    public const string EmergencyStopsRemovedKey = "es.removed";
+
+    /// <summary>
+    /// Final review F12: cancels the REAL emergency stops whatever the mode (after "Torna alla SIMULAZIONE" they are still on the exchange)
+    /// and records it, so a stopped cycle does not place them again. The endpoint refuses while running in REALE.
+    /// </summary>
     public async Task<int> RemoveEmergencyStopsAsync(CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var (n, _) = await CancelOpenAsync(_exchangeFor(_state.Mode), _state.IsPaper, o => o.Request.Purpose == OrderPurpose.EmergencyStop, ct).ConfigureAwait(false);
-            _journal.Write("stop", $"Stop di emergenza rimossi: annullati {n} ordini", MarketKind.Crypto, null, new { cancelled = n });
+            _repo.Kv.Set(EmergencyStopsRemovedKey, _clock.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            static bool Es(OrderRecord o) => o.Request.Purpose == OrderPurpose.EmergencyStop;
+            var (n, unconfirmed) = _repo.Orders.GetOpen(false).Any(Es)
+                ? await CancelOpenAsync(_exchangeFor(BotMode.Live), false, Es, ct).ConfigureAwait(false)
+                : (0, 0);
+            if (_repo.Orders.GetOpen(true).Any(Es))                              // SIMULAZIONE places none (P32); a leftover row goes too
+            {
+                var (pn, pu) = await CancelOpenAsync(_exchangeFor(BotMode.Paper), true, Es, ct).ConfigureAwait(false);
+                n += pn; unconfirmed += pu;
+            }
+            var tail = unconfirmed > 0 ? $"; annullamenti non confermati: {unconfirmed}" : "";
+            _journal.Write("stop", $"Stop di emergenza REALI rimossi: annullati {n} ordini{tail}. Non vengono ripiazzati finché il bot resta fermo.", MarketKind.Crypto, null,
+                new { cancelled = n, unconfirmed });
             return n;
         }
         finally { _gate.Release(); }
@@ -633,6 +880,7 @@ public sealed class CryptoBot
 
     public void Start(string source)
     {
+        _repo.Kv.Delete(EmergencyStopsRemovedKey);                             // final review F12: a start re-arms the emergency stops
         _state.Running = true;
         _state.Save(_repo);
         _journal.Write("manual", $"Bot avviato da {source}", MarketKind.Crypto, null, new { source });
@@ -730,6 +978,10 @@ public sealed class CryptoBot
         foreach (var f in _repo.Fills.Since(CryptoAccount.FillsFrom(_repo.Kv, isPaper), isPaper)) cash += CryptoAccount.CashDelta(f);
         return cash;
     }
+
+    /// <summary>Final review F1: min(position, Σ assigned holdings of the symbol's asset).</summary>
+    static decimal AssignedQuantity(AppConfig cfg, PositionState p) => Math.Min(p.Quantity,
+        cfg.Crypto.AssignedHoldings.Where(h => string.Equals(h.Asset, CryptoAccount.BaseOf(p.Symbol), StringComparison.OrdinalIgnoreCase)).Sum(h => h.Quantity));
 
     decimal PriceOf(PositionState p, IReadOnlyDictionary<string, Quote> fresh)
     {

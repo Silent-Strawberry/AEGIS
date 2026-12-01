@@ -1,5 +1,7 @@
+using BotMercati.Core.Calendar;
 using BotMercati.Core.Model;
 using BotMercati.Core.Strategies;
+using BotMercati.Core.Text;
 using BotMercati.Core.Time;
 using BotMercati.Engine.Bot;
 using BotMercati.Engine.Config;
@@ -15,6 +17,8 @@ internal static class EndpointsCrypto
 {
     const string CapabilitiesKey = "crypto.capabilities";
     const string ZeroCostWarning = "Costo zero = tasse sull'intero incasso";
+    /// <summary>Final review F15 (also used by the stock settings).</summary>
+    internal const string OwnerWarning = "Le posizioni esistenti restano della strategia precedente: escono solo con le sue regole o a mano";
     const string ChangedDuringTest = "Le impostazioni dell'exchange sono cambiate durante il test: ripeti il test.";
 
     public static void MapCryptoEndpoints(this RouteGroupBuilder api)
@@ -213,7 +217,7 @@ internal static class EndpointsCrypto
 
     // ---- rules ----
 
-    static async Task<IResult> PutSettings(HttpContext ctx, ConfigStore store, Repositories repo, Journal journal, CryptoBot crypto)
+    static async Task<IResult> PutSettings(HttpContext ctx, ConfigStore store, Repositories repo, Journal journal, CryptoBot crypto, MarketDataHub hub, IClock clock)
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<CryptoSettingsRequest>(ctx);
         if (err is not null) return err;
@@ -275,12 +279,35 @@ internal static class EndpointsCrypto
                 foreach (var c in changes) Apply(repo, c);
                 journal.Write("config", "Regole crypto aggiornate", MarketKind.Crypto, null,
                     new { budgetEur = req.BudgetEur, watchlist, strategy = req.Strategy.Kind, assignedHoldings = holdings.Count });
+
+                // final review F8: a budget change and an assigned-holding change are a deposit or a withdrawal, not a trading result
+                var budgetDelta = req.BudgetEur - before.BudgetEur;
+                var holdingsDelta = changes.Sum(c => c.Delta * HandOverPrice(hub, c.Symbol, before.AssignedHoldings, holdings));
+                var day = MarketCalendar.LocalDate(Venue.Crypto, clock.UtcNow);
+                var paper = HaltReferences.Shift(repo.Kv, "paper", day, budgetDelta);
+                var live = HaltReferences.Shift(repo.Kv, "live", day, budgetDelta + holdingsDelta);
+                if (paper || live)
+                    journal.Write("config", $"Riferimenti dei limiti di perdita spostati come un versamento o un prelievo: SIMULAZIONE {ItalianNumber.FormatEur(paper ? budgetDelta : 0m)}, REALE {ItalianNumber.FormatEur(live ? budgetDelta + holdingsDelta : 0m)}",
+                        MarketKind.Crypto, null, new { budgetDeltaEur = budgetDelta, holdingsDeltaEur = holdingsDelta });
                 return null;
             }
         }, CancellationToken.None);
         if (refused is not null) return refused;
-        IReadOnlyList<string> warnings = holdings.Any(h => h.UnitCostEur == 0m) ? [ZeroCostWarning] : [];
+        var warnings = new List<string>();
+        if (holdings.Any(h => h.UnitCostEur == 0m)) warnings.Add(ZeroCostWarning);
+        // final review F15: positions keep the strategy that opened them
+        if (repo.Positions.All(true).Concat(repo.Positions.All(false)).Any(p => p.Quantity > 0 && !string.Equals(p.StrategyId, strategy.Id, StringComparison.OrdinalIgnoreCase)))
+            warnings.Add(OwnerWarning);
         return Results.Ok(Settings(store.Current.Crypto, warnings));
+    }
+
+    /// <summary>Final review F8: the hub's last fresh price of the symbol, else the holding's unit cost.</summary>
+    static decimal HandOverPrice(MarketDataHub hub, string symbol, IReadOnlyList<AssignedHolding> before, IReadOnlyList<AssignedHolding> after)
+    {
+        var p = hub.GetQuote(symbol);
+        if (!p.Stale && p.Value is { Last: > 0 } q) return q.Last;
+        var asset = CryptoAccount.BaseOf(symbol);
+        return after.Concat(before).FirstOrDefault(h => string.Equals(h.Asset, asset, StringComparison.OrdinalIgnoreCase))?.UnitCostEur ?? 0m;
     }
 
     /// <summary>One live position change: <c>After</c> null with a negative delta = delete (when <c>Before</c> exists).</summary>
@@ -346,8 +373,11 @@ internal static class EndpointsCrypto
             // ruling P45: no phantom stop for positions without one
             var hasStop = p.StrategyId == "trend" && p.InitialStopDistance > 0;
             var openStop = emergency.FirstOrDefault(o => o.Request.Symbol == p.Symbol)?.Request.StopPrice;
+            // final review F13: in REALE the price is the open order's only; SIMULAZIONE shows the computed level and places none (P32)
+            decimal? esPrice = openStop ?? (hasStop && isPaper ? ExitRules.EmergencyStopPrice(p, trend) : null);
+            bool? placed = isPaper || !(hasStop || openStop is not null) ? null : openStop is not null;
             return new PositionDto(p.Symbol, p.Quantity, p.AverageEntryPrice, last, last * p.Quantity, last is { } l ? (l - p.AverageEntryPrice) * p.Quantity : null,
-                hasStop ? ExitRules.StopPrice(p) : null, openStop ?? (hasStop ? ExitRules.EmergencyStopPrice(p, trend) : null), p.StrategyId, isPaper);
+                hasStop ? ExitRules.StopPrice(p) : null, esPrice, p.StrategyId, isPaper, placed);
         }).ToList();
         return Results.Ok(list);
     }

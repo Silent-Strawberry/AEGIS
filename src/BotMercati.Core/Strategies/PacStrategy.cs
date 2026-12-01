@@ -23,7 +23,9 @@ public sealed class PacStrategy : IStrategy
     {
         var sym = snapshot.Instrument.Symbol;
         var last = _lastBuyTime(sym);
-        var due = last is null || snapshot.Now - last.Value >= TimeSpan.FromDays(_p.EveryDays);
+        // final review F6: calendar UTC dates; the fill always lands a few seconds after the evaluation that placed it
+        var due = last is null
+            || DateOnly.FromDateTime(snapshot.Now.UtcDateTime).DayNumber - DateOnly.FromDateTime(last.Value.UtcDateTime).DayNumber >= _p.EveryDays;
         if (!due) return new Signal(SignalAction.None, sym, 0m, 0m, OrderPurpose.Pac, "PAC non ancora dovuto");
         if (portfolio.CashEur < _p.AmountEur)
             return new Signal(SignalAction.None, sym, 0m, 0m, OrderPurpose.Pac, "liquidità insufficiente per il PAC");

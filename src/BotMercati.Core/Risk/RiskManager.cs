@@ -19,6 +19,8 @@ public sealed class RiskManager(RiskLimits limits)
         var q = ctx.Quote;
         // quotazione non valida: blocca ogni ordine, anche protettivo (un limite di vendita ~0 equivale a un market sell)
         if (q.Bid <= 0 || q.Ask <= 0 || q.Ask < q.Bid || q.Last <= 0) return Refuse("quotazione non valida");
+        // final review F7: no stop exit at the bottom of a wick; the resting emergency stop is never held back
+        if (ctx.SymbolAnomalous && order.Purpose == OrderPurpose.StopExit) return Refuse("prezzi anomali su questo simbolo: uscita rinviata");
         if (IsProtective(order.Purpose)) return Ok;
         if (ctx.Halted) return Refuse("bot bloccato: consentite solo uscite protettive");
         if (ctx.AnomalyPause) return Refuse("pausa per prezzi anomali");

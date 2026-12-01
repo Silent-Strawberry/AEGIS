@@ -40,9 +40,9 @@ internal static class EndpointsStocks
         api.MapGet("/stocks/calendar", (IClock clock) => Results.Ok(Calendar(clock.UtcNow)));
     }
 
-    static StockSettingsDto Settings(StockSettings s) => new(s.BudgetEur, s.Watchlist, s.Strategy, s.Regime, s.TaxCategories);
+    static StockSettingsDto Settings(StockSettings s, IReadOnlyList<string>? warnings = null) => new(s.BudgetEur, s.Watchlist, s.Strategy, s.Regime, s.TaxCategories, warnings);
 
-    static async Task<IResult> PutSettings(HttpContext ctx, ConfigStore store, Journal journal)
+    static async Task<IResult> PutSettings(HttpContext ctx, ConfigStore store, Journal journal, Repositories repo)
     {
         var (req, err) = await ApiHelpers.ReadRequiredAsync<StockSettingsRequest>(ctx);
         if (err is not null) return err;
@@ -93,7 +93,10 @@ internal static class EndpointsStocks
             journal.Write("config", "Regole azioni aggiornate", MarketKind.Stock, null,
                 new { budgetEur = req.BudgetEur, watchlist, strategy = req.Strategy.Kind, regime = cfg.Stocks.Regime });
         }
-        return Results.Ok(Settings(store.Current.Stocks));
+        // final review F15: managed positions keep the strategy that opened them
+        IReadOnlyList<string> warnings = repo.StockPositions.All().Any(p => p.ManagedByBot && !string.Equals(p.StrategyId, req.Strategy.Kind, StringComparison.OrdinalIgnoreCase))
+            ? [EndpointsCrypto.OwnerWarning] : [];
+        return Results.Ok(Settings(store.Current.Stocks, warnings));
     }
 
     static async Task<IResult> AddHolding(HttpContext ctx, StockAdvisor stocks, ApiViews views, IClock clock)

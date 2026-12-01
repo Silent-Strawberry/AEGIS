@@ -71,6 +71,13 @@ public class RiskManagerTests
         Assert.Contains("anomal", Rm.Check(Order(OrderPurpose.Entry, OrderSide.Buy), Ctx() with { AnomalyPause = true }).Reason);
         Assert.True(Rm.Check(Order(OrderPurpose.EmergencyStop, OrderSide.Sell), Ctx() with { AnomalyPause = true }).Allowed);
     }
+    [Fact] public void SymbolAnomalous_PostponesStopExit_NeverTheEmergencyStop()                       // final review F7
+    {
+        var d = Rm.Check(Order(OrderPurpose.StopExit, OrderSide.Sell), Ctx() with { SymbolAnomalous = true });
+        Assert.Equal((false, "prezzi anomali su questo simbolo: uscita rinviata"), (d.Allowed, d.Reason));
+        Assert.True(Rm.Check(Order(OrderPurpose.EmergencyStop, OrderSide.Sell), Ctx() with { SymbolAnomalous = true }).Allowed);
+        Assert.True(Rm.Check(Order(OrderPurpose.StopExit, OrderSide.Sell), Ctx() with { AnomalyPause = true }).Allowed);   // the global pause is not used
+    }
     [Fact] public void DailyLoss_TriggersHalt()
     {
         var d = Rm.CheckHaltConditions(Ctx() with { EquityEur = 9_700m });

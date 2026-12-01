@@ -37,17 +37,19 @@ public sealed class ExchangeProvider
     string? _paperId;
 
     /// <param name="logs">Optional: the ccxt adapters log their warnings through it (the engine's logger scrubs secrets).</param>
-    public ExchangeProvider(Func<AppConfig> config, SecretStore secrets, Repositories repo, IClock clock, ILoggerFactory? logs = null)
-        : this(config, secrets, repo, clock, null, null, logs) { }
+    /// <param name="journal">Optional (final review F14): the REALE adapter journals the markets and trades it has to skip.</param>
+    public ExchangeProvider(Func<AppConfig> config, SecretStore secrets, Repositories repo, IClock clock, ILoggerFactory? logs = null, Journal? journal = null)
+        : this(config, secrets, repo, clock, null, null, logs, journal) { }
 
     /// <summary>Test seam: factories for the keyless public adapters and the keyed REALE adapter.</summary>
     internal ExchangeProvider(Func<AppConfig> config, SecretStore secrets, Repositories repo, IClock clock,
-        Func<string, ICryptoExchange>? publicFactory, Func<string, ExchangeCredentials, ICryptoExchange>? liveFactory, ILoggerFactory? logs = null)
+        Func<string, ICryptoExchange>? publicFactory, Func<string, ExchangeCredentials, ICryptoExchange>? liveFactory, ILoggerFactory? logs = null, Journal? journal = null)
     {
         _config = config; _secrets = secrets; _repo = repo; _clock = clock;
         var log = logs?.CreateLogger<CcxtExchangeAdapter>();
+        Action<string, string?>? alert = journal is null ? null : (message, symbol) => journal.Write("alert", message, Core.Model.MarketKind.Crypto, symbol);
         _publicFactory = publicFactory ?? (id => new CcxtExchangeAdapter(id, null, null, clock, log));
-        _liveFactory = liveFactory ?? ((id, creds) => new CcxtExchangeAdapter(id, creds, repo.Orders, clock, log));
+        _liveFactory = liveFactory ?? ((id, creds) => new CcxtExchangeAdapter(id, creds, repo.Orders, clock, log, alert));
     }
 
     /// <summary>REALE throws <see cref="ExchangeException"/> "Chiavi API non impostate" without stored keys (fix round 1, R12).</summary>
@@ -122,7 +124,7 @@ public static class ServiceSetup
         services.AddSingleton(sp => BotState.Load(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
         services.AddSingleton(sp => new Journal(sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>()));
         services.AddSingleton(sp => new ExchangeProvider(sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<SecretStore>(),
-            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetService<ILoggerFactory>()));
+            sp.GetRequiredService<Repositories>(), sp.GetRequiredService<IClock>(), sp.GetService<ILoggerFactory>(), sp.GetRequiredService<Journal>()));
         services.AddSingleton<Func<BotMode, ICryptoExchange>>(sp => sp.GetRequiredService<ExchangeProvider>().For);
         services.AddSingleton(sp => new Reconciler(sp.GetRequiredService<Func<BotMode, ICryptoExchange>>(), sp.GetRequiredService<Repositories>(),
             sp.GetRequiredService<Journal>(), sp.GetRequiredService<BotState>(), sp.GetRequiredService<Func<AppConfig>>(), sp.GetRequiredService<IClock>()));

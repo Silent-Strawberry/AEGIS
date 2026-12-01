@@ -22,6 +22,7 @@ public sealed class FakeExchange : ICryptoExchange
     readonly List<string> _orderIds = new();                       // placement order
     readonly List<Fill> _fills = new();
     readonly Dictionary<string, Queue<Exception>> _failNext = new();
+    int _tradeSeq;                                                  // final review F3: every fill gets a trade id
 
     public FakeExchange(IClock clock, string exchangeId = "fake", bool isPaper = false)
     {
@@ -84,7 +85,7 @@ public sealed class FakeExchange : ICryptoExchange
             var quoteAsset = r.Symbol[(slash + 1)..];
             if (r.Side == OrderSide.Buy) { Add(quoteAsset, -(qty * px + fee)); Add(baseAsset, qty); }
             else { Add(baseAsset, -qty); Add(quoteAsset, qty * px - fee); }
-            _fills.Add(new Fill(clientOrderId, r.Symbol, r.Side, qty, px, fee, quoteAsset, _clock.UtcNow));
+            _fills.Add(new Fill(clientOrderId, r.Symbol, r.Side, qty, px, fee, quoteAsset, _clock.UtcNow, $"t{++_tradeSeq}"));
         }
     }
 

@@ -40,11 +40,13 @@ internal static class EndpointsBot
             return StatusChanged(views, sse);
         });
 
-        api.MapPost("/bot/remove-emergency-stops", async (HttpContext ctx, ConfigStore store, CryptoBot bot, ApiViews views, SseHub sse) =>
+        api.MapPost("/bot/remove-emergency-stops", async (HttpContext ctx, ConfigStore store, CryptoBot bot, BotState state, ApiViews views, SseHub sse) =>
         {
             var (body, err) = await ApiHelpers.ReadJsonAsync<PasswordBody>(ctx);
             if (err is not null) return err;
             if (ApiHelpers.RequirePassword(store.Current, body?.Password) is { } denied) return denied;
+            // final review F12: a running REALE cycle would place them again within a minute
+            if (state.Running && state.Mode == BotMode.Live) return ApiHelpers.Error(409, "bot_running", "Ferma il bot prima di rimuovere gli stop di emergenza.");
             int n;
             try { n = await bot.RemoveEmergencyStopsAsync(CancellationToken.None); }
             catch (ExchangeException e) { return ApiHelpers.Invalid(e.Message); }       // REALE without keys (fix round 1, R12)

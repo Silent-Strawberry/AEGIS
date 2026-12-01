@@ -99,7 +99,7 @@ public static class CcxtMapping
             _ => throw new ExchangeException($"lato sconosciuto '{t.side}' nel trade {t.id}", transient: false),
         };
         return new Fill(clientOrderId, t.symbol, side, qty, price, Dec(t.fee?.cost) ?? 0m, t.fee?.currency ?? QuoteCurrency(t.symbol),
-            DateTimeOffset.FromUnixTimeMilliseconds(ms));
+            DateTimeOffset.FromUnixTimeMilliseconds(ms), string.IsNullOrEmpty(t.id) ? null : t.id);   // final review F3: the trade id keys the fill
     }
 
     /// <summary>features.spot.createOrder stopLossPrice → "stopLossPrice"; triggerPrice → "triggerPrice"; has.createStopLimitOrder true → "triggerPrice"; else null.</summary>

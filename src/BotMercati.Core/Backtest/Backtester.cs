@@ -181,8 +181,10 @@ public static class Backtester
             if (pending.Remove(sym, out var p))
             {
                 if (p.Signal.Action == SignalAction.Buy) Buy(inst, c, p.Signal, p.Close);
-                else if (p.Signal.Action == SignalAction.Sell && positions.TryGetValue(sym, out var held))
-                    Sell(inst, c, held.Quantity * p.Signal.SellFraction, c.Open * (1 - cfg.SlippageRate), p.Signal.Purpose, p.Signal.Reason);
+                else if (p.Signal.Action == SignalAction.Sell && positions.TryGetValue(sym, out var held)
+                    && Sell(inst, c, held.Quantity * p.Signal.SellFraction, c.Open * (1 - cfg.SlippageRate), p.Signal.Purpose, p.Signal.Reason)
+                    && p.Signal.Reason == TrendAtrStrategy.BelowSmaReason && p.Signal.EpisodeStart is { } episode && positions.TryGetValue(sym, out var after))
+                    positions[sym] = after with { BelowSmaSoldOn = episode };                     // final review F5: once per episode
             }
 
             // 2. stop against the day's low: a gap below the stop fills at the open
@@ -233,10 +235,10 @@ public static class Backtester
             Record(new BacktestTrade(c.Time, sym, OrderSide.Buy, qty, price, fee, 0m, s.Reason));
         }
 
-        void Sell(Instrument inst, Candle c, decimal qty, decimal price, OrderPurpose purpose, string reason)
+        bool Sell(Instrument inst, Candle c, decimal qty, decimal price, OrderPurpose purpose, string reason)
         {
             var sym = inst.Symbol;
-            if (!positions.TryGetValue(sym, out var pos)) return;                       // ruling P04
+            if (!positions.TryGetValue(sym, out var pos)) return false;                 // ruling P04
             var ledger = ledgers[sym];
             qty = Math.Min(qty, ledger.Quantity);
             var capped = false;
@@ -245,8 +247,8 @@ public static class Backtester
                 var cap = Floor(cfg.Limits.MaxOrderEur / price);
                 if (cap < qty) { qty = cap; capped = true; }
             }
-            if (qty <= 0) return;                                                       // ruling P04
-            if (!Allowed(sym, c, OrderSide.Sell, qty, price, purpose, reason, (pos.Quantity - qty) * price)) return;
+            if (qty <= 0) return false;                                                 // ruling P04
+            if (!Allowed(sym, c, OrderSide.Sell, qty, price, purpose, reason, (pos.Quantity - qty) * price)) return false;
 
             var fee = qty * price * cfg.FeeRate;
             cash += qty * price - fee;
@@ -267,6 +269,7 @@ public static class Backtester
             };
             sellCapped |= capped;
             Record(new BacktestTrade(c.Time, sym, OrderSide.Sell, qty, price, fee, taxEur, reason));
+            return true;
         }
 
         // ruling C02: a tax payment is a withdrawal, not a trading loss, so the halt references drop with the cash

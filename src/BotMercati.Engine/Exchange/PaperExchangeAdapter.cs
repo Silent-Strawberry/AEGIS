@@ -30,6 +30,8 @@ public sealed class PaperExchangeAdapter : ICryptoExchange
         public List<OrderRequest> OpenOrders { get; set; } = new();
         public List<Fill> Fills { get; set; } = new();
         public List<ClosedOrder> ClosedOrders { get; set; } = new();
+        /// <summary>Final review F3: the last paper trade id handed out (fills get "paper-{n}").</summary>
+        public long FillSeq { get; set; }
     }
 
     readonly ICryptoExchange _public;
@@ -41,6 +43,7 @@ public sealed class PaperExchangeAdapter : ICryptoExchange
     readonly List<Fill> _fills = new();
     readonly Dictionary<string, ClosedOrder> _closed = new(StringComparer.Ordinal);
     PaperExchange _paper;
+    long _fillSeq;
 
     /// <param name="feeRate">Default 0.0025 = Bitvavo base taker fee (spec 18).</param>
     public PaperExchangeAdapter(ICryptoExchange publicData, KvRepository kv, IClock clock, decimal initialEur, decimal feeRate = 0.0025m)
@@ -60,6 +63,7 @@ public sealed class PaperExchangeAdapter : ICryptoExchange
         _paper = PaperExchange.Restore(saved.Balances, saved.OpenOrders, feeRate, clock);
         _fills.AddRange(saved.Fills);
         foreach (var c in saved.ClosedOrders) _closed[c.ClientOrderId] = c;
+        _fillSeq = saved.FillSeq;
     }
 
     public string ExchangeId { get; }
@@ -95,7 +99,7 @@ public sealed class PaperExchangeAdapter : ICryptoExchange
             var before = _paper.OpenOrders.Where(o => o.Symbol == quote.Symbol).ToList();
             if (before.Count == 0) return;
             _paper.OnQuote(quote);
-            var fills = _paper.DrainFills();
+            var fills = _paper.DrainFills().Select(f => f with { TradeId = $"paper-{++_fillSeq}" }).ToList();   // final review F3
             var stillOpen = _paper.OpenOrders.Select(o => o.ClientOrderId).ToHashSet(StringComparer.Ordinal);
             var changed = fills.Count > 0;
             foreach (var o in before.Where(o => !stillOpen.Contains(o.ClientOrderId)))
@@ -225,6 +229,7 @@ public sealed class PaperExchangeAdapter : ICryptoExchange
             OpenOrders = _paper.OpenOrders.ToList(),
             Fills = _fills.ToList(),
             ClosedOrders = _closed.Values.ToList(),
+            FillSeq = _fillSeq,
         });
     }
 

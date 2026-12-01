@@ -71,9 +71,26 @@ public sealed class NotificationHub
             {
                 case "halt": Enqueue("Blocco di rischio: " + e.Message); break;
                 case "alert": Enqueue(e.Message); break;
-                case "fill" when mode() == BotMode.Live: Enqueue("REALE: " + e.Message); break;
+                case "fill" when IsLiveFill(e, mode): Enqueue("REALE: " + e.Message); break;
             }
         };
+
+    /// <summary>Final review F12: by the fill's own account (a REALE stop can fill while the bot is in SIMULAZIONE); older entries fall back to the mode.</summary>
+    static bool IsLiveFill(JournalEntry e, Func<BotMode> mode)
+    {
+        if (e.DataJson is { } json)
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object && doc.RootElement.TryGetProperty("isPaper", out var p)
+                    && p.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                    return !p.GetBoolean();
+            }
+            catch (System.Text.Json.JsonException) { }
+        }
+        return mode() == BotMode.Live;
+    }
 
     public void NotifySuggestion(StockSuggestion s) =>
         Enqueue(SuggestionText(s), [("Eseguito", $"exec:{s.Id}"), ("Ignora", $"ign:{s.Id}")]);

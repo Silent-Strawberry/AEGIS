@@ -7,7 +7,7 @@ using BotMercati.Tests.Core;
 
 namespace BotMercati.Tests.Engine;
 
-public class CryptoBotTests
+public partial class CryptoBotTests
 {
     static readonly DateTimeOffset T0 = new(2026, 12, 1, 9, 0, 0, TimeSpan.Zero);                 // Tue 10:00 Rome
     static Signal Buy(MarketSnapshot s) => new(SignalAction.Buy, s.Instrument.Symbol, 0m, 200m, OrderPurpose.Entry, "ingresso", s.Quote.Last - 9m);
@@ -100,9 +100,14 @@ public class CryptoBotTests
         Assert.False(BotState.Load(f.Repo, f.Clock).Running);
         Assert.Contains("ui", Assert.Single(f.Repo.Journal.Query(kind: "stop")).Message);
         f.Clock.Advance(TimeSpan.FromSeconds(60)); await bot.RunCycleAsync(default);
-        Assert.Equal(3, f.Ex.Placed.Count);                                                           // stopped: nothing new
-        Assert.Equal(1, await bot.RemoveEmergencyStopsAsync(default));
+        // final review F11 (pinned assertion changed): stopped, nothing new is traded, but the coins the cancelled take-profit
+        // held get the emergency stop back: a replacement for quantity 1 at the same stop, the old one cancelled
+        Assert.Equal(4, f.Ex.Placed.Count);
+        var cover = f.Ex.Placed[^1];
+        Assert.Equal((OrderPurpose.EmergencyStop, 1m, (decimal?)87m), (cover.Purpose, cover.Quantity, cover.StopPrice));
         Assert.Contains(es.ClientOrderId, f.Ex.Cancelled);
+        Assert.Equal(1, await bot.RemoveEmergencyStopsAsync(default));
+        Assert.Contains(cover.ClientOrderId, f.Ex.Cancelled);
     }
     [Fact] public async Task DailyLoss_HaltsPersists_StopExitStillPlaced_EntryRefused()
     {

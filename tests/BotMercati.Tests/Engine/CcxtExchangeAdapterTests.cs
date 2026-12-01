@@ -79,6 +79,9 @@ sealed class ScriptedCcxt : Cx.Exchange
     { await Task.Yield(); return OnOpen(Record("fetchOpenOrders", symbol, parameters)); }
     public override async Task<List<Cx.Order>> FetchClosedOrders(string? symbol = null, long? since = null, long? limit = null, IDictionary<string, object>? parameters = null)
     { await Task.Yield(); return OnClosed(Record("fetchClosedOrders", symbol + "@" + since, parameters)); }
+    public Func<Dictionary<string, object>, List<Cx.Order>> OnOrders = _ => new();
+    public override async Task<List<Cx.Order>> FetchOrders(string? symbol = null, long? since = null, long? limit = null, IDictionary<string, object>? parameters = null)
+    { await Task.Yield(); return OnOrders(Record("fetchOrders", symbol + "@" + since, parameters)); }
     public override async Task<List<Cx.Trade>> FetchMyTrades(string? symbol = null, long? since = null, long? limit = null, IDictionary<string, object>? parameters = null)
     { await Task.Yield(); Record("fetchMyTrades", symbol, parameters); return OnTrades(symbol); }
     public override async Task<List<Cx.OHLCV>> FetchOHLCV(string symbol, string timeframe = "1m", long? since = null, long? limit = null, IDictionary<string, object>? parameters = null)
@@ -291,6 +294,55 @@ public class CcxtExchangeAdapterTests
         var fills = await new CcxtExchangeAdapter("bitvavo", cx, Creds, orders, Clock).GetFillsSinceAsync(null, Clock.UtcNow.AddDays(-1), default);
         Assert.Equal(new[] { ("ext-OX5", "ETH/EUR", 3.75m), (Id, "BTC/EUR", 0m) }, fills.Select(f => (f.ClientOrderId, f.Symbol, f.Fee)));
         Assert.Equal(new[] { "BTC/EUR", "ETH/EUR" }, cx.Calls.Select(c => c.Arg!).Order());
+    }
+
+    [Fact] public void Bitvavo_HasFetchOrders_NotFetchClosedOrders_CheckedOffline()                                     // final review F17
+    {
+        var cx = CcxtExchangeAdapter.CreateClient("bitvavo", null);                                                   // constructor only: no request
+        Assert.True(BotMercati.Engine.Exchange.CcxtMapping.IsTrue(cx.has, "fetchOrders"));
+        Assert.False(BotMercati.Engine.Exchange.CcxtMapping.IsTrue(cx.has, "fetchClosedOrders"));
+    }
+    [Fact] public async Task FindOrder_OrderNotFoundButTheHistoryListsIt_ReturnsTheFill_NullOnlyAfterTheHistoryScan()  // final review F17
+    {
+        var cx = new ScriptedCcxt();
+        cx.has["fetchOrder"] = true; cx.has["fetchOrders"] = true;                                                     // Bitvavo: no fetchClosedOrders
+        cx.OnFetchOrder = _ => throw new Cx.OrderNotFound("bitvavo: lookup by clientOrderId sees open orders only");
+        cx.OnOrders = _ => [new Cx.Order { id = "OX7", clientOrderId = Id, status = "closed", filled = 0.01, amount = 0.01, price = 50_000, average = 49_995 }];
+        var a = new CcxtExchangeAdapter("bitvavo", cx, Creds, null, Clock);
+        Assert.Equal(new OrderAck(Id, "OX7", OrderState.Filled, 0.01m, 49_995m), await a.FindOrderAsync(Id, "BTC/EUR", default));
+        Assert.Equal("BTC/EUR@" + Clock.UtcNow.AddDays(-7).ToUnixTimeMilliseconds(), cx.Calls.Single(c => c.Method == "fetchOrders").Arg);
+        cx.OnOrders = _ => new();
+        Assert.Null(await a.FindOrderAsync(Id, "BTC/EUR", default));                                                    // the history was read: it does not exist
+        cx.OnOrders = _ => throw new Cx.ExchangeError("bitvavo refused");
+        Assert.False((await Assert.ThrowsAsync<ExchangeException>(() => a.FindOrderAsync(Id, "BTC/EUR", default))).Transient);   // OrderNotFound alone is not enough
+    }
+    [Fact] public async Task Fills_DelistedSymbolAndMalformedTrade_Skipped_OneAlertEach_OthersApplied()               // final review F14
+    {
+        using var dir = new TempDir();
+        var db = new Db(dir.File("bm.db")); db.Migrate(); var orders = new OrderRepository(db);
+        orders.Upsert(new OrderRecord(Buy(), "bitvavo", false, OrderState.Filled, "OX1", 0.01m, 50_000m, null, Clock.UtcNow, Clock.UtcNow));
+        orders.Upsert(new OrderRecord(Stop with { ClientOrderId = "9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d", Symbol = "LUNA/EUR" }, "bitvavo", false, OrderState.Filled, "OX2", 0m, null, null, Clock.UtcNow, Clock.UtcNow));
+        var ms = Clock.UtcNow.ToUnixTimeMilliseconds();
+        var cx = new ScriptedCcxt
+        {
+            OnTrades = s => s switch
+            {
+                "BTC/EUR" => [new Cx.Trade { id = "T1", order = "OX1", symbol = "BTC/EUR", side = "buy", amount = 0.01, price = 50_000, timestamp = ms - 60_000 },
+                              new Cx.Trade { id = "T2", order = "OX1", symbol = "BTC/EUR", side = "buy", amount = null, price = 50_000, timestamp = ms - 50_000 }],
+                "LUNA/EUR" => throw new Cx.BadSymbol("bitvavo does not have market symbol LUNA/EUR"),
+                _ => throw new Cx.ArgumentsRequired("bitvavo fetchMyTrades() requires a symbol"),
+            },
+        };
+        var alerts = new List<string>();
+        var a = new CcxtExchangeAdapter("bitvavo", cx, Creds, orders, Clock, alert: (m, _) => alerts.Add(m));
+        for (var i = 0; i < 2; i++)
+        {
+            var fills = await a.GetFillsSinceAsync(null, Clock.UtcNow.AddDays(-1), default);
+            Assert.Equal((Id, (string?)"T1"), (Assert.Single(fills).ClientOrderId, fills[0].TradeId));
+        }
+        Assert.Equal(2, alerts.Count);                                                                      // once per symbol, once per trade id
+        Assert.Contains(alerts, m => m.Contains("LUNA/EUR"));
+        Assert.Contains(alerts, m => m.Contains("T2"));
     }
 
     // review fix 1: on OKX the emergency stop must be a SPOT "trigger" algo order that the trigger listings and the

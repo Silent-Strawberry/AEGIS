@@ -117,6 +117,8 @@ public sealed class LiveGate
         if (hash is null || !PasswordHasher.Verify(password ?? "", hash)) return new(false, "wrong_password", gate);
 
         Switch(BotMode.Live);
+        // final review F8: an old REALE peak (another budget, months ago) would halt the first live cycle
+        HaltReferences.Forget(_repo.Kv, "live", MarketCalendar.LocalDate(Venue.Crypto, _clock.UtcNow));
         _journal.Write("mode", "Modalità REALE attivata: il bot è fermo, premi Avvia per iniziare");
         return new(true, null, gate);
     }

@@ -42,4 +42,21 @@ public class ExitRulesTests
         Assert.Equal(OrderPurpose.StopExit, Eval(Pos(), 90m, sma: 98).Purpose);
     }
     [Fact] public void InitialStopDistance_IsMultipleOfAtr() => Assert.Equal(7.5m, ExitRules.InitialStopDistance(2.5, 3m));
+
+    [Fact] public void ExitReference_AnchorsStopEmergencyStopTakeProfitAndWording()                 // final review F1
+    {
+        // tax cost 300, handed over at 100: exits are measured from 100, not from the cost
+        var assigned = new PositionState("BTC/EUR", 1m, 300m, 100m, 9m, 0, "trend", true, ExitReference: 100m);
+        Assert.Equal(91m, ExitRules.StopPrice(assigned));
+        Assert.Equal(82m, ExitRules.EmergencyStopPrice(assigned, P));
+        Assert.Equal(SignalAction.None, Eval(assigned, 100m).Action);                           // the old anchor (300 − 9) would sell all
+        Assert.Contains("stop iniziale", Eval(assigned, 91m).Reason);
+        Assert.Contains("trailing", Eval(assigned with { HighestPriceSinceEntry = 110m }, 101m).Reason);
+        // cost 0: the take-profit waits for 100 + 2 × 9
+        var free = assigned with { AverageEntryPrice = 0m };
+        Assert.Equal(SignalAction.None, Eval(free, 117.99m).Action);
+        Assert.Equal(OrderPurpose.TakeProfit, Eval(free with { HighestPriceSinceEntry = 118m }, 118m).Purpose);
+        // without a reference nothing changes
+        Assert.Equal(91m, ExitRules.StopPrice(Pos()));
+    }
 }

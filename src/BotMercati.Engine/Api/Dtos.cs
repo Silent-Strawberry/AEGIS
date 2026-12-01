@@ -52,15 +52,18 @@ public sealed record CryptoSettingsDto(decimal BudgetEur, IReadOnlyList<string> 
 public sealed record CryptoSettingsRequest(decimal BudgetEur, List<string>? Watchlist, StrategyConfig? Strategy, List<AssignedHolding>? AssignedHoldings, string? Password);
 public sealed record OrderDto(string ClientOrderId, string Symbol, OrderSide Side, decimal Quantity, decimal LimitPrice, decimal? StopPrice, OrderPurpose Purpose,
     string Reason, OrderState State, DateTimeOffset CreatedAt, bool IsPaper);
+/// <summary>Final review F13: <c>EmergencyStopPlaced</c> is null in SIMULAZIONE and without a stop; in REALE <c>EmergencyStopPrice</c> is the open order's.</summary>
 public sealed record PositionDto(string Symbol, decimal Quantity, decimal AverageEntryPrice, decimal? Last, decimal? ValueEur, decimal? PnlEur, decimal? StopPrice,
-    decimal? EmergencyStopPrice, string StrategyId, bool IsPaper);
+    decimal? EmergencyStopPrice, string StrategyId, bool IsPaper, bool? EmergencyStopPlaced = null);
 public sealed record EligibilityDto(bool Eligible, IReadOnlyList<GateCheck> Checks);
 public sealed record ModeRequest(string? Mode, string? Confirm, string? Password);
 public sealed record LiveRefusedDto(string Error, string Message, IReadOnlyList<GateCheck> Checks);
 
 // ---- stocks ----
+/// <summary><c>Warnings</c>: only on PUT (final review F15), omitted otherwise.</summary>
 public sealed record StockSettingsDto(decimal BudgetEur, IReadOnlyList<string> Watchlist, StrategyConfig Strategy, TaxRegime Regime,
-    IReadOnlyDictionary<string, TaxCategory> TaxCategories);
+    IReadOnlyDictionary<string, TaxCategory> TaxCategories,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? Warnings = null);
 public sealed record StockSettingsRequest(decimal BudgetEur, List<string>? Watchlist, StrategyConfig? Strategy, TaxRegime? Regime,
     Dictionary<string, string>? TaxCategories, string? Password);
 public sealed record StockPositionDto(long Id, string Symbol, decimal Quantity, decimal AverageCostEur, decimal? Last, decimal? ValueEur, decimal? PnlEur,

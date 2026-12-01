@@ -20,10 +20,11 @@ public sealed class EngineFixture : IDisposable
     public readonly ScriptedStockData StockData = new();
     public readonly FixedFxRates Fx = new();
     public BotState State; public Reconciler? Reconciler;
+    public readonly Db Db;
     public EngineFixture(DateTimeOffset start, bool live = false)
     {
         Clock = new FakeClock(start);
-        var db = new Db(Dir.File("bm.db")); db.Migrate();
+        var db = Db = new Db(Dir.File("bm.db")); db.Migrate();
         Repo = new Repositories(db); Journal = new Journal(Repo, Clock); Hub = new MarketDataHub(Clock); Journal.AttachMarketAlerts(Hub);
         Ex = new FakeExchange(Clock, isPaper: !live);
         Config.Crypto.BudgetEur = 10_000m; Config.Crypto.Watchlist = ["BTC/EUR"]; Config.Tax.CryptoRegime = TaxRegime.Dichiarativo;
@@ -44,5 +45,14 @@ public sealed class EngineFixture : IDisposable
     }
     public StockAdvisor Advisor(Func<string, IStrategy>? s = null) => new(StockData, Fx, Hub, Repo, Journal, () => Config, Clock, s);
     public void StockQuote(string sym, decimal bid, decimal ask, decimal last) => Hub.UpdateQuote(MarketKind.Stock, sym, new Quote(sym, bid, ask, last, Clock.UtcNow), null);
+    /// <summary>Fault hook (final review F2): every insert or update of <paramref name="table"/> fails until the returned handle is disposed.</summary>
+    public IDisposable FailWrites(string table)
+    {
+        Exec($"CREATE TRIGGER fail_ins_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'guasto simulato'); END;" +
+             $"CREATE TRIGGER fail_upd_{table} BEFORE UPDATE ON {table} BEGIN SELECT RAISE(ABORT, 'guasto simulato'); END;");
+        return new Undo(() => Exec($"DROP TRIGGER fail_ins_{table}; DROP TRIGGER fail_upd_{table};"));
+    }
+    void Exec(string sql) { using var c = Db.Open(); using var cmd = c.CreateCommand(); cmd.CommandText = sql; cmd.ExecuteNonQuery(); }
+    sealed class Undo(Action a) : IDisposable { public void Dispose() => a(); }
     public void Dispose() { SqliteConnection.ClearAllPools(); Dir.Dispose(); }
 }

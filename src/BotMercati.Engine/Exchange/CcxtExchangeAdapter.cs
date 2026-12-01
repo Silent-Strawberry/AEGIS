@@ -33,13 +33,17 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
     readonly SemaphoreSlim _marketsGate = new(1, 1);
     volatile MarketsCache? _markets;
     readonly HashSet<string> _warned = new();
+    readonly Action<string, string?>? _alert;
 
     /// <param name="credentials">null = public data only (orders are refused with "chiavi API non impostate").</param>
-    public CcxtExchangeAdapter(string exchangeId, ExchangeCredentials? credentials, OrderRepository? orders, IClock clock, ILogger? log = null)
-        : this(exchangeId, CreateClient(exchangeId, credentials), credentials, orders, clock, log) { }
+    /// <param name="alert">Final review F14: a journal alert (message, symbol) for a skipped market or trade.</param>
+    public CcxtExchangeAdapter(string exchangeId, ExchangeCredentials? credentials, OrderRepository? orders, IClock clock, ILogger? log = null,
+        Action<string, string?>? alert = null)
+        : this(exchangeId, CreateClient(exchangeId, credentials), credentials, orders, clock, log, alert) { }
 
     /// <summary>Test seam: an offline ccxt client whose calls are scripted.</summary>
-    internal CcxtExchangeAdapter(string exchangeId, Cx.Exchange client, ExchangeCredentials? credentials, OrderRepository? orders, IClock clock, ILogger? log = null)
+    internal CcxtExchangeAdapter(string exchangeId, Cx.Exchange client, ExchangeCredentials? credentials, OrderRepository? orders, IClock clock, ILogger? log = null,
+        Action<string, string?>? alert = null)
     {
         ExchangeId = exchangeId;
         _cx = client;
@@ -47,6 +51,7 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
         _orders = orders;
         _clock = clock;
         _log = log;
+        _alert = alert;
         _profile = ExchangeCatalog.ProfileFor(exchangeId);
     }
 
@@ -163,16 +168,32 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
         var ids = new OurIds(this);
         IEnumerable<string?> symbols = symbol is null && _profile.TradesNeedSymbol ? ids.KnownSymbols() : new[] { symbol };
         var fills = new List<Fill>();
+        var loaded = _markets?.Markets;                                         // final review F14: only a set the rules lookups loaded (no request here)
         foreach (var s in symbols)
         {
-            var trades = await Read(() => _cx.FetchMyTrades(s!, sinceMs), ct).ConfigureAwait(false);   // ccxt: null symbol = all markets
+            if (s is not null && loaded is not null && !loaded.ContainsKey(s)) { SkipSymbol(s, "mercato non più presente"); continue; }
+            List<Cx.Trade> trades;
+            try { trades = await Read(() => _cx.FetchMyTrades(s!, sinceMs), ct).ConfigureAwait(false); }   // ccxt: null symbol = all markets
+            catch (ExchangeException e) when (s is not null && e.InnerException is Cx.BadSymbol) { SkipSymbol(s, e.Message); continue; }
             foreach (var t in trades)
             {
-                var fill = CcxtMapping.ToFill(t, ids.For(t.order, CcxtMapping.ClientIdOf(t), t.id));
+                Fill fill;
+                try { fill = CcxtMapping.ToFill(t, ids.For(t.order, CcxtMapping.ClientIdOf(t), t.id)); }
+                catch (ExchangeException e)                                    // final review F14: one malformed trade never blocks the others
+                {
+                    if (FirstTime("trade:" + (t.id ?? t.order))) _alert?.Invoke($"Esecuzione illeggibile da {ExchangeId} ignorata: {e.Message}", t.symbol);
+                    continue;
+                }
                 if (fill.Time >= since) fills.Add(fill);
             }
         }
         return fills.OrderBy(f => f.Time).ToList();
+    }
+
+    void SkipSymbol(string symbol, string why)
+    {
+        if (FirstTime("market:" + symbol))
+            _alert?.Invoke($"Esecuzioni di {symbol} non lette da {ExchangeId} ({why}): il simbolo viene saltato, controlla il conto sull'exchange", symbol);
     }
 
     /// <summary>OKX stops are algo orders: they are listed only with <c>trigger = true</c>, so both lists are merged.</summary>
@@ -198,6 +219,10 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
         var exchangeClientId = CcxtClientIds.ToExchange(ExchangeId, clientOrderId);
         var trigger = IsTriggerStop(OwnRecord(clientOrderId));
         var closedChecked = false;
+        var hasClosed = CcxtMapping.IsTrue(_cx.has, "fetchClosedOrders");
+        // final review F17: Bitvavo has no fetchClosedOrders and its lookup by clientOrderId may see open orders only; its order history
+        // (fetchOrders, 7 days) is the closed-order check. OrderNotFound alone counts only on an exchange with neither list.
+        var hasHistory = !hasClosed && CcxtMapping.IsTrue(_cx.has, "fetchOrders");
 
         if (CcxtMapping.IsTrue(_cx.has, "fetchOrder"))
         {
@@ -212,26 +237,26 @@ public sealed class CcxtExchangeAdapter : ICryptoExchange
                 _log?.LogWarning("{Exchange}: la ricerca di {ClientOrderId} ha restituito l'ordine {OtherClientOrderId}; controllo gli elenchi", ExchangeId, clientOrderId, answered);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Cx.OrderNotFound) { closedChecked = true; }
+            catch (Cx.OrderNotFound) { closedChecked = !hasClosed && !hasHistory; }
             catch (Exception ex) when (IsNetwork(ex)) { throw new ExchangeException(Describe(ex), transient: true, ex); }
             catch (Exception ex) { _log?.LogWarning(ex, "{Exchange}: ricerca di {ClientOrderId} per client id non riuscita; controllo gli elenchi", ExchangeId, clientOrderId); }
         }
 
         var scans = new List<Func<Task<List<Cx.Order>>>> { () => _cx.FetchOpenOrders(symbol) };
         if (_profile.StopsAreTriggerOrders) scans.Add(() => _cx.FetchOpenOrders(symbol, null, null, Trigger()));
-        var hasClosed = CcxtMapping.IsTrue(_cx.has, "fetchClosedOrders");
+        var sinceMs = (_clock.UtcNow - ClosedLookback).ToUnixTimeMilliseconds();
         if (hasClosed)
         {
-            var sinceMs = (_clock.UtcNow - ClosedLookback).ToUnixTimeMilliseconds();
             scans.Add(() => _cx.FetchClosedOrders(symbol, sinceMs));
             if (_profile.StopsAreTriggerOrders) scans.Add(() => _cx.FetchClosedOrders(symbol, sinceMs, null, Trigger()));
         }
+        else if (hasHistory) scans.Add(() => _cx.FetchOrders(symbol, sinceMs));
         foreach (var scan in scans)
         {
             var found = (await Read(scan, ct).ConfigureAwait(false)).Where(o => CcxtMapping.ClientIdOf(o) == exchangeClientId).ToList();
             if (found.Count > 0) return CcxtMapping.ToAck(found[0], clientOrderId);
         }
-        if (hasClosed) closedChecked = true;
+        if (hasClosed || hasHistory) closedChecked = true;                     // every scan answered (a failed one threw)
         if (!closedChecked) throw new ExchangeException($"impossibile verificare l'ordine {clientOrderId} su {ExchangeId}", transient: false);
         return null;
     }

@@ -89,6 +89,13 @@ Comandi: `/stato` (situazione del bot) e `/stop` (lo stesso STOP del pulsante ro
 - Poi in **Crypto → Modalità** scrivi `ATTIVA` e la password dell'app. Dopo l'attivazione il bot resta fermo finché non premi **Avvia bot**.
 - Torni in SIMULAZIONE con un clic (**Torna alla SIMULAZIONE**).
 
+### Prima volta in REALE
+
+- Gli ordini veri (acquisto, vendita, stop di emergenza) **non sono stati provati contro l'exchange durante lo sviluppo**: solo con un exchange simulato.
+- Per i primi giorni tieni un budget piccolo e un **Importo massimo per ordine** basso (per esempio 50 €).
+- Dopo il primo ordine e il primo stop di emergenza, controlla sul sito dell'exchange che esistano entrambi, con la quantità e il prezzo attesi.
+- Su OKX, controlla che l'esecuzione di uno stop di emergenza compaia nel Diario come "Eseguito".
+
 ## Pulsante STOP
 
 - È rosso e sempre visibile, in basso nella barra a sinistra.

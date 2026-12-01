@@ -130,6 +130,14 @@ public sealed class Reconciler
         finally { _sync.Release(); }
     }
 
+    /// <summary>Final review F12: fills and open orders of one account, whatever the current mode (the live account while in SIMULAZIONE).</summary>
+    public async Task<int> SyncAccountAsync(bool isPaper, CancellationToken ct)
+    {
+        await _sync.WaitAsync(ct).ConfigureAwait(false);
+        try { return (await SyncCoreAsync(_exchangeFor(isPaper ? BotMode.Paper : BotMode.Live), isPaper, ct).ConfigureAwait(false)).Fills; }
+        finally { _sync.Release(); }
+    }
+
     async Task<(int Fills, int Cancelled, int Updated)> SyncCoreAsync(ICryptoExchange ex, bool isPaper, CancellationToken ct)
     {
         var now = _clock.UtcNow;
@@ -146,10 +154,12 @@ public sealed class Reconciler
         if (incomplete < since) since = incomplete;
         if (isPaper && CryptoAccount.PaperResetAt(_repo.Kv) is { } reset && reset > since) since = reset;
         var applied = 0;
+        var foreign = new List<Fill>();                                    // final review F17: trades the exchange did not tie to a bot order
         for (var page = 0; page < MaxFillPages; page++)
         {
             var fills = (await ex.GetFillsSinceAsync(null, since, ct).ConfigureAwait(false)).OrderBy(f => f.Time).ToList();
             if (fills.Count == 0) break;
+            foreign.AddRange(fills.Where(f => f.ClientOrderId.StartsWith("ext-", StringComparison.Ordinal)));
             var unseen = fills.Any(f => !_repo.Fills.Exists(f, isPaper));
             foreach (var f in fills) if (ApplyFill(f, isPaper)) applied++;
             var next = fills[^1].Time.AddMilliseconds(1);
@@ -184,6 +194,18 @@ public sealed class Reconciler
             }
             if (found is null)
             {
+                // final review F17: an "esito incerto" order (no exchange id) that filled at once may be listed under the exchange's
+                // own id only; with unknown trades of its symbol and side since it was sent it stays pending
+                if (o.ExchangeOrderId is null && foreign.Any(f => f.Symbol == o.Request.Symbol && f.Side == o.Request.Side && f.Time >= o.CreatedAt))
+                {
+                    if (_repo.Kv.Get($"alert.extmatch:{id}") is null)
+                    {
+                        _repo.Kv.Set($"alert.extmatch:{id}", now.ToString("O", CultureInfo.InvariantCulture));
+                        _journal.Write("alert", $"L'ordine {id} su {o.Request.Symbol} non risulta sull'exchange, ma dopo il suo invio ci sono esecuzioni non riconosciute dello stesso lato: resta in sospeso, controlla il conto sull'exchange",
+                            MarketKind.Crypto, o.Request.Symbol, new { clientOrderId = id });
+                    }
+                    continue;
+                }
                 _repo.Orders.Upsert(o with { State = OrderState.Cancelled, UpdatedAt = now });
                 _journal.Write("order", $"Ordine {id} non più presente sull'exchange: segnato come annullato", MarketKind.Crypto, o.Request.Symbol, new { clientOrderId = id, isPaper });
                 cancelled++;
@@ -244,28 +266,32 @@ public sealed class Reconciler
                 before = LedgerFor(isPaper, cfg).TaxForYear(r.Date.Year);
             }
 
-            if (!_repo.Fills.Add(f, isPaper)) return false;
-            var taxEur = 0m;
-            if (r is not null)
+            // final review F2: the fill row (the idempotency key), the realization, the order and the position in ONE transaction;
+            // the journal lines follow the commit
+            var added = false;
+            _repo.Db.InTransaction(() =>
             {
-                _repo.Tax.AddRealization(MarketKind.Crypto, isPaper, r);
-                taxEur = LedgerFor(isPaper, cfg).TaxForYear(r.Date.Year) - before;
-                if (uncovered > 0)
-                    _journal.Write("alert", $"Vendita di {BotText.Num(uncovered)} {f.Symbol} senza costo d'acquisto registrato: costo non documentato = zero, tasse sull'intero incasso",
-                        MarketKind.Crypto, f.Symbol, new { clientOrderId = f.ClientOrderId, quantity = uncovered });
-            }
+                if (!_repo.Fills.Add(f, isPaper)) return;
+                added = true;
+                if (r is not null) _repo.Tax.AddRealization(MarketKind.Crypto, isPaper, r);
 
-            var filledBefore = order.FilledQuantity;
-            var filledAfter = filledBefore + f.Quantity;
-            var average = filledBefore > 0 && order.AveragePrice is { } avg ? (avg * filledBefore + f.Price * f.Quantity) / filledAfter : f.Price;
-            var state = filledAfter >= order.Request.Quantity ? OrderState.Filled : order.State == OrderState.Cancelled ? OrderState.Cancelled : OrderState.PartiallyFilled;
-            _repo.Orders.Upsert(order with { State = state, FilledQuantity = filledAfter, AveragePrice = average, UpdatedAt = _clock.UtcNow });
+                var filledBefore = order.FilledQuantity;
+                var filledAfter = filledBefore + f.Quantity;
+                var average = filledBefore > 0 && order.AveragePrice is { } avg ? (avg * filledBefore + f.Price * f.Quantity) / filledAfter : f.Price;
+                var state = filledAfter >= order.Request.Quantity ? OrderState.Filled : order.State == OrderState.Cancelled ? OrderState.Cancelled : OrderState.PartiallyFilled;
+                _repo.Orders.Upsert(order with { State = state, FilledQuantity = filledAfter, AveragePrice = average, UpdatedAt = _clock.UtcNow });
 
-            var tpDone = order.Request.Purpose == OrderPurpose.TakeProfit && filledBefore < order.Request.Quantity && order.Request.Quantity <= filledAfter;
-            UpdatePosition(order, f, isPaper, tpDone);
+                var tpDone = order.Request.Purpose == OrderPurpose.TakeProfit && filledBefore < order.Request.Quantity && order.Request.Quantity <= filledAfter;
+                UpdatePosition(order, f, isPaper, tpDone);
+            });
+            if (!added) return false;
 
+            var taxEur = r is null ? 0m : LedgerFor(isPaper, cfg).TaxForYear(r.Date.Year) - before;
+            if (uncovered > 0)
+                _journal.Write("alert", $"Vendita di {BotText.Num(uncovered)} {f.Symbol} senza costo d'acquisto registrato: costo non documentato = zero, tasse sull'intero incasso",
+                    MarketKind.Crypto, f.Symbol, new { clientOrderId = f.ClientOrderId, quantity = uncovered });
             _journal.Write("fill", $"Eseguito: {BotText.Side(f.Side)} {BotText.Num(f.Quantity)} {f.Symbol} a {ItalianNumber.FormatEur(f.Price)}", MarketKind.Crypto, f.Symbol,
-                new { clientOrderId = f.ClientOrderId, purpose = order.Request.Purpose, feeEur, taxEur });
+                new { clientOrderId = f.ClientOrderId, purpose = order.Request.Purpose, feeEur, taxEur, isPaper });
             return true;
         }
     }

@@ -33,14 +33,26 @@ public class TrendAtrStrategyTests
         Assert.Equal(SignalAction.None, strat.Evaluate(Snap(SyntheticCandles.Zigzag(300, 100m, 0.01m, -0.015m)), null, Pf()).Action); // below SMA
         Assert.Equal(SignalAction.None, strat.Evaluate(Snap(Up.Take(150).ToList()), null, Pf()).Action);
     }
-    [Fact] public void BelowSma_SellsHalfOnlyOnCrossingDay()
+    // Final review F5 (pinned test changed): the half sale fires once per below-SMA episode, not only on the crossing candle.
+    [Fact] public void BelowSma_SellsHalfOncePerEpisode()
     {
         var closes = Enumerable.Repeat(100m, 259).Append(97m).ToList();
+        var crossing = DateOnly.FromDateTime(SyntheticCandles.DefaultStart.AddDays(259).UtcDateTime);
         var pos = new PositionState("ENI.MI", 10m, 100m, 100m, 9m, 0, "trend", true);
         var strat = new TrendAtrStrategy(new TrendAtrParams());
         var s = strat.Evaluate(Snap(SyntheticCandles.FromCloses(closes)), pos, Pf());
-        Assert.Equal((SignalAction.Sell, 0.5m, "chiusura sotto SMA200"), (s.Action, s.SellFraction, s.Reason));
-        Assert.Equal(SignalAction.None, strat.Evaluate(Snap(SyntheticCandles.FromCloses(closes.Append(97m))), pos, Pf()).Action);
+        Assert.Equal((SignalAction.Sell, 0.5m, TrendAtrStrategy.BelowSmaReason, (DateOnly?)crossing), (s.Action, s.SellFraction, s.Reason, s.EpisodeStart));
+        Assert.Equal("chiusura sotto SMA200", TrendAtrStrategy.BelowSmaReason);
+        // the crossing candle was missed: the next evaluation still below the SMA sells, measured from the same episode
+        var missed = strat.Evaluate(Snap(SyntheticCandles.FromCloses(closes.Append(97m))), pos, Pf());
+        Assert.Equal((SignalAction.Sell, (DateOnly?)crossing), (missed.Action, missed.EpisodeStart));
+        // already sold in this episode: nothing more
+        var sold = pos with { BelowSmaSoldOn = crossing };
+        Assert.Equal(SignalAction.None, strat.Evaluate(Snap(SyntheticCandles.FromCloses(closes.Append(97m))), sold, Pf()).Action);
+        // a close above and a new cross: a new episode sells again
+        var again = closes.Append(101m).Append(97m).ToList();
+        var s2 = strat.Evaluate(Snap(SyntheticCandles.FromCloses(again)), sold, Pf());
+        Assert.Equal((SignalAction.Sell, (DateOnly?)crossing.AddDays(2)), (s2.Action, s2.EpisodeStart));
     }
     [Fact] public void BelowSma_CrossingDay_DoesNotRetestLivePrice()
     {

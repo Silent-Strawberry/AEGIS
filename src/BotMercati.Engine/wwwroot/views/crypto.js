@@ -22,13 +22,23 @@ export function modeErrorText(e) {
   return e?.message ?? 'Errore.';
 }
 
+/** Final review F12: why "Rimuovi stop di emergenza" is disabled (a running REALE cycle would place them again), or null. */
+export const removeStopsBlock = s => (s?.running && s?.mode === 'live' ? 'Ferma il bot prima di rimuovere gli stop di emergenza.' : null);
+
+/** Final review F13: the emergency-stop cell: "non piazzato" (danger) when REALE has none on the exchange. */
+export const emergencyStopCell = r => (r.emergencyStopPlaced === false ? { text: 'non piazzato', cls: 'loss' }
+  : r.emergencyStopPrice == null ? null : { text: null, cls: '' });
+
 export async function mount(root, { signal } = {}) {
   const opts = { quiet: true, signal };
   const modeCard = card('Modalità');
   const connCard = card('Connessione');
   const rulesCard = card('Budget, watchlist e strategia');
   const balancesCard = card('Saldi');
-  const positionsCard = card('Posizioni', { actions: h('button', { class: 'btn btn-danger', attrs: { type: 'button' }, text: 'Rimuovi stop di emergenza', on: { click: () => removeStops() } }) });
+  const removeBtn = h('button', { class: 'btn btn-danger', attrs: { type: 'button' }, text: 'Rimuovi stop di emergenza', on: { click: () => removeStops() } });
+  const removeWhy = h('span', { class: 'hint' });
+  const syncRemove = s => { const why = removeStopsBlock(s); removeBtn.disabled = !!why; removeBtn.title = why ?? ''; removeWhy.textContent = why ?? ''; };
+  const positionsCard = card('Posizioni', { actions: h('span', null, removeWhy, removeBtn) });
   const ordersCard = card('Ordini');
   const ordersBody = h('div');
   const ordersTabs = tabs([{ id: 'open', label: 'Aperti' }, { id: 'closed', label: 'Chiusi' }], 'open', id => { orderState = id; loadOrders(); });
@@ -267,7 +277,7 @@ export async function mount(root, { signal } = {}) {
     { label: 'Valore', num: true, value: r => eur(r.valueEur) },
     { label: 'P&L', num: true, value: r => h('span', { class: tone(r.pnlEur), text: eurSigned(r.pnlEur) }) },
     { label: 'Stop', num: true, value: r => (r.stopPrice == null ? null : price(r.symbol, r.stopPrice)) },
-    { label: 'Stop di emergenza', num: true, value: r => (r.emergencyStopPrice == null ? null : price(r.symbol, r.emergencyStopPrice)) },
+    { label: 'Stop di emergenza', num: true, value: r => { const c = emergencyStopCell(r); return c == null ? null : c.text ? h('span', { class: c.cls, text: c.text }) : price(r.symbol, r.emergencyStopPrice); } },
     { label: 'Strategia', value: r => label('strategy', r.strategyId) },
   ], rows), { signal, isEmpty: d => !d?.length, emptyText: 'Nessuna posizione aperta.' });
 
@@ -292,6 +302,8 @@ export async function mount(root, { signal } = {}) {
   }, signal);
   signal?.addEventListener('abort', () => clearTimeout(timer), { once: true });
 
+  on('status', s => syncRemove(s), signal);
+  syncRemove(currentStatus());
   on('reconnect', () => { loadMode(); loadBalances(); loadPositions(); loadOrders(); }, signal);
   function reloadAll() { loadMode(); loadConnection(); loadRules(); loadBalances(); loadPositions(); loadOrders(); }
   await Promise.all([loadMode(), loadConnection(), loadRules(), loadBalances(), loadPositions(), loadOrders()]);

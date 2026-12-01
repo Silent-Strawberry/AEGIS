@@ -12,11 +12,14 @@ public static class ExitRules
         return (decimal)atr * multiplier;
     }
 
+    /// <summary>Final review F1: exits are measured from <see cref="PositionState.ExitReference"/> (an assigned holding's hand-over price) when set.</summary>
+    public static decimal Anchor(PositionState position) => position.ExitReference ?? position.AverageEntryPrice;
+
     public static decimal StopPrice(PositionState position) =>
-        Math.Max(position.AverageEntryPrice, position.HighestPriceSinceEntry) - position.InitialStopDistance;
+        Math.Max(Anchor(position), position.HighestPriceSinceEntry) - position.InitialStopDistance;
 
     public static decimal EmergencyStopPrice(PositionState position, TrendAtrParams p) =>
-        Math.Max(position.AverageEntryPrice, position.HighestPriceSinceEntry) - p.EmergencyStopFactor * position.InitialStopDistance;
+        Math.Max(Anchor(position), position.HighestPriceSinceEntry) - p.EmergencyStopFactor * position.InitialStopDistance;
 
     public static Signal Evaluate(PositionState position, Quote quote, double sma200, TrendAtrParams p, string symbol)
     {
@@ -29,7 +32,7 @@ public static class ExitRules
             var stop = StopPrice(position);
             if (last <= stop)
             {
-                var reason = position.HighestPriceSinceEntry <= position.AverageEntryPrice ? "stop iniziale" : "trailing stop";
+                var reason = position.HighestPriceSinceEntry <= Anchor(position) ? "stop iniziale" : "trailing stop";
                 return new Signal(SignalAction.Sell, symbol, 1m, 0m, OrderPurpose.StopExit, reason, stop);
             }
         }
@@ -37,7 +40,7 @@ public static class ExitRules
         var r = p.TakeProfitR ?? DefaultR;
         var k = position.TakeProfitStepsDone;
         var f = p.TakeProfitFraction;
-        if (k < r.Length && position.InitialStopDistance > 0 && last >= position.AverageEntryPrice + r[k] * position.InitialStopDistance)
+        if (k < r.Length && position.InitialStopDistance > 0 && last >= Anchor(position) + r[k] * position.InitialStopDistance)
         {
             var denom = 1m - k * f;
             var fraction = denom <= 0 ? 1m : f / denom;

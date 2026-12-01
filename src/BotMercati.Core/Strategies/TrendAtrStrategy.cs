@@ -15,9 +15,22 @@ public sealed class TrendAtrStrategy : IStrategy
     public string Id => "trend";
     public string ParamsHash { get; }
 
+    /// <summary>Final review F5: the reason of the below-SMA half sale (the engines recognise the sale by it).</summary>
+    public const string BelowSmaReason = "chiusura sotto SMA200";
+
     /// <summary>Crypto trades every calendar day: 126 trading days become 182 calendar days.</summary>
     public static int MomentumLookbackFor(MarketKind market, int tradingDays) =>
         market == MarketKind.Crypto ? tradingDays * 365 / 252 : tradingDays;
+
+    /// <summary>The date of the first close of the trailing run of closes below the SMA; null when the last close is not below it.</summary>
+    static DateOnly? BelowSmaEpisodeStart(IReadOnlyList<Candle> daily, double[] closes, double[] sma)
+    {
+        var n = closes.Length;
+        if (n == 0 || double.IsNaN(sma[^1]) || !(closes[^1] < sma[^1])) return null;
+        var i = n - 1;
+        while (i > 0 && !double.IsNaN(sma[i - 1]) && closes[i - 1] < sma[i - 1]) i--;
+        return DateOnly.FromDateTime(daily[i].Time.UtcDateTime);
+    }
 
     public Signal Evaluate(MarketSnapshot snapshot, PositionState? position, PortfolioContext portfolio)
     {
@@ -28,13 +41,13 @@ public sealed class TrendAtrStrategy : IStrategy
 
         if (position is { Quantity: > 0 })
         {
-            var n = closes.Length;
-            var crossed = n >= 2 && !double.IsNaN(sma[^1]) && !double.IsNaN(sma[^2]) && closes[^2] >= sma[^2] && closes[^1] < sma[^1];
             var exit = ExitRules.Evaluate(position, snapshot.Quote, double.NaN, p, symbol);
             if (exit.Action != SignalAction.None) return exit;
-            // ruling P03: the crossing is detected from closes; the live price is not re-tested.
-            if (crossed && p.BelowSmaSellFraction > 0)
-                return new Signal(SignalAction.Sell, symbol, p.BelowSmaSellFraction, 0m, OrderPurpose.Rebalance, "chiusura sotto SMA200");
+            // ruling P03: the episode is detected from closes; the live price is not re-tested.
+            // Final review F5: once per below-SMA episode (a missed or refused crossing candle sells on the next evaluation).
+            if (p.BelowSmaSellFraction > 0 && BelowSmaEpisodeStart(snapshot.Daily, closes, sma) is { } episode
+                && (position.BelowSmaSoldOn is null || position.BelowSmaSoldOn < episode))
+                return new Signal(SignalAction.Sell, symbol, p.BelowSmaSellFraction, 0m, OrderPurpose.Rebalance, BelowSmaReason, EpisodeStart: episode);
             var v = portfolio.PositionValuesEur.GetValueOrDefault(symbol);
             var cap = portfolio.BudgetEur * p.MaxPositionWeight;
             if (portfolio.BudgetEur > 0 && v > cap * 1.25m)

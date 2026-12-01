@@ -48,3 +48,34 @@ public sealed class BotState
         if (AnomalyPauseUntil is { } until) kv.Set(AnomalyKey, until.ToString("O", CultureInfo.InvariantCulture)); else kv.Delete(AnomalyKey);
     }
 }
+
+/// <summary>
+/// Final review F8: the halt references of an account (kv <c>bot.peak:{acct}</c> and today's <c>bot.daystart:{acct}:{yyyy-MM-dd}</c>)
+/// move with a deposit or a withdrawal (a budget edit, an assigned-holding edit), so only trading results can trigger a halt.
+/// </summary>
+internal static class HaltReferences
+{
+    public static string PeakKey(string acct) => $"bot.peak:{acct}";
+    public static string DayStartKey(string acct, DateOnly romeDay) => $"bot.daystart:{acct}:{romeDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}";
+
+    /// <summary>Adds <paramref name="delta"/> to the keys that exist; true when at least one moved.</summary>
+    public static bool Shift(KvRepository kv, string acct, DateOnly romeDay, decimal delta)
+    {
+        if (delta == 0m) return false;
+        var moved = false;
+        foreach (var key in new[] { PeakKey(acct), DayStartKey(acct, romeDay) })
+        {
+            if (!decimal.TryParse(kv.Get(key), NumberStyles.Number, CultureInfo.InvariantCulture, out var v)) continue;
+            kv.Set(key, (v + delta).ToString(CultureInfo.InvariantCulture));
+            moved = true;
+        }
+        return moved;
+    }
+
+    /// <summary>Both references restart from the next equity reading.</summary>
+    public static void Forget(KvRepository kv, string acct, DateOnly romeDay)
+    {
+        kv.Delete(PeakKey(acct));
+        kv.Delete(DayStartKey(acct, romeDay));
+    }
+}

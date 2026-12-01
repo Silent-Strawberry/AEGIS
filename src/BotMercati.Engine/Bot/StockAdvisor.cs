@@ -90,7 +90,7 @@ public sealed class StockAdvisor
             if (pos is not null) ReviewAlert(pos, quote, fx);
 
             // the candle cache feeds the HUD sparklines and /api/estimates, so it is refreshed even while suggestions are paused
-            var completed = await CompletedCandlesAsync(symbol, today, romeDay, ct).ConfigureAwait(false);
+            var (completed, staleSet) = await CompletedCandlesAsync(symbol, today, romeDay, ct).ConfigureAwait(false);
             if (!suggestionsEnabled) continue;
             if (pos is { ManagedByBot: false }) continue;                                         // ruling P40: monitored only
 
@@ -100,12 +100,30 @@ public sealed class StockAdvisor
                 pos = ManageOnQuote(cfg, pos, quote, completed, symbol, romeDay);
                 state = pos.ToPositionState();
             }
+            // final review F4: a set kept from an earlier day ends with that day's partial bar: no decision on it
+            if (staleSet)
+            {
+                OncePerDay(symbol, "nohistory-today", romeDay, "decision", $"storico di oggi non disponibile per {symbol}: decisione rinviata");
+                continue;
+            }
 
             values ??= await ManagedValuesAsync(today, ct).ConfigureAwait(false);
             var budget = cfg.Stocks.BudgetEur;
             var cash = Math.Max(0m, budget - _repo.StockPositions.All().Where(p => p.ManagedByBot).Sum(p => p.Quantity * p.AverageCostEur));
-            var strategy = _strategyFor?.Invoke(symbol) ?? StrategyFactory.Create(cfg.Stocks.Strategy, LastPacBuy);
-            var signal = strategy.Evaluate(new MarketSnapshot(inst, completed, quote, now), state, new PortfolioContext(budget, cash, values, now));
+            // final review F15 (spec 17.3): a position belongs to the strategy that opened it; only its own exits apply
+            var configured = cfg.Stocks.Strategy.Kind.ToLowerInvariant();
+            Signal signal;
+            if (pos is { Quantity: > 0 } && !string.Equals(pos.StrategyId, configured, StringComparison.OrdinalIgnoreCase))
+            {
+                OncePerDay(symbol, "proprietario", romeDay, "decision", $"{symbol}: posizione della strategia {pos.StrategyId}, la strategia {configured} non la gestisce");
+                if (!string.Equals(pos.StrategyId, "trend", StringComparison.OrdinalIgnoreCase)) continue;
+                signal = ExitRules.Evaluate(state!, quote, double.NaN, cfg.Stocks.Strategy.Trend ?? new TrendAtrParams(), symbol);
+            }
+            else
+            {
+                var strategy = _strategyFor?.Invoke(symbol) ?? StrategyFactory.Create(cfg.Stocks.Strategy, LastPacBuy);
+                signal = strategy.Evaluate(new MarketSnapshot(inst, completed, quote, now), state, new PortfolioContext(budget, cash, values, now));
+            }
             if (signal.Action == SignalAction.None) continue;
             var side = signal.Action == SignalAction.Buy ? OrderSide.Buy : OrderSide.Sell;
             if (side == OrderSide.Sell && pos is null) continue;
@@ -117,6 +135,10 @@ public sealed class StockAdvisor
             if (suggestion is null) continue;
             var id = _repo.Suggestions.Add(suggestion);
             var saved = _repo.Suggestions.Get(id)!;
+            // final review F5: the below-SMA half sale is used up for its episode once it is suggested
+            if (signal.Reason == TrendAtrStrategy.BelowSmaReason && signal.EpisodeStart is { } episode && pos is not null
+                && _repo.StockPositions.Get(pos.Id) is { } held)
+                _repo.StockPositions.Upsert(held with { BelowSmaSoldOn = episode });
             _journal.Write("suggestion",
                 $"Ordine suggerito: {(side == OrderSide.Buy ? "Acquista" : "Vendi")} {BotText.Num(saved.Quantity)} {symbol} a limite {BotText.Num(saved.LimitPrice)}",
                 MarketKind.Stock, symbol, new { id, side, quantity = saved.Quantity, limit = saved.LimitPrice, reason = saved.Reason });
@@ -221,7 +243,13 @@ public sealed class StockAdvisor
             var p = cfg.Stocks.Strategy.Trend ?? new TrendAtrParams();
             var atr = completed.Count > 0 ? Ind.Atr(completed, p.AtrPeriod) : [];
             var last = atr.Length > 0 ? atr[^1] : double.NaN;
-            if (double.IsFinite(last) && last > 0) updated = updated with { InitialStopDistance = ExitRules.InitialStopDistance(last, p.AtrStopMultiplier) };
+            if (double.IsFinite(last) && last > 0)
+            {
+                updated = updated with { InitialStopDistance = ExitRules.InitialStopDistance(last, p.AtrStopMultiplier) };
+                // final review F1: a holding the user handed to the bot ("Gestita dal bot") is measured from the hand-over price
+                if (updated.ExitReference is null && updated.Source is "manual" or "csv")
+                    updated = updated with { ExitReference = quote.Last, HighestPriceSinceEntry = quote.Last };
+            }
             else OncePerDay(symbol, "stopdata", romeDay, "decision", $"dati insufficienti per lo stop di {symbol}");
         }
         if (updated != pos) _repo.StockPositions.Upsert(updated);
@@ -246,7 +274,8 @@ public sealed class StockAdvisor
     }
 
     // Fetched at most once per Rome day per symbol (retry after 15 min when nothing came back); stored for the HUD and /api/estimates.
-    async Task<List<Candle>> CompletedCandlesAsync(string symbol, DateOnly today, DateOnly romeDay, CancellationToken ct)
+    // Final review F4: completed = before the day of the fetch; Stale is true when the set in memory was fetched on an earlier day.
+    async Task<(List<Candle> Candles, bool Stale)> CompletedCandlesAsync(string symbol, DateOnly today, DateOnly romeDay, CancellationToken ct)
     {
         var now = _clock.UtcNow;
         var dayKey = $"stock.candles:{symbol}";
@@ -277,9 +306,10 @@ public sealed class StockAdvisor
                     OncePerDay(symbol, "nohistory", romeDay, "alert", $"storico non disponibile per {symbol}");
             }
         }
-        if (cached.Candles is null) return [];                                                      // yesterday's set (if any) beats none
-        return cached.Candles.Where(k => DateOnly.FromDateTime(k.Time.UtcDateTime) < today && k.Open > 0 && k.High > 0 && k.Low > 0 && k.Close > 0)
-            .OrderBy(k => k.Time).ToList();
+        if (cached.Candles is null) return ([], false);                                             // yesterday's set (if any) beats none for the HUD
+        var day = cached.Day;
+        return (cached.Candles.Where(k => DateOnly.FromDateTime(k.Time.UtcDateTime) < day && k.Open > 0 && k.High > 0 && k.Low > 0 && k.Close > 0)
+            .OrderBy(k => k.Time).ToList(), day != romeDay);
     }
 
     DateTimeOffset? LastPacBuy(string symbol)
@@ -318,6 +348,9 @@ public sealed class StockAdvisor
         try { fx = await _fx.EurPerUnitAsync(inst.Currency, date, ct).ConfigureAwait(false); }       // ruling P22: before any write
         catch (InvalidOperationException e) { throw new ArgumentException(e.Message, e); }
 
+        // final review F2: the state, the position and the realization in ONE transaction; the journal follows the commit
+        _repo.Db.InTransaction(() =>
+        {
         if (!_repo.Suggestions.UpdateState(id, SuggestionState.Pending, SuggestionState.Executed, price, quantity, feesEur, at))
             throw new InvalidOperationException("ordine suggerito non in attesa");
 
@@ -354,6 +387,7 @@ public sealed class StockAdvisor
                 TakeProfitStepsDone = s.Purpose == OrderPurpose.TakeProfit ? pos.TakeProfitStepsDone + 1 : pos.TakeProfitStepsDone,
             });
         }
+        });
 
         _journal.Write("suggestion",
             $"Ordine eseguito: {BotText.Side(s.Side)} {BotText.Num(quantity)} {s.Symbol} a {BotText.Num(price)} (commissioni {BotText.Num(feesEur)} €)",

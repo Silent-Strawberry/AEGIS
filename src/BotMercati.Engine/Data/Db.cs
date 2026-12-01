@@ -34,13 +34,49 @@ public sealed class Db
         return c;
     }
 
+    // ---- ambient transaction (final review F2) ----
+
+    sealed class Ambient
+    {
+        public required Db Owner;
+        public required SqliteConnection Connection;
+        public required SqliteTransaction Transaction;
+    }
+
+    [ThreadStatic] static Ambient? _ambient;
+
+    /// <summary>
+    /// Runs <paramref name="body"/> in one <c>BEGIN IMMEDIATE</c> transaction: every repository call made on this thread meanwhile
+    /// uses it (see <see cref="Lease"/>). Commits when the body returns, rolls back when it throws. A nested call joins the
+    /// outer transaction. The body must be synchronous (the slot is thread-static).
+    /// </summary>
+    public void InTransaction(Action body)
+    {
+        if (_ambient is { } outer && ReferenceEquals(outer.Owner, this)) { body(); return; }
+        var saved = _ambient;
+        using var c = Open();
+        using var tx = c.BeginTransaction(deferred: false);
+        _ambient = new Ambient { Owner = this, Connection = c, Transaction = tx };
+        try
+        {
+            body();
+            tx.Commit();
+        }
+        finally { _ambient = saved; }
+    }
+
+    /// <summary>The ambient transaction's connection when this thread is inside <see cref="InTransaction"/>, otherwise a fresh one.</summary>
+    public DbLease Lease() => _ambient is { } a && ReferenceEquals(a.Owner, this)
+        ? new DbLease(a.Connection, a.Transaction, owned: false)
+        : new DbLease(Open(), null, owned: true);
+
     public void Migrate()
     {
         using var c = Open();
         Exec(c, "PRAGMA journal_mode=WAL");
         Exec(c, "CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL)");
         var current = SchemaVersionOn(c);
-        foreach (var (version, sql) in Migrations.Where(m => m.Version > current).OrderBy(m => m.Version))
+        foreach (var (version, sql, code) in Migrations.Where(m => m.Version > current).OrderBy(m => m.Version))
         {
             using var tx = c.BeginTransaction();
             using (var cmd = c.CreateCommand())
@@ -49,6 +85,7 @@ public sealed class Db
                 cmd.CommandText = sql;
                 cmd.ExecuteNonQuery();
             }
+            code?.Invoke(c, tx);
             using (var cmd = c.CreateCommand())
             {
                 cmd.Transaction = tx;
@@ -83,7 +120,7 @@ public sealed class Db
         cmd.ExecuteNonQuery();
     }
 
-    static readonly (int Version, string Sql)[] Migrations =
+    static readonly (int Version, string Sql, Action<SqliteConnection, SqliteTransaction>? Code)[] Migrations =
     [
         (1, """
             CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_ms INTEGER NOT NULL);
@@ -132,8 +169,65 @@ public sealed class Db
               id INTEGER PRIMARY KEY AUTOINCREMENT, created_ms INTEGER NOT NULL, symbols_json TEXT NOT NULL, strategy_kind TEXT NOT NULL,
               params_hash TEXT NOT NULL, cagr REAL, max_drawdown REAL, result_json TEXT NOT NULL);
             CREATE INDEX ix_backtests_hash ON backtests(params_hash);
-            """),
+            """, null),
+        // final review: F1 exit reference, F5 below-SMA episode, F3 trade id, F19 stock lots, F21/F23 realization links
+        (2, """
+            ALTER TABLE positions ADD COLUMN exit_reference TEXT;
+            ALTER TABLE positions ADD COLUMN below_sma_sold_on TEXT;
+            ALTER TABLE stock_positions ADD COLUMN exit_reference TEXT;
+            ALTER TABLE stock_positions ADD COLUMN below_sma_sold_on TEXT;
+            ALTER TABLE fills ADD COLUMN trade_id TEXT;
+            ALTER TABLE tax_realizations ADD COLUMN suggestion_id INTEGER;
+            ALTER TABLE tax_realizations ADD COLUMN managed INTEGER NOT NULL DEFAULT 0;
+            CREATE TABLE stock_lots(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, date TEXT NOT NULL, quantity TEXT NOT NULL, cost_eur TEXT NOT NULL,
+              source TEXT NOT NULL, suggestion_id INTEGER);
+            CREATE INDEX ix_stock_lots_symbol ON stock_lots(symbol);
+            """, SeedStockLots),
     ];
+
+    /// <summary>Migration 2 (F19): one lot per existing stock position (OpenedOn, Quantity, Quantity × AverageCostEur), computed in decimal.</summary>
+    static void SeedStockLots(SqliteConnection c, SqliteTransaction tx)
+    {
+        var rows = new List<(string Symbol, string Date, decimal Qty, decimal Cost, string Source)>();
+        using (var sel = c.CreateCommand())
+        {
+            sel.Transaction = tx;
+            sel.CommandText = "SELECT symbol, opened_on, quantity, average_cost_eur, source FROM stock_positions ORDER BY id";
+            using var r = sel.ExecuteReader();
+            while (r.Read())
+            {
+                var q = decimal.Parse(r.GetString(2), System.Globalization.NumberStyles.Number | System.Globalization.NumberStyles.AllowExponent, System.Globalization.CultureInfo.InvariantCulture);
+                var a = decimal.Parse(r.GetString(3), System.Globalization.NumberStyles.Number | System.Globalization.NumberStyles.AllowExponent, System.Globalization.CultureInfo.InvariantCulture);
+                rows.Add((r.GetString(0), r.GetString(1), q, q * a, r.GetString(4)));
+            }
+        }
+        foreach (var (symbol, date, qty, cost, source) in rows)
+        {
+            using var ins = c.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = "INSERT INTO stock_lots(symbol, date, quantity, cost_eur, source, suggestion_id) VALUES(@s, @d, @q, @c, @src, NULL)";
+            ins.Parameters.AddWithValue("@s", symbol);
+            ins.Parameters.AddWithValue("@d", date);
+            ins.Parameters.AddWithValue("@q", qty.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            ins.Parameters.AddWithValue("@c", cost.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            ins.Parameters.AddWithValue("@src", source);
+            ins.ExecuteNonQuery();
+        }
+    }
+}
+
+/// <summary>A connection lent by <see cref="Db.Lease"/>: the ambient one (not closed on dispose) or a fresh one (closed on dispose).</summary>
+public sealed class DbLease : IDisposable
+{
+    readonly bool _owned;
+    public SqliteConnection Connection { get; }
+    public SqliteTransaction? Transaction { get; }
+
+    internal DbLease(SqliteConnection connection, SqliteTransaction? transaction, bool owned)
+    { Connection = connection; Transaction = transaction; _owned = owned; }
+
+    public void Dispose() { if (_owned) Connection.Dispose(); }
 }
 
 /// <summary>Created by the DI container, so disposing the host clears the SQLite connection pools (pooled handles lock the db file).</summary>

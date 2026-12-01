@@ -6,7 +6,7 @@ using BotMercati.Tests.Core;
 
 namespace BotMercati.Tests.Engine;
 
-public class StockAdvisorTests
+public partial class StockAdvisorTests
 {
     static readonly DateTimeOffset At0910 = new(2026, 12, 1, 8, 10, 0, TimeSpan.Zero);                // Tue 09:10 Rome
     static ScriptedStrategy S(Signal sig) => new((_, _) => sig);

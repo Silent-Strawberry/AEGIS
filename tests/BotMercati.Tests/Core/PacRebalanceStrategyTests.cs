@@ -19,7 +19,9 @@ public class PacRebalanceStrategyTests
         var s = pac.Evaluate(Snap("BTC/EUR"), null, Pf(1_000m));
         Assert.Equal((SignalAction.Buy, 100m, OrderPurpose.Pac, "pac"), (s.Action, s.BuyAmountEur, s.Purpose, pac.Id));
         last = Now.AddDays(-7);                Assert.Equal(SignalAction.Buy, pac.Evaluate(Snap("BTC/EUR"), null, Pf(1_000m)).Action);
-        last = Now.AddDays(-7).AddMinutes(1);  Assert.Equal(SignalAction.None, pac.Evaluate(Snap("BTC/EUR"), null, Pf(1_000m)).Action);
+        // final review F6 (pinned case changed): calendar UTC dates, so a fill a minute after the evaluation 7 days ago is due today
+        last = Now.AddDays(-7).AddMinutes(1);  Assert.Equal(SignalAction.Buy, pac.Evaluate(Snap("BTC/EUR"), null, Pf(1_000m)).Action);
+        last = Now.AddDays(-6).AddHours(-9);   Assert.Equal(SignalAction.None, pac.Evaluate(Snap("BTC/EUR"), null, Pf(1_000m)).Action);   // 25 Nov 01:00: 6 dates
         last = null;                           Assert.Equal(SignalAction.None, pac.Evaluate(Snap("BTC/EUR"), null, Pf(99m)).Action);   // cash < amount
         last = Now.AddDays(-1);
         var losing = new PositionState("BTC/EUR", 1m, 500m, 500m, 0m, 0, "pac", true);

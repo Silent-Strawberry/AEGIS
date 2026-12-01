@@ -11,9 +11,11 @@ public sealed record OrderRecord(OrderRequest Request, string ExchangeId, bool I
     decimal? AveragePrice, string? Error, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
 
 public sealed record StockPositionRecord(long Id, string Symbol, string Currency, decimal Quantity, decimal AverageEntryPrice, decimal AverageCostEur, bool ManagedByBot,
-    string Source, DateOnly OpenedOn, decimal HighestPriceSinceEntry, decimal InitialStopDistance, int TakeProfitStepsDone, string StrategyId)
+    string Source, DateOnly OpenedOn, decimal HighestPriceSinceEntry, decimal InitialStopDistance, int TakeProfitStepsDone, string StrategyId,
+    decimal? ExitReference = null, DateOnly? BelowSmaSoldOn = null)
 {
-    public PositionState ToPositionState() => new(Symbol, Quantity, AverageEntryPrice, HighestPriceSinceEntry, InitialStopDistance, TakeProfitStepsDone, StrategyId, ManagedByBot);
+    public PositionState ToPositionState() => new(Symbol, Quantity, AverageEntryPrice, HighestPriceSinceEntry, InitialStopDistance, TakeProfitStepsDone, StrategyId, ManagedByBot,
+        ExitReference, BelowSmaSoldOn);
 }
 
 public sealed record JournalEntry(long Id, DateTimeOffset Time, string Kind, MarketKind? Market, string? Symbol, string Message, string? DataJson);
@@ -31,9 +33,11 @@ public sealed record BacktestRecord(long Id, DateTimeOffset CreatedAt, IReadOnly
 /// <summary>Parameter and reader helpers shared by the repositories (all SQL is parameterized).</summary>
 static class Sql
 {
-    public static SqliteCommand Cmd(SqliteConnection c, string sql, params (string Name, object? Value)[] p)
+    /// <summary>A command on the lease's connection, enlisted in its transaction (the ambient one inside <see cref="Db.InTransaction"/>).</summary>
+    public static SqliteCommand Cmd(DbLease l, string sql, params (string Name, object? Value)[] p)
     {
-        var cmd = c.CreateCommand();
+        var cmd = l.Connection.CreateCommand();
+        cmd.Transaction = l.Transaction;
         cmd.CommandText = sql;
         foreach (var (name, value) in p) cmd.Parameters.AddWithValue(name, Conv(value));
         return cmd;
@@ -41,14 +45,14 @@ static class Sql
 
     public static int Run(Db db, string sql, params (string, object?)[] p)
     {
-        using var c = db.Open();
+        using var c = db.Lease();
         using var cmd = Cmd(c, sql, p);
         return cmd.ExecuteNonQuery();
     }
 
     public static List<T> List<T>(Db db, Func<SqliteDataReader, T> map, string sql, params (string, object?)[] p)
     {
-        using var c = db.Open();
+        using var c = db.Lease();
         using var cmd = Cmd(c, sql, p);
         using var r = cmd.ExecuteReader();
         var l = new List<T>();
@@ -80,10 +84,10 @@ static class Sql
     public static string? StrN(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetString(i);
     public static T Enm<T>(SqliteDataReader r, int i) where T : struct, Enum => Enum.Parse<T>(r.GetString(i));
     public static double Dbl(SqliteDataReader r, int i) => r.IsDBNull(i) ? double.NaN : r.GetDouble(i);
-    public static long LastRowId(SqliteConnection c)
+    public static DateOnly? DateN(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : Date(r, i);
+    public static long LastRowId(DbLease c)
     {
-        using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT last_insert_rowid()";
+        using var cmd = Cmd(c, "SELECT last_insert_rowid()");
         return Convert.ToInt64(cmd.ExecuteScalar());
     }
 }
@@ -128,7 +132,7 @@ public sealed class OrderRepository
     /// <param name="nonProtectiveOnly">true: StopExit and EmergencyStop rows are not counted (they never use up MaxOrdersPerDay, Task 17 fix round 1).</param>
     public int CountCreatedSince(DateTimeOffset since, bool isPaper, bool nonProtectiveOnly = false)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using var cmd = Sql.Cmd(c, "SELECT COUNT(*) FROM orders WHERE is_paper = @paper AND created_ms >= @since AND (@all = 1 OR purpose NOT IN (@stopExit, @emergency))",
             ("@paper", isPaper), ("@since", since), ("@all", !nonProtectiveOnly), ("@stopExit", OrderPurpose.StopExit), ("@emergency", OrderPurpose.EmergencyStop));
         return Convert.ToInt32(cmd.ExecuteScalar());
@@ -144,38 +148,46 @@ public sealed class FillRepository
     readonly Db _db;
     public FillRepository(Db db) => _db = db;
 
-    static string Key(Fill f, bool isPaper) => string.Create(CultureInfo.InvariantCulture,
+    /// <summary>The composite key every fill had before trade ids (and still has without one).</summary>
+    static string LegacyKey(Fill f, bool isPaper) => string.Create(CultureInfo.InvariantCulture,
         $"{f.ClientOrderId}|{f.Time.ToUnixTimeMilliseconds()}|{f.Quantity:G29}|{f.Price:G29}|{(isPaper ? 1 : 0)}");
 
+    /// <summary>Final review F3: <c>{clientOrderId}|t:{tradeId}|{paper}</c> when the trade id is known, otherwise the legacy key.</summary>
+    static string Key(Fill f, bool isPaper) => string.IsNullOrEmpty(f.TradeId)
+        ? LegacyKey(f, isPaper)
+        : string.Create(CultureInfo.InvariantCulture, $"{f.ClientOrderId}|t:{f.TradeId}|{(isPaper ? 1 : 0)}");
+
+    /// <summary>False when the fill is already stored, under its key or (stored before trade ids) under the legacy key.</summary>
     public bool Add(Fill f, bool isPaper)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using var cmd = Sql.Cmd(c, """
-            INSERT OR IGNORE INTO fills(fill_key, is_paper, client_order_id, symbol, side, quantity, price, fee, fee_currency, time_ms)
-            VALUES(@key, @paper, @cid, @sym, @side, @qty, @price, @fee, @cur, @time)
+            INSERT OR IGNORE INTO fills(fill_key, is_paper, client_order_id, symbol, side, quantity, price, fee, fee_currency, time_ms, trade_id)
+            SELECT @key, @paper, @cid, @sym, @side, @qty, @price, @fee, @cur, @time, @trade
+            WHERE NOT EXISTS (SELECT 1 FROM fills WHERE fill_key = @legacy)
             """,
-            ("@key", Key(f, isPaper)), ("@paper", isPaper), ("@cid", f.ClientOrderId), ("@sym", f.Symbol), ("@side", f.Side),
-            ("@qty", f.Quantity), ("@price", f.Price), ("@fee", f.Fee), ("@cur", f.FeeCurrency), ("@time", f.Time));
+            ("@key", Key(f, isPaper)), ("@legacy", LegacyKey(f, isPaper)), ("@paper", isPaper), ("@cid", f.ClientOrderId), ("@sym", f.Symbol), ("@side", f.Side),
+            ("@qty", f.Quantity), ("@price", f.Price), ("@fee", f.Fee), ("@cur", f.FeeCurrency), ("@time", f.Time), ("@trade", f.TradeId));
         return cmd.ExecuteNonQuery() == 1;
     }
 
     public bool Exists(Fill f, bool isPaper)
     {
-        using var c = _db.Open();
-        using var cmd = Sql.Cmd(c, "SELECT COUNT(*) FROM fills WHERE fill_key = @key", ("@key", Key(f, isPaper)));
+        using var c = _db.Lease();
+        using var cmd = Sql.Cmd(c, "SELECT COUNT(*) FROM fills WHERE fill_key IN (@key, @legacy)", ("@key", Key(f, isPaper)), ("@legacy", LegacyKey(f, isPaper)));
         return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
     }
 
     public IReadOnlyList<Fill> Since(DateTimeOffset since, bool isPaper, string? symbol = null)
-        => Sql.List(_db, r => new Fill(r.GetString(0), r.GetString(1), Sql.Enm<OrderSide>(r, 2), Sql.Dec(r, 3), Sql.Dec(r, 4), Sql.Dec(r, 5), r.GetString(6), Sql.Time(r, 7)),
+        => Sql.List(_db, r => new Fill(r.GetString(0), r.GetString(1), Sql.Enm<OrderSide>(r, 2), Sql.Dec(r, 3), Sql.Dec(r, 4), Sql.Dec(r, 5), r.GetString(6), Sql.Time(r, 7), Sql.StrN(r, 8)),
             """
-            SELECT client_order_id, symbol, side, quantity, price, fee, fee_currency, time_ms FROM fills
+            SELECT client_order_id, symbol, side, quantity, price, fee, fee_currency, time_ms, trade_id FROM fills
             WHERE is_paper = @paper AND time_ms >= @since AND (@sym IS NULL OR symbol = @sym) ORDER BY time_ms, id
             """, ("@paper", isPaper), ("@since", since), ("@sym", symbol));
 
     public DateTimeOffset? LatestTime(bool isPaper)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using var cmd = Sql.Cmd(c, "SELECT MAX(time_ms) FROM fills WHERE is_paper = @paper", ("@paper", isPaper));
         var v = cmd.ExecuteScalar();
         return v is null or DBNull ? null : DateTimeOffset.FromUnixTimeMilliseconds(Convert.ToInt64(v));
@@ -187,21 +199,24 @@ public sealed class PositionRepository
     readonly Db _db;
     public PositionRepository(Db db) => _db = db;
 
-    const string Cols = "symbol, quantity, average_entry_price, highest_price, initial_stop_distance, tp_steps, strategy_id, managed_by_bot";
+    const string Cols = "symbol, quantity, average_entry_price, highest_price, initial_stop_distance, tp_steps, strategy_id, managed_by_bot, exit_reference, below_sma_sold_on";
 
     public PositionState? Get(string symbol, bool isPaper)
         => Sql.One(_db, Map, $"SELECT {Cols} FROM positions WHERE symbol = @sym AND is_paper = @paper", ("@sym", symbol), ("@paper", isPaper));
 
     public void Upsert(PositionState p, bool isPaper)
         => Sql.Run(_db, """
-            INSERT INTO positions(symbol, is_paper, quantity, average_entry_price, highest_price, initial_stop_distance, tp_steps, strategy_id, managed_by_bot)
-            VALUES(@sym, @paper, @qty, @avg, @high, @stop, @tp, @strat, @managed)
+            INSERT INTO positions(symbol, is_paper, quantity, average_entry_price, highest_price, initial_stop_distance, tp_steps, strategy_id, managed_by_bot,
+              exit_reference, below_sma_sold_on)
+            VALUES(@sym, @paper, @qty, @avg, @high, @stop, @tp, @strat, @managed, @exitref, @belowsma)
             ON CONFLICT(symbol, is_paper) DO UPDATE SET quantity=excluded.quantity, average_entry_price=excluded.average_entry_price,
               highest_price=excluded.highest_price, initial_stop_distance=excluded.initial_stop_distance, tp_steps=excluded.tp_steps,
-              strategy_id=excluded.strategy_id, managed_by_bot=excluded.managed_by_bot
+              strategy_id=excluded.strategy_id, managed_by_bot=excluded.managed_by_bot, exit_reference=excluded.exit_reference,
+              below_sma_sold_on=excluded.below_sma_sold_on
             """,
             ("@sym", p.Symbol), ("@paper", isPaper), ("@qty", p.Quantity), ("@avg", p.AverageEntryPrice), ("@high", p.HighestPriceSinceEntry),
-            ("@stop", p.InitialStopDistance), ("@tp", p.TakeProfitStepsDone), ("@strat", p.StrategyId), ("@managed", p.ManagedByBot));
+            ("@stop", p.InitialStopDistance), ("@tp", p.TakeProfitStepsDone), ("@strat", p.StrategyId), ("@managed", p.ManagedByBot),
+            ("@exitref", p.ExitReference), ("@belowsma", p.BelowSmaSoldOn));
 
     public void Delete(string symbol, bool isPaper)
         => Sql.Run(_db, "DELETE FROM positions WHERE symbol = @sym AND is_paper = @paper", ("@sym", symbol), ("@paper", isPaper));
@@ -211,7 +226,8 @@ public sealed class PositionRepository
 
     public void DeleteAll(bool isPaper) => Sql.Run(_db, "DELETE FROM positions WHERE is_paper = @paper", ("@paper", isPaper));
 
-    static PositionState Map(SqliteDataReader r) => new(r.GetString(0), Sql.Dec(r, 1), Sql.Dec(r, 2), Sql.Dec(r, 3), Sql.Dec(r, 4), r.GetInt32(5), r.GetString(6), Sql.Bool(r, 7));
+    static PositionState Map(SqliteDataReader r) => new(r.GetString(0), Sql.Dec(r, 1), Sql.Dec(r, 2), Sql.Dec(r, 3), Sql.Dec(r, 4), r.GetInt32(5), r.GetString(6), Sql.Bool(r, 7),
+        Sql.DecN(r, 8), Sql.DateN(r, 9));
 }
 
 public sealed class StockPositionRepository
@@ -219,7 +235,7 @@ public sealed class StockPositionRepository
     readonly Db _db;
     public StockPositionRepository(Db db) => _db = db;
 
-    const string Cols = "id, symbol, currency, quantity, average_entry_price, average_cost_eur, managed_by_bot, source, opened_on, highest_price, initial_stop_distance, tp_steps, strategy_id";
+    const string Cols = "id, symbol, currency, quantity, average_entry_price, average_cost_eur, managed_by_bot, source, opened_on, highest_price, initial_stop_distance, tp_steps, strategy_id, exit_reference, below_sma_sold_on";
 
     public IReadOnlyList<StockPositionRecord> All() => Sql.List(_db, Map, $"SELECT {Cols} FROM stock_positions ORDER BY symbol");
     public StockPositionRecord? Get(long id) => Sql.One(_db, Map, $"SELECT {Cols} FROM stock_positions WHERE id = @id", ("@id", id));
@@ -228,19 +244,20 @@ public sealed class StockPositionRepository
     /// <summary>One row per symbol: matches on <c>Symbol</c> (the record's Id is ignored) and returns the row id.</summary>
     public long Upsert(StockPositionRecord p)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using (var cmd = Sql.Cmd(c, """
             INSERT INTO stock_positions(symbol, currency, quantity, average_entry_price, average_cost_eur, managed_by_bot, source, opened_on,
-              highest_price, initial_stop_distance, tp_steps, strategy_id)
-            VALUES(@sym, @cur, @qty, @avg, @cost, @managed, @source, @opened, @high, @stop, @tp, @strat)
+              highest_price, initial_stop_distance, tp_steps, strategy_id, exit_reference, below_sma_sold_on)
+            VALUES(@sym, @cur, @qty, @avg, @cost, @managed, @source, @opened, @high, @stop, @tp, @strat, @exitref, @belowsma)
             ON CONFLICT(symbol) DO UPDATE SET currency=excluded.currency, quantity=excluded.quantity, average_entry_price=excluded.average_entry_price,
               average_cost_eur=excluded.average_cost_eur, managed_by_bot=excluded.managed_by_bot, source=excluded.source, opened_on=excluded.opened_on,
               highest_price=excluded.highest_price, initial_stop_distance=excluded.initial_stop_distance, tp_steps=excluded.tp_steps,
-              strategy_id=excluded.strategy_id
+              strategy_id=excluded.strategy_id, exit_reference=excluded.exit_reference, below_sma_sold_on=excluded.below_sma_sold_on
             """,
             ("@sym", p.Symbol), ("@cur", p.Currency), ("@qty", p.Quantity), ("@avg", p.AverageEntryPrice), ("@cost", p.AverageCostEur),
             ("@managed", p.ManagedByBot), ("@source", p.Source), ("@opened", p.OpenedOn), ("@high", p.HighestPriceSinceEntry),
-            ("@stop", p.InitialStopDistance), ("@tp", p.TakeProfitStepsDone), ("@strat", p.StrategyId)))
+            ("@stop", p.InitialStopDistance), ("@tp", p.TakeProfitStepsDone), ("@strat", p.StrategyId), ("@exitref", p.ExitReference),
+            ("@belowsma", p.BelowSmaSoldOn)))
             cmd.ExecuteNonQuery();
         using var sel = Sql.Cmd(c, "SELECT id FROM stock_positions WHERE symbol = @sym", ("@sym", p.Symbol));
         return Convert.ToInt64(sel.ExecuteScalar());
@@ -249,7 +266,7 @@ public sealed class StockPositionRepository
     public void Delete(long id) => Sql.Run(_db, "DELETE FROM stock_positions WHERE id = @id", ("@id", id));
 
     static StockPositionRecord Map(SqliteDataReader r) => new(r.GetInt64(0), r.GetString(1), r.GetString(2), Sql.Dec(r, 3), Sql.Dec(r, 4), Sql.Dec(r, 5), Sql.Bool(r, 6),
-        r.GetString(7), Sql.Date(r, 8), Sql.Dec(r, 9), Sql.Dec(r, 10), r.GetInt32(11), r.GetString(12));
+        r.GetString(7), Sql.Date(r, 8), Sql.Dec(r, 9), Sql.Dec(r, 10), r.GetInt32(11), r.GetString(12), Sql.DecN(r, 13), Sql.DateN(r, 14));
 }
 
 public sealed class JournalRepository
@@ -259,7 +276,7 @@ public sealed class JournalRepository
 
     public long Add(JournalEntry e)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using (var cmd = Sql.Cmd(c, "INSERT INTO journal(time_ms, kind, market, symbol, message, data_json) VALUES(@time, @kind, @market, @sym, @msg, @data)",
             ("@time", e.Time), ("@kind", e.Kind), ("@market", e.Market), ("@sym", e.Symbol), ("@msg", e.Message), ("@data", e.DataJson)))
             cmd.ExecuteNonQuery();
@@ -286,7 +303,7 @@ public sealed class SuggestionRepository
     /// <summary>INSERT OR IGNORE on the unique key; returns the id of the new or already existing row.</summary>
     public long Add(StockSuggestion s)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using (var cmd = Sql.Cmd(c, """
             INSERT OR IGNORE INTO suggestions(key, created_ms, symbol, side, quantity, limit_price, broker_stop_price, valid_until_ms, purpose, reason,
               tax_estimate_eur, fee_estimate_eur, data_as_of_ms, state, executed_price, executed_quantity, executed_fees_eur, executed_at_ms)
@@ -335,21 +352,18 @@ public sealed class CandleRepository
     readonly Db _db;
     public CandleRepository(Db db) => _db = db;
 
-    public void Upsert(string source, string symbol, IEnumerable<Candle> candles)
+    public void Upsert(string source, string symbol, IEnumerable<Candle> candles) => _db.InTransaction(() =>
     {
-        using var c = _db.Open();
-        using var tx = c.BeginTransaction();
+        using var c = _db.Lease();
         foreach (var k in candles)
         {
             using var cmd = Sql.Cmd(c, """
                 INSERT OR REPLACE INTO candles(source, symbol, time_ms, open, high, low, close, volume) VALUES(@src, @sym, @time, @o, @h, @l, @c, @v)
                 """,
                 ("@src", source), ("@sym", symbol), ("@time", k.Time), ("@o", k.Open), ("@h", k.High), ("@l", k.Low), ("@c", k.Close), ("@v", k.Volume));
-            cmd.Transaction = tx;
             cmd.ExecuteNonQuery();
         }
-        tx.Commit();
-    }
+    });
 
     public IReadOnlyList<Candle> Get(string source, string symbol, DateTimeOffset from, DateTimeOffset? to = null)
         => Sql.List(_db, r => new Candle(Sql.Time(r, 0), Sql.Dec(r, 1), Sql.Dec(r, 2), Sql.Dec(r, 3), Sql.Dec(r, 4), Sql.Dec(r, 5)),
@@ -360,7 +374,7 @@ public sealed class CandleRepository
 
     public DateTimeOffset? LastTime(string source, string symbol)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using var cmd = Sql.Cmd(c, "SELECT MAX(time_ms) FROM candles WHERE source = @src AND symbol = @sym", ("@src", source), ("@sym", symbol));
         var v = cmd.ExecuteScalar();
         return v is null or DBNull ? null : DateTimeOffset.FromUnixTimeMilliseconds(Convert.ToInt64(v));
@@ -372,19 +386,16 @@ public sealed class FxRepository
     readonly Db _db;
     public FxRepository(Db db) => _db = db;
 
-    public void Upsert(IEnumerable<FxRate> rates)
+    public void Upsert(IEnumerable<FxRate> rates) => _db.InTransaction(() =>
     {
-        using var c = _db.Open();
-        using var tx = c.BeginTransaction();
+        using var c = _db.Lease();
         foreach (var f in rates)
         {
             using var cmd = Sql.Cmd(c, "INSERT OR REPLACE INTO fx(currency, date, units_per_eur) VALUES(@cur, @date, @rate)",
                 ("@cur", f.Currency.ToUpperInvariant()), ("@date", f.Date), ("@rate", f.UnitsPerEur));
-            cmd.Transaction = tx;
             cmd.ExecuteNonQuery();
         }
-        tx.Commit();
-    }
+    });
 
     /// <summary>Latest rate in [date - 7 days, date]; the currency is matched upper-cased.</summary>
     public FxRate? GetOnOrBefore(string currency, DateOnly date)
@@ -402,7 +413,7 @@ public sealed class BacktestRepository
 
     public long Add(BacktestRecord b)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using (var cmd = Sql.Cmd(c, "INSERT INTO backtests(created_ms, symbols_json, strategy_kind, params_hash, cagr, max_drawdown, result_json) VALUES(@created, @syms, @kind, @hash, @cagr, @dd, @result)",
             ("@created", b.CreatedAt), ("@syms", JsonSerializer.Serialize(b.Symbols)), ("@kind", b.StrategyKind), ("@hash", b.ParamsHash),
             ("@cagr", b.Cagr), ("@dd", b.MaxDrawdown), ("@result", b.ResultJson)))
@@ -417,7 +428,7 @@ public sealed class BacktestRepository
 
     public bool AnyWithParamsHash(string paramsHash)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using var cmd = Sql.Cmd(c, "SELECT COUNT(*) FROM backtests WHERE params_hash = @hash", ("@hash", paramsHash));
         return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
     }
@@ -433,7 +444,7 @@ public sealed class KvRepository
 
     public string? Get(string key)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using var cmd = Sql.Cmd(c, "SELECT value FROM kv WHERE key = @key", ("@key", key));
         return cmd.ExecuteScalar() as string;
     }
@@ -458,15 +469,17 @@ public sealed class TaxRepository
     readonly Db _db;
     public TaxRepository(Db db) => _db = db;
 
-    public long AddRealization(MarketKind market, bool isPaper, Realization r)
+    /// <param name="suggestionId">Final review F21: the stock suggestion this sale executed (its correction replaces the row).</param>
+    /// <param name="managed">Final review F23: a sale of a bot-managed stock position (it counts toward the stock halt equity).</param>
+    public long AddRealization(MarketKind market, bool isPaper, Realization r, long? suggestionId = null, bool managed = false)
     {
-        using var c = _db.Open();
+        using var c = _db.Lease();
         using (var cmd = Sql.Cmd(c, """
-            INSERT INTO tax_realizations(market, is_paper, symbol, category, date, proceeds_eur, cost_eur, fees_eur)
-            VALUES(@market, @paper, @sym, @cat, @date, @proceeds, @cost, @fees)
+            INSERT INTO tax_realizations(market, is_paper, symbol, category, date, proceeds_eur, cost_eur, fees_eur, suggestion_id, managed)
+            VALUES(@market, @paper, @sym, @cat, @date, @proceeds, @cost, @fees, @sid, @managed)
             """,
             ("@market", market), ("@paper", isPaper), ("@sym", r.Symbol), ("@cat", r.Category), ("@date", r.Date),
-            ("@proceeds", r.ProceedsEur), ("@cost", r.CostEur), ("@fees", r.FeesEur)))
+            ("@proceeds", r.ProceedsEur), ("@cost", r.CostEur), ("@fees", r.FeesEur), ("@sid", suggestionId), ("@managed", managed)))
             cmd.ExecuteNonQuery();
         return Sql.LastRowId(c);
     }
@@ -476,21 +489,18 @@ public sealed class TaxRepository
             "SELECT symbol, category, date, proceeds_eur, cost_eur, fees_eur FROM tax_realizations WHERE market = @market AND is_paper = @paper ORDER BY date, id",
             ("@market", market), ("@paper", isPaper));
 
-    public void ReplaceLosses(MarketKind market, IEnumerable<CarriedLoss> losses)
+    public void ReplaceLosses(MarketKind market, IEnumerable<CarriedLoss> losses) => _db.InTransaction(() =>
     {
-        using var c = _db.Open();
-        using var tx = c.BeginTransaction();
+        using var c = _db.Lease();
         using (var del = Sql.Cmd(c, "DELETE FROM carried_losses WHERE market = @market", ("@market", market)))
-        { del.Transaction = tx; del.ExecuteNonQuery(); }
+            del.ExecuteNonQuery();
         foreach (var l in losses)
         {
             using var ins = Sql.Cmd(c, "INSERT INTO carried_losses(market, basket, year_realized, remaining_eur) VALUES(@market, @basket, @year, @rem)",
                 ("@market", market), ("@basket", l.Basket), ("@year", l.YearRealized), ("@rem", l.RemainingEur));
-            ins.Transaction = tx;
             ins.ExecuteNonQuery();
         }
-        tx.Commit();
-    }
+    });
 
     public IReadOnlyList<CarriedLoss> Losses(MarketKind market)
         => Sql.List(_db, r => new CarriedLoss(Sql.Enm<Basket>(r, 0), r.GetInt32(1), Sql.Dec(r, 2)),
@@ -510,9 +520,12 @@ public sealed class Repositories
     public BacktestRepository Backtests { get; }
     public KvRepository Kv { get; }
     public TaxRepository Tax { get; }
+    /// <summary>The database, for <see cref="Db.InTransaction"/> (final review F2).</summary>
+    public Db Db { get; }
 
     public Repositories(Db db)
     {
+        Db = db;
         Orders = new OrderRepository(db); Fills = new FillRepository(db); Positions = new PositionRepository(db);
         StockPositions = new StockPositionRepository(db); Journal = new JournalRepository(db); Suggestions = new SuggestionRepository(db);
         Candles = new CandleRepository(db); Fx = new FxRepository(db); Backtests = new BacktestRepository(db); Kv = new KvRepository(db); Tax = new TaxRepository(db);
