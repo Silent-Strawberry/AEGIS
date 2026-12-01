@@ -1,8 +1,53 @@
+using System.Text.RegularExpressions;
+
 namespace BotMercati.Tests.Desktop;
 
 public class DeliveryFilesTests
 {
     static string Read(string name) => File.ReadAllText(RepoFiles.Path(name));
+
+    /// <summary>The script without its comment lines.</summary>
+    static string Code(string script) => string.Join("\n", script.Split('\n').Where(l => !l.TrimStart().StartsWith('#')));
+
+    /// <summary>Body ranges of the <c>if ($PSCmdlet.ShouldProcess(...)) { ... }</c> blocks (plain brace matching: the scripts keep braces balanced).</summary>
+    static List<(int Start, int End)> ShouldProcessBlocks(string code)
+    {
+        var blocks = new List<(int, int)>();
+        foreach (Match m in Regex.Matches(code, @"ShouldProcess\("))
+        {
+            var open = code.IndexOf('{', m.Index);
+            for (int i = open, depth = 0; i < code.Length; i++)
+            {
+                if (code[i] == '{') depth++;
+                else if (code[i] == '}' && --depth == 0) { blocks.Add((open, i)); break; }
+            }
+        }
+        return blocks;
+    }
+
+    [Fact] public void WhatIf_SevenActionsEach_StopAndHealthPollOnlyInsideShouldProcess()
+    {
+        // Ruling P70: one ShouldProcess call per -WhatIf line, 7 per script; uninstall's -RemoveData data folder is the only extra one.
+        foreach (var name in new[] { "install.ps1", "uninstall.ps1" })
+        {
+            var code = Code(Read(name));
+            Assert.Equal(7, Regex.Matches(code, @"ShouldProcess\((?!\$Data\b)").Count);
+            var blocks = ShouldProcessBlocks(code);
+            var calls = Regex.Matches(code, @"(?<!function )\bStop-BotMercati\b");
+            Assert.NotEmpty(calls);
+            foreach (Match m in calls) Assert.Contains(blocks, b => b.Start < m.Index && m.Index < b.End);
+        }
+        Assert.Single(Regex.Matches(Code(Read("uninstall.ps1")), @"ShouldProcess\(\$Data\b"));
+
+        var install = Code(Read("install.ps1"));
+        var polls = Regex.Matches(install, "/api/health");
+        Assert.NotEmpty(polls);
+        foreach (Match m in polls)
+        {
+            var (start, end) = Assert.Single(ShouldProcessBlocks(install), b => b.Start < m.Index && m.Index < b.End);
+            Assert.Contains("Start-ScheduledTask", install[start..end]);
+        }
+    }
     [Fact] public void Install_RegistersTaskExactlyAsSpecified()
     {
         var s = Read("install.ps1");

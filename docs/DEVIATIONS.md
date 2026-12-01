@@ -1029,3 +1029,26 @@ Done: the identity check compares only with the owner of `explorer.exe` in this 
 
 ## Task 28 — README details from the code
 Done: the README uses the real labels: tray menu **Apri Bot Mercati**, the **Crea backup ora** button under Impostazioni → Backup, **Salva chiavi** then **Test** under Crypto → Connessione, **Torna alla SIMULAZIONE**. A forgotten app password is reset with the engine stopped as follows: Esci; then, in an administrator PowerShell, `Disable-ScheduledTask` + `Stop-ScheduledTask`; set `"passwordHash": null` in `config.json`; then `Enable-ScheduledTask` + `Start-ScheduledTask`. The task is disabled first because "Esci" does not stop an engine started by the task, and the task's 5-minute repetition would start it again.
+## Task 28 — the task is disabled while the app is replaced or removed (review fix round 1)
+Plan: `Stop-BotMercati` stopped the engine and called `Stop-ScheduledTask` only.
+Reality: the task's own 5-minute repetition (and restart-on-failure) could start the engine again during `robocopy /MIR`, leaving the folder half-updated, or between uninstall's stop and its unregister.
+Done: `Stop-BotMercati` (same text in both scripts) stops the desktop, then disables the registered task (only if it is not already disabled), then does the graceful stop, `Stop-ScheduledTask` and the leftover kill. It returns `$true` when it disabled the task. In `install.ps1` the stop, copy, shortcuts and task steps run in `try`/`finally`: when the stop disabled the old task and the new one was not registered (any failure, including 3 refused passwords), `finally` enables the old task again, so a failed upgrade does not leave autostart off. A successful `Register-ScheduledTask -Force` creates the task enabled. Uninstall ignores the return value: the task is disabled by the stop and then unregistered. All of it stays inside the existing `ShouldProcess` blocks, so under `-WhatIf` nothing is disabled or enabled and each script still prints exactly 7 WhatIf lines.
+
+## Task 28 — P69 refinement: runtime packs by library type, file version on equal assembly versions (review fix round 1)
+Plan: P69 keeps the Engine copy whenever the assembly versions are equal. The fix-up above recognised runtime-pack files by the `runtimepack.*` name prefix only.
+Done: a file counts as shared framework only when its deps.json library name starts with `runtimepack.` **and** `libraries.<name>.type` is `runtimepack`. When two managed copies have equal assembly versions and different content, the higher file version is kept, which is the SDK's own conflict rule. A tie, or a native file without an assembly version, keeps the Engine copy as before. The build prints `Stessa versione: <rel> (<version>, file <engine> / <desktop>), tenuta la copia del Desktop|dell'Engine.` Today this keeps the Desktop copies (8.0.3426) of `System.Diagnostics.EventLog`, `System.Security.Cryptography.Pkcs`, `System.Security.Cryptography.Xml` and `System.Security.Cryptography.ProtectedData`. The Engine copies are 8.0.1525 and 8.0.3226 (ASP.NET Core pack) and 8.0.23 (NuGet 8.0.0); all are assembly version 8.0.0.0. `System.Diagnostics.EventLog.Messages.dll` is 8.0.0.0 in both, with no file version (a tie), so the Engine copy is kept.
+
+## Task 28 — review fix round 1 minors (controller rulings)
+Done:
+- `uninstall.ps1` also sets `[Environment]::CurrentDirectory = $env:TEMP`, so a child process started from inside `$App` can delete it.
+- Before each registration attempt, `install.ps1` compares the SID of `$cred.UserName` with `WindowsIdentity.GetCurrent().User`. A different or unknown account warns `La password deve essere quella dell'utente che usa Bot Mercati.` and uses one of the 3 attempts. The task ACL uses that same SID.
+- The install consent has one more line: `Se è un aggiornamento, prima chiude l'app e ferma il motore: gli stop di emergenza già piazzati restano sull'exchange.` The README "Aggiornamento" says the same.
+- Both scripts now make one `ShouldProcess(` call per shortcut instead of a loop, so each WhatIf line has its own call.
+- New test `DeliveryFilesTests.WhatIf_SevenActionsEach_StopAndHealthPollOnlyInsideShouldProcess`, a static check that ignores comment lines:
+  - install.ps1 and uninstall.ps1 each have exactly 7 `ShouldProcess(` calls. Uninstall's P70 `-RemoveData` data-folder call is excluded from the 7 and pinned as exactly one `ShouldProcess($Data`.
+  - Every `Stop-BotMercati` call lies inside a ShouldProcess block.
+  - `/api/health` lies only inside the ShouldProcess block that holds `Start-ScheduledTask`.
+  - The test count is now 5.
+- README "Disinstallazione":
+  - Before uninstalling after using REALE: press STOP, remove the emergency stops, close the positions on the exchange (or keep them knowing nobody watches them) and return to SIMULAZIONE.
+  - Afterwards, `Remove-NetFirewallRule -DisplayName "Bot Mercati LAN"` if the LAN rule was created.

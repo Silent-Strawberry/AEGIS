@@ -6,7 +6,9 @@
 [CmdletBinding(SupportsShouldProcess)]
 param([switch]$RemoveData)
 $ErrorActionPreference = 'Stop'
-Set-Location $env:TEMP          # the script may run from inside $App, which it deletes
+# The script may run from inside $App, which it deletes: leave it, for PowerShell and for child processes.
+Set-Location $env:TEMP
+[Environment]::CurrentDirectory = $env:TEMP
 $TaskName = 'BotMercati Engine'
 $Root = Join-Path $env:LOCALAPPDATA 'BotMercati'
 $App = Join-Path $Root 'app'
@@ -28,8 +30,13 @@ function Assert-AdminSameUser([string]$Script) {
     }
 }
 
+# Returns $true when it disabled the registered task (the caller may enable it again).
 function Stop-BotMercati {
     Get-Process BotMercati.Desktop -ErrorAction SilentlyContinue | Stop-Process -Force
+    # Disabled before the engine stops: the task's 5-minute repetition and restart-on-failure must not start it again mid-way.
+    $disabled = $false
+    $task = Get-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue
+    if ($task -and $task.State -ne 'Disabled') { $task | Disable-ScheduledTask | Out-Null; $disabled = $true }
     try {
         $html = (Invoke-WebRequest 'http://127.0.0.1:8790/' -UseBasicParsing -TimeoutSec 3).Content
         if ($html -match '<meta name="bm-token" content="([0-9a-f]{64})">') {
@@ -37,8 +44,9 @@ function Stop-BotMercati {
             Wait-Process BotMercati.Engine -Timeout 20 -ErrorAction SilentlyContinue
         }
     } catch { }
-    Stop-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue
+    Stop-ScheduledTask -TaskName 'BotMercati Engine' -ErrorAction SilentlyContinue | Out-Null
     Get-Process BotMercati.Engine -ErrorAction SilentlyContinue | Stop-Process -Force
+    $disabled
 }
 
 # Processes that just exited (the desktop's WebView2 helpers too) may hold files for a moment.
@@ -74,7 +82,8 @@ I dati (configurazione, chiavi cifrate, database, backup) restano in $Data salvo
 
 # Ruling P70: every action asks ShouldProcess unconditionally and checks inside whether its target exists,
 # so -WhatIf always lists all seven.
-if ($PSCmdlet.ShouldProcess('Bot Mercati (app e motore)', 'Arresta')) { Stop-BotMercati }
+# The stop disables the task first, so nothing restarts the engine before the task is removed.
+if ($PSCmdlet.ShouldProcess('Bot Mercati (app e motore)', 'Arresta')) { $null = Stop-BotMercati }
 
 if ($PSCmdlet.ShouldProcess($TaskName, "Rimuovi l'attività pianificata")) {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -88,11 +97,13 @@ if ($PSCmdlet.ShouldProcess("$RunKey\BotMercati", "Rimuovi l'avvio dell'app all'
     }
 }
 
-foreach ($folder in 'Desktop', 'Programs') {
-    $lnk = Join-Path ([Environment]::GetFolderPath($folder)) 'Bot Mercati.lnk'
-    if ($PSCmdlet.ShouldProcess($lnk, 'Elimina il collegamento')) {
-        if (Test-Path -LiteralPath $lnk -PathType Leaf) { Remove-Item -LiteralPath $lnk -Force }
-    }
+$lnkDesktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Bot Mercati.lnk'
+if ($PSCmdlet.ShouldProcess($lnkDesktop, 'Elimina il collegamento')) {
+    if (Test-Path -LiteralPath $lnkDesktop -PathType Leaf) { Remove-Item -LiteralPath $lnkDesktop -Force }
+}
+$lnkPrograms = Join-Path ([Environment]::GetFolderPath('Programs')) 'Bot Mercati.lnk'
+if ($PSCmdlet.ShouldProcess($lnkPrograms, 'Elimina il collegamento')) {
+    if (Test-Path -LiteralPath $lnkPrograms -PathType Leaf) { Remove-Item -LiteralPath $lnkPrograms -Force }
 }
 
 if ($PSCmdlet.ShouldProcess($App, 'Elimina il programma')) {

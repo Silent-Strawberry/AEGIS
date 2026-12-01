@@ -117,9 +117,11 @@ Il programma è in `%LOCALAPPDATA%\BotMercati\app\`.
 
 ## Aggiornamento
 
-Rifai `build.ps1` e poi `install.ps1` come nell'installazione: lo script ferma app e motore, sostituisce il programma e riavvia il motore. I dati restano.
+Rifai `build.ps1` e poi `install.ps1` come nell'installazione: lo script chiude l'app, ferma il motore, sostituisce il programma e riavvia il motore. Gli stop di emergenza già piazzati restano sull'exchange. I dati restano.
 
 ## Disinstallazione
+
+**Se hai usato la modalità REALE**: dopo la disinstallazione le posizioni aperte e gli stop di emergenza restano sull'exchange e nessuno li gestisce più. Prima di disinstallare: premi STOP, togli gli stop di emergenza con **Crypto → Posizioni → Rimuovi stop di emergenza** (finché ci sono, le monete restano impegnate), chiudi le posizioni sul sito dell'exchange (oppure tienile sapendo che nessuno le sorveglia) e torna in SIMULAZIONE.
 
 In PowerShell **come amministratore**:
 
@@ -128,6 +130,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\BotMercat
 ```
 
 Rimuove attività pianificata, avvio all'accesso, collegamenti e programma, dopo che hai scritto `SI`. I dati restano in `%LOCALAPPDATA%\BotMercati\data\`. Per cancellare anche i dati aggiungi `-RemoveData`: lo script chiede di scrivere `CANCELLA`.
+
+Se avevi creato la regola del firewall per l'accesso da rete, toglila nella stessa PowerShell amministratore:
+
+```powershell
+Remove-NetFirewallRule -DisplayName "Bot Mercati LAN"
+```
 
 ## Antivirus ESET
 

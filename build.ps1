@@ -28,18 +28,25 @@ $rtDesktop = Get-NetCoreVersion (Join-Path $desktopDir 'BotMercati.Desktop.runti
 if (-not $rtEngine -or $rtEngine -ne $rtDesktop) { throw "Versioni del runtime diverse tra Engine e Desktop." }
 
 # Same relative path, different content: refuse two managed assemblies with different versions.
-# Exception: files both apps take from their shared-framework runtime packs (deps.json "runtimepack.*"). Microsoft.NETCore.App
-# ships facades (System.Drawing 4.0, WindowsBase 4.0, Microsoft.VisualBasic 10.0) that Microsoft.WindowsDesktop.App replaces
-# with 8.0 / 10.1; like the SDK inside one app, the higher version is kept, since the binder accepts a higher version.
+# Exception: files both apps take from their shared-framework runtime packs (deps.json library of type "runtimepack").
+# Microsoft.NETCore.App ships facades (System.Drawing 4.0, WindowsBase 4.0, Microsoft.VisualBasic 10.0) that
+# Microsoft.WindowsDesktop.App replaces with 8.0 / 10.1; like the SDK inside one app, the higher version is kept,
+# since the binder accepts a higher version. Equal assembly versions: the higher file version is kept (SDK rule too);
+# a tie, or a native file, keeps the Engine copy.
 function Get-AssemblyVersion([string]$file) {
     try { [Reflection.AssemblyName]::GetAssemblyName($file).Version } catch { $null }
+}
+function Get-FileVersion([string]$file) {
+    $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+    New-Object Version $vi.FileMajorPart, $vi.FileMinorPart, $vi.FileBuildPart, $vi.FilePrivatePart
 }
 function Get-RuntimePackFiles([string]$depsFile) {
     $files = @{}
     $deps = Get-Content -LiteralPath $depsFile -Raw | ConvertFrom-Json
     foreach ($target in $deps.targets.PSObject.Properties) {
         foreach ($lib in $target.Value.PSObject.Properties) {
-            if ($lib.Name -notlike 'runtimepack.*') { continue }
+            $info = $deps.libraries.PSObject.Properties[$lib.Name]
+            if ($lib.Name -notlike 'runtimepack.*' -or -not $info -or $info.Value.type -ne 'runtimepack') { continue }
             foreach ($kind in 'runtime', 'native') {
                 if ($lib.Value.$kind) { foreach ($n in $lib.Value.$kind.PSObject.Properties.Name) { $files[$n.Replace('/', '\')] = $true } }
             }
@@ -57,13 +64,20 @@ foreach ($f in Get-ChildItem -LiteralPath $desktopDir -Recurse -File) {
     if ((Get-FileHash -LiteralPath $f.FullName).Hash -eq (Get-FileHash -LiteralPath $other).Hash) { continue }
     $va = Get-AssemblyVersion $other
     $vb = Get-AssemblyVersion $f.FullName
-    if (-not ($va -and $vb -and $va -ne $vb)) { continue }
+    if (-not ($va -and $vb)) { continue }
+    if ($va -eq $vb) {
+        $fa = Get-FileVersion $other
+        $fb = Get-FileVersion $f.FullName
+        if ($fb -gt $fa) { $keepDesktop += $rel }
+        Write-Host "Stessa versione: $rel ($va, file $fa / $fb), tenuta la copia $(if ($fb -gt $fa) { 'del Desktop' } else { "dell'Engine" })."
+        continue
+    }
     if (-not ($fwEngine.ContainsKey($rel) -and $fwDesktop.ContainsKey($rel))) { throw "File in conflitto tra Engine e Desktop: $rel ($va / $vb)." }
     if ($vb -gt $va) { $keepDesktop += $rel }
     Write-Host "Runtime condiviso: $rel ($va / $vb), tenuta la $(if ($vb -gt $va) { $vb } else { $va })."
 }
 
-# Desktop first, then the Engine over it: the Engine wins on equal-version overlaps.
+# Desktop first, then the Engine over it: the Engine wins unless the Desktop copy was chosen above.
 foreach ($src in $desktopDir, $engineDir) {
     robocopy $src $dist /E /IS /IT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
     if ($LASTEXITCODE -ge 8) { throw "Copia non riuscita (robocopy $LASTEXITCODE)." }
