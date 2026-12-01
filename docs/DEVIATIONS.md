@@ -794,3 +794,23 @@ Done: the live column merges an SSE quote into the existing row by `symbol` (las
 Plan: spec 13 and the brief put the mode pill first, then the market pills; the Mercato button shows below 1100 px.
 Reality: the first version put the market pills before the mode pill. Below 1100 px the topbar has no room for three market pills next to the mode pill, `Dati`, the bot toggle, Log and Mercato.
 Done: order is title, mode pill, market pills, `Dati`, buttons. Below 1100 px the market pills (`.markets`) are hidden; the live column, which has the same data, opens through `Mercato`.
+
+## Task 24 — Pannello tiles use the server's stale flag only (ruling P64)
+Plan: brief step 4 dims a tile when `q.stale` or `isStale(asOf, 120 s crypto / 1200 s stocks)`, re-checked every 15 s.
+Reality: a closed venue would dim its tiles every evening and weekend.
+Done: a tile is `.stale` iff `q.stale` (HUD, refetched every 30 s, and SSE `quote`); no local age rule and no 15 s timer.
+
+## Task 24 — SSE quote keeps the sparkline (ruling P46)
+Plan: SSE `quote` updates price, change and `asOf`.
+Reality: SSE quotes carry no `spark`.
+Done: a tile keeps the HUD `spark` history and an SSE quote replaces only the last point (`last`); it never clears the line. Alerts are deduplicated by their string `id`; journal alerts (`j{id}`) that arrived by SSE survive the 30 s HUD refetch.
+
+## Task 24 — portfolio KPIs (ruling P57)
+Plan: `P&L oggi` without a note; all values numeric.
+Reality: `pnlTodayEur` covers crypto only; `stocksEur`, `totalEur` and `pnlTotalEur` can be null.
+Done: `P&L oggi` has the sub-line `solo crypto`; null values (also inside `Crypto … · Azioni …`) render as `—`.
+
+## Task 24 — `get` options (ruling P63)
+Plan: brief step 5 passes a timeout in the call.
+Reality: `get(path, opts)` takes options and never a body.
+Done: Stime calls `get('/api/estimates?symbols=…', { timeoutMs: 60000, signal })`; quiet GETs use `{ quiet: true }`.

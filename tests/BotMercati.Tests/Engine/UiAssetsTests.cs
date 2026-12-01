@@ -5,7 +5,7 @@ namespace BotMercati.Tests.Engine;
 
 public class UiAssetsTests
 {
-    public static readonly string[] Modules = ["app.js", "api.js", "ui.js", "format.js", "icons.js", "views/pannello.js", "views/crypto.js",
+    public static readonly string[] Modules = ["app.js", "api.js", "ui.js", "format.js", "icons.js", "charts.js", "views/pannello.js", "views/crypto.js",
         "views/azioni.js", "views/simulazioni.js", "views/stime.js", "views/diario.js", "views/impostazioni.js"];
     static readonly string[] KairaColors = ["#050507", "#0b0b0f", "#121218", "#181822", "#1d1d2a", "#222230", "#2d2d40", "#f4f4f5", "#d4d4d8", "#a1a1aa",
         "#8b5cf6", "#a78bfa", "#6366f1", "#06b6d4", "#10b981", "#f59e0b", "#f43f5e", "#4f46e5", "#9333ea", "#22d3ee"];
