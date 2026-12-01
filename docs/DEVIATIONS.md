@@ -859,3 +859,8 @@ Done: `secured('PUT', '/api/notify', …)` is used when a secret is sent or when
 Plan: only `Rimuovi token` for notifications.
 Reality: the SMTP password has the same "" = remove rule.
 Done: a `Rimuovi password` button next to the SMTP password, and fully blank rows are ignored in the holdings and rebalance tables.
+
+## Task 25 — fix round 1: loadInto generation guard and secured() texts
+Plan: `loadInto` and `secured` as in Task 23.
+Reality: a slow older load could overwrite a newer one (tab switches, REALE card), and `secured()` skipped the confirmation text when no app password was set yet.
+Done: `loadInto` keeps a per-target generation counter and drops results of older loads; `secured` passes `title`/`text` into the first-password modal and, with `quiet`, toasts neither the security GET nor the first-password PUT failure. `fieldsToStrategy(kind, fields, market?)` and `strategyEditor(cfg, { market })` validate rebalance targets per market.

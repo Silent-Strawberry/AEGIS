@@ -60,3 +60,13 @@ test('css: the Mercato button is hidden by default and shown only below 1100 px 
   assert.ok(!/^\.btn-live-toggle \{/m.test(css), 'no single-class rule that .btn would override');
   assert.match(css, /@media \(max-width: 1099px\) \{.*\.topbar \.markets \{ display: none; \}/);
 });
+
+test('loadInto: a result from an older load of the same target is dropped', async () => {
+  const t = new FakeNode('div');
+  let release; const slow = new Promise(r => { release = r; });
+  const first = loadInto(t, () => slow, d => `vecchio ${d}`);
+  await loadInto(t, async () => 'nuovo', d => `nuovo ${d}`);
+  release('x'); await first;
+  assert.match(flat(t), /nuovo nuovo/);
+  assert.doesNotMatch(flat(t), /vecchio/);
+});

@@ -90,13 +90,17 @@ function pacFromFields(f) {
   if (days === null || !Number.isInteger(days) || days < 1 || days > 365) errors.push(`${PAC_DAYS_LABEL}: intero da 1 a 365`);
   return errors.length ? { value: null, errors } : { value: { amountEur: amount, everyDays: days }, errors: [] };
 }
-function rebalanceFromFields(f) {
+function rebalanceFromFields(f, market) {
   const errors = []; const target = {}; let sum = 0; let rowErrors = false;
   (f?.weights ?? []).forEach((r, i) => {
     const symbol = String(r?.symbol ?? '').trim().toUpperCase();
     const w = parseNumber(r?.weight);
     if (!symbol && !String(r?.weight ?? '').trim()) return;           // a fully blank row is ignored
     if (!symbol || w === null || w <= 0) { errors.push(`Riga ${i + 1}: simbolo e peso maggiore di 0`); rowErrors = true; return; }
+    if (market) {
+      const p = parseSymbols(symbol, market);
+      if (p.errors.length || p.symbols.length !== 1) { errors.push(`Riga ${i + 1}: ${p.errors[0] ?? 'simbolo non valido'}`); rowErrors = true; return; }
+    }
     if (Object.hasOwn(target, symbol)) { errors.push(`Riga ${i + 1}: simbolo ripetuto`); rowErrors = true; return; }
     target[symbol] = unscale(w); sum += w;
   });
@@ -109,7 +113,7 @@ function rebalanceFromFields(f) {
   if (errors.length) return { value: null, errors };
   return { value: { targetWeights: target, absoluteBand: bands[0], relativeBand: bands[1] }, errors: [] };
 }
-export function fieldsToStrategy(kind, fields) {
+export function fieldsToStrategy(kind, fields, market) {
   if (kind === 'trend') {
     const r = trendFromFields(fields?.trend);
     return r.errors.length ? { value: null, errors: r.errors } : { value: { kind, trend: r.value, pac: null, rebalance: null }, errors: [] };
@@ -119,7 +123,7 @@ export function fieldsToStrategy(kind, fields) {
     return r.errors.length ? { value: null, errors: r.errors } : { value: { kind, trend: null, pac: r.value, rebalance: null }, errors: [] };
   }
   if (kind === 'rebalance') {
-    const r = rebalanceFromFields(fields?.rebalance);
+    const r = rebalanceFromFields(fields?.rebalance, market);
     return r.errors.length ? { value: null, errors: r.errors } : { value: { kind, trend: null, pac: null, rebalance: r.value }, errors: [] };
   }
   return { value: null, errors: ['Strategia non valida'] };
@@ -181,7 +185,7 @@ export function symbolChips({ market, initial = [], placeholder = '' } = {}) {
 }
 
 // ---------------- editor ----------------
-export function strategyEditor(cfg) {
+export function strategyEditor(cfg, { market } = {}) {
   const f = strategyToFields(cfg);
   let kind = KINDS.includes(cfg?.kind) ? cfg.kind : 'trend';
   const input = value => textInput({ value, inputmode: 'decimal' });
@@ -224,6 +228,6 @@ export function strategyEditor(cfg) {
     trend: Object.fromEntries(Object.entries(trendIn).map(([k, i]) => [k, i.value])),
     pac: { amountEur: pacIn.amountEur.value, everyDays: pacIn.everyDays.value },
     rebalance: { weights: rows.map(r => ({ symbol: r.symbol.value, weight: r.weight.value })), absoluteBand: rbIn.absoluteBand.value, relativeBand: rbIn.relativeBand.value },
-  });
+  }, market);
   return { el, read };
 }

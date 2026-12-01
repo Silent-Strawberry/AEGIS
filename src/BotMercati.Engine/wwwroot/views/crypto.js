@@ -2,7 +2,7 @@
 import { get, post, secured, on, refreshStatus, currentStatus } from '../api.js';
 import { h, card, loadInto, table, field, textInput, select, checkbox, tabs, openModal, confirmModal, toast, errorList } from '../ui.js';
 import { strategyEditor, symbolChips, italianizeServerMessage } from '../strategy.js';
-import { eur, num, qty, price, dateTime, label, tone, inputNumber, parseNumber } from '../format.js';
+import { eur, eurSigned, num, qty, price, dateTime, label, tone, inputNumber, parseNumber } from '../format.js';
 
 export const title = 'Crypto';
 
@@ -13,9 +13,9 @@ const mark = ok => (ok ? '✔' : '✖');
 
 // REALE activation errors (Task 21 codes)
 export function modeErrorText(e) {
-  if (e?.status === 400) return 'Scrivi ATTIVA in maiuscolo.';
+  if (e?.code === 'confirm_required') return 'Scrivi ATTIVA in maiuscolo.';
   if (e?.code === 'wrong_password') return 'Password errata.';
-  if (e?.status === 422) {
+  if (e?.code === 'live_not_allowed') {
     const failing = (e.body?.checks ?? []).filter(c => !c.ok).map(c => c.label);
     return `Requisiti non soddisfatti:${failing.length ? ' ' + failing.join(', ') : ''}`;
   }
@@ -57,7 +57,8 @@ export async function mount(root, { signal } = {}) {
       try {
         await post('/api/crypto/mode', { mode: 'live', confirm: r.values.confirm, password: r.values.password }, { quiet: true });
         toast('Modalità REALE attivata: il bot è fermo, premi Avvia bot per iniziare.', 'warn');
-        refreshStatus().catch(() => {}); loadMode();
+        await refreshStatus().catch(() => {});   // the card reads the cached status: refresh it first
+        loadMode();
         return;
       } catch (e) {
         if (e.code === 'unauthorized' || e.code === 'aborted') return;
@@ -67,7 +68,7 @@ export async function mount(root, { signal } = {}) {
   }
   async function backToPaper() {
     if (!(await confirmModal({ title: 'Tornare alla SIMULAZIONE?', text: "Il bot si ferma; gli stop di emergenza restano sull'exchange.", confirmLabel: 'Torna alla SIMULAZIONE', danger: true }))) return;
-    try { await post('/api/crypto/mode', { mode: 'paper' }); refreshStatus().catch(() => {}); loadMode(); } catch { /* post toasted the error */ }
+    try { await post('/api/crypto/mode', { mode: 'paper' }); await refreshStatus().catch(() => {}); loadMode(); } catch { /* post toasted the error */ }
   }
   const loadMode = () => loadInto(modeCard.body, async () => {
     const s = currentStatus() ?? await refreshStatus();
@@ -93,8 +94,10 @@ export async function mount(root, { signal } = {}) {
   function capabilityRows(caps) {
     if (!caps) return h('div', { class: 'hint', text: 'Capacità dell\'exchange non ancora verificate: premi Test.' });
     return h('ul', { class: 'cap-list' }, [
-      ['ID ordine del cliente', caps.clientOrderId], ['Ordini stop-limit (stop di emergenza)', caps.stopLimit], ['Coppie in EUR', caps.eurPairs], ['Storico dei propri eseguiti', caps.fetchMyTrades],
-    ].map(([name, ok]) => h('li', { class: ok ? 'gain' : 'loss' }, `${mark(ok)} ${name}`)).concat(h('li', { class: 'muted', text: `Candele per richiesta: ${num(caps.maxCandlesPerRequest, 0)}` })));
+      ['ID ordine del cliente', caps.clientOrderId], ['Ordini stop-limit (stop di emergenza)', caps.stopLimit], ['Coppie in EUR', caps.eurPairs], [null, caps.maxCandlesPerRequest], ['Storico dei propri eseguiti', caps.fetchMyTrades],
+    ].map(([name, ok]) => (name === null
+      ? h('li', { class: 'muted', text: `Candele per richiesta: ${num(ok, 0)}` })
+      : h('li', { class: ok ? 'gain' : 'loss' }, `${mark(ok)} ${name}`))));
   }
   const loadConnection = () => loadInto(connCard.body, async () => {
     const [exchanges, conn] = await Promise.all([get('/api/crypto/exchanges', opts), get('/api/crypto/connection', opts)]);
@@ -105,9 +108,9 @@ export async function mount(root, { signal } = {}) {
     const note = h('div', { class: 'hint' });
     const paintNote = () => { note.textContent = exchanges.find(x => x.id === sel.value)?.note ?? ''; };
     sel.addEventListener('change', paintNote); paintNote();
-    const apiKey = textInput({ placeholder: conn.apiKeyLast4 ? `impostata (…${conn.apiKeyLast4})` : 'non impostata', autocomplete: 'off' });
-    const secret = textInput({ type: 'password', placeholder: conn.secretSet ? 'impostato' : 'non impostato', autocomplete: 'off' });
-    const pass = textInput({ type: 'password', placeholder: conn.passphraseSet ? 'impostata' : 'non impostata', autocomplete: 'off' });
+    const apiKey = textInput({ placeholder: conn.apiKeyLast4 ? `impostata (…${conn.apiKeyLast4})` : 'non impostata', autocomplete: 'new-password' });
+    const secret = textInput({ type: 'password', placeholder: conn.secretSet ? 'impostato' : 'non impostato', autocomplete: 'new-password' });
+    const pass = textInput({ type: 'password', placeholder: conn.passphraseSet ? 'impostata' : 'non impostata', autocomplete: 'new-password' });
     const ack = checkbox('La chiave NON ha il permesso di prelievo', conn.noWithdrawAck);
     const result = h('div');
     const errBox = h('div');
@@ -132,7 +135,7 @@ export async function mount(root, { signal } = {}) {
         conn.lastTestOk = test.ok; conn.lastTestAt = new Date().toISOString();
         if (test.capabilities) conn.capabilities = test.capabilities;
         paintResult();
-        loadBalances();
+        loadBalances(); loadMode();
       } catch (e) { if (e.code !== 'aborted') toast(e.message, 'error'); }
       finally { testBtn.disabled = false; }
     }
@@ -170,7 +173,7 @@ export async function mount(root, { signal } = {}) {
   const loadRules = () => loadInto(rulesCard.body, () => get('/api/crypto/settings', opts), s => {
     const budget = textInput({ value: inputNumber(s.budgetEur, 2), inputmode: 'decimal' });
     const chips = symbolChips({ market: 'crypto', initial: s.watchlist ?? [], placeholder: 'BTC/EUR' });
-    const editor = strategyEditor(s.strategy);
+    const editor = strategyEditor(s.strategy, { market: 'crypto' });
     const holdRows = [];
     const holdBody = h('tbody');
     function addHolding(asset = '', quantity = '', cost = '') {
@@ -212,7 +215,7 @@ export async function mount(root, { signal } = {}) {
         if (res === null) return;
         for (const w of res.warnings ?? []) toast(w, 'warn');
         toast('Regole crypto salvate.', 'success');
-        loadRules(); loadPositions(); loadBalances();
+        loadRules(); loadPositions(); loadBalances(); loadMode();
       } catch (e) {
         if (e.code === 'unauthorized' || e.code === 'aborted') return;
         const msg = italianizeServerMessage(e.message);
@@ -262,7 +265,7 @@ export async function mount(root, { signal } = {}) {
     { label: 'Prezzo medio', num: true, value: r => price(r.symbol, r.averageEntryPrice) },
     { label: 'Ultimo', num: true, value: r => price(r.symbol, r.last) },
     { label: 'Valore', num: true, value: r => eur(r.valueEur) },
-    { label: 'P&L', num: true, value: r => h('span', { class: tone(r.pnlEur), text: eur(r.pnlEur) }) },
+    { label: 'P&L', num: true, value: r => h('span', { class: tone(r.pnlEur), text: eurSigned(r.pnlEur) }) },
     { label: 'Stop', num: true, value: r => (r.stopPrice == null ? null : price(r.symbol, r.stopPrice)) },
     { label: 'Stop di emergenza', num: true, value: r => (r.emergencyStopPrice == null ? null : price(r.symbol, r.emergencyStopPrice)) },
     { label: 'Strategia', value: r => label('strategy', r.strategyId) },
@@ -289,6 +292,7 @@ export async function mount(root, { signal } = {}) {
   }, signal);
   signal?.addEventListener('abort', () => clearTimeout(timer), { once: true });
 
+  on('reconnect', () => { loadMode(); loadBalances(); loadPositions(); loadOrders(); }, signal);
   function reloadAll() { loadMode(); loadConnection(); loadRules(); loadBalances(); loadPositions(); loadOrders(); }
   await Promise.all([loadMode(), loadConnection(), loadRules(), loadBalances(), loadPositions(), loadOrders()]);
 }

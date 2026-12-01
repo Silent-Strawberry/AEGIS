@@ -184,7 +184,7 @@ export async function mount(root, { signal } = {}) {
     const watch = symbolChips({ market: 'stock', initial: s.watchlist ?? [], placeholder: 'ENI.MI' });
     const funds = symbolChips({ market: 'stock', initial: pick('fund'), placeholder: 'es. SWDA.MI' });
     const bonds = symbolChips({ market: 'stock', initial: pick('govBond'), placeholder: 'es. BTP.MI' });
-    const editor = strategyEditor(s.strategy);
+    const editor = strategyEditor(s.strategy, { market: 'stock' });
     const regime = select(['amministrato', 'dichiarativo'].map(v => ({ value: v, label: label('regime', v) })), s.regime);
     const errBox = h('div');
     async function save() {
@@ -228,13 +228,13 @@ export async function mount(root, { signal } = {}) {
     const t = n.telegram ?? {}; const m = n.email ?? {};
     const tgOn = checkbox('Attiva', t.enabled);
     const chat = textInput({ value: t.chatId ?? '' });
-    const token = textInput({ type: 'password', placeholder: t.tokenSet ? 'impostato' : 'non impostato' });
+    const token = textInput({ type: 'password', placeholder: t.tokenSet ? 'impostato' : 'non impostato', autocomplete: 'new-password' });
     const mailOn = checkbox('Attiva', m.enabled);
     const host = textInput({ value: m.host ?? '' });
     const port = textInput({ value: String(m.port ?? 587), inputmode: 'numeric' });
     const user = textInput({ value: m.user ?? '' });
     const to = textInput({ value: m.to ?? '' });
-    const smtpPw = textInput({ type: 'password', placeholder: m.passwordSet ? 'impostato' : 'non impostato' });
+    const smtpPw = textInput({ type: 'password', placeholder: m.passwordSet ? 'impostato' : 'non impostato', autocomplete: 'new-password' });
     const errBox = h('div'); const testBox = h('div');
 
     async function saveNotify() {
@@ -259,11 +259,11 @@ export async function mount(root, { signal } = {}) {
         loadNotify();
       } catch { /* the helpers toasted the message */ }
     }
-    async function removeSecret(name, what) {
+    async function removeSecret(name, ask, done) {
       try {
-        const res = await secured('PUT', '/api/notify', { [name]: '' }, { title: `Rimuovere ${what}?` });
+        const res = await secured('PUT', '/api/notify', { [name]: '' }, { title: ask });
         if (res === null) return;
-        toast(`${what[0].toUpperCase()}${what.slice(1)} rimosso.`);
+        toast(done);
         loadNotify();
       } catch { /* toasted */ }
     }
@@ -279,11 +279,11 @@ export async function mount(root, { signal } = {}) {
     return [
       h('h4', { class: 'sub-title', text: 'Telegram' }),
       h('div', { class: 'form-grid' }, tgOn, field('Chat id', chat), field('Token del bot', token)),
-      h('div', { class: 'form-actions' }, h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Rimuovi token', on: { click: () => removeSecret('telegramToken', 'il token Telegram') } })),
+      h('div', { class: 'form-actions' }, h('button', { class: 'btn btn-ghost', text: 'Rimuovi token', attrs: { type: 'button', disabled: !t.tokenSet }, on: { click: () => removeSecret('telegramToken', 'Rimuovere il token Telegram?', 'Token Telegram rimosso.') } })),
       h('h4', { class: 'sub-title', text: 'Email' }),
       h('div', { class: 'form-grid' }, mailOn, field('Server SMTP', host), field('Porta', port), field('Utente', user), field('Destinatario', to), field('Password SMTP', smtpPw)),
       h('div', { class: 'hint', text: 'Per Gmail serve una "password per le app".' }),
-      h('div', { class: 'form-actions' }, h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Rimuovi password', on: { click: () => removeSecret('smtpPassword', 'la password SMTP') } })),
+      h('div', { class: 'form-actions' }, h('button', { class: 'btn btn-ghost', text: 'Rimuovi password', attrs: { type: 'button', disabled: !m.passwordSet }, on: { click: () => removeSecret('smtpPassword', 'Rimuovere la password SMTP?', 'Password SMTP rimossa.') } })),
       errBox,
       h('div', { class: 'form-actions' },
         h('button', { class: 'btn btn-primary', attrs: { type: 'button' }, text: 'Salva', on: { click: saveNotify } }),
@@ -309,5 +309,6 @@ export async function mount(root, { signal } = {}) {
     ];
   }, { signal });
 
+  on('reconnect', () => { loadSuggestions(); loadPortfolio(); loadCalendar(); }, signal);
   await Promise.all([loadSuggestions(), loadPortfolio(), loadRules(), loadNotify(), loadCalendar()]);
 }

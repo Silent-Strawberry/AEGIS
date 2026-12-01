@@ -93,10 +93,10 @@ async function askPassword({ title = 'Conferma con la password', text, confirmLa
   });
   return r ? r.values.password : null;
 }
-async function askNewPassword() {
+async function askNewPassword({ title, text } = {}) {
   const r = await openModal({
-    title: "Imposta la password dell'app",
-    text: 'Serve per le operazioni protette: chiavi, limiti di rischio, modalità REALE. Almeno 8 caratteri.',
+    title: title ?? "Imposta la password dell'app",
+    text: [text, "Prima imposta la password dell'app: serve per le operazioni protette (chiavi, limiti di rischio, modalità REALE). Almeno 8 caratteri."].filter(Boolean).join(' '),
     fields: [
       { name: 'p1', label: 'Nuova password', type: 'password', autocomplete: 'new-password' },
       { name: 'p2', label: 'Ripeti password', type: 'password', autocomplete: 'new-password' },
@@ -109,12 +109,12 @@ async function askNewPassword() {
 export async function secured(method, path, body, opts = {}) {
   let sec;
   try { sec = await get('/api/settings/security', { quiet: true }); }
-  catch (e) { if (e.code !== 'unauthorized' && e.code !== 'aborted') toast(e.message, 'error'); throw e; }
+  catch (e) { if (e.code !== 'unauthorized' && e.code !== 'aborted' && !opts.quiet) toast(e.message, 'error'); throw e; }
   let password;
   if (!sec?.passwordSet) {
-    password = await askNewPassword();
+    password = await askNewPassword(opts);
     if (password === null) return null;
-    await put('/api/settings/security', { newPassword: password, lanEnabled: !!sec?.lanEnabled });
+    await put('/api/settings/security', { newPassword: password, lanEnabled: !!sec?.lanEnabled }, { quiet: !!opts.quiet });
   } else {
     password = await askPassword(opts, '');
     if (password === null) return null;

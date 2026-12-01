@@ -99,12 +99,15 @@ export function card(title, { actions, cls } = {}) {
   return { el: h('section', { class: `card${cls ? ' ' + cls : ''}` }, head, body), body };
 }
 
+const generations = new WeakMap();   // per target: a result from an older load is dropped (tab switches, reloads)
 export async function loadInto(target, fetcher, render, { isEmpty, emptyText = 'Nessun dato.', signal } = {}) {
   // Contract: render(data, target) either returns a Node / string / array (appended; null, undefined and false are skipped)
   // or returns nothing and fills target itself. A throw from fetcher or render shows the error box with Riprova.
   const showError = e => target.replaceChildren(h('div', { class: 'error-box' }, `Impossibile caricare: ${e?.message ?? e}`,
     h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, text: 'Riprova', on: { click: () => { run().catch(() => {}); } } })));
   const run = async () => {
+    const gen = (generations.get(target) ?? 0) + 1; generations.set(target, gen);
+    const outdated = () => generations.get(target) !== gen;
     target.replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Caricamento…'));
     try {
       let data;
@@ -113,15 +116,15 @@ export async function loadInto(target, fetcher, render, { isEmpty, emptyText = '
         if (signal?.aborted || e?.code === 'aborted' || e?.name === 'AbortError') return;
         throw e;
       }
-      if (signal?.aborted) return;
+      if (signal?.aborted || outdated()) return;
       const empty = isEmpty ? isEmpty(data) : data === null || data === undefined;
       target.replaceChildren();
       if (empty) { target.append(h('div', { class: 'empty', text: emptyText })); return; }
       const out = await render(data, target);
-      if (signal?.aborted) return;
+      if (signal?.aborted || outdated()) return;
       appendAll(target, [out]);
     } catch (e) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || outdated()) return;
       showError(e);
     }
   };

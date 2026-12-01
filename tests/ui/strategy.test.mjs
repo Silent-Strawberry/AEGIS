@@ -41,3 +41,19 @@ test('parseSymbols normalizes, dedupes and validates per market', () => {
   assert.equal(italianizeServerMessage('TakeProfitR e TakeProfitFraction'), 'Prese di profitto (R) e Frazione venduta a ogni presa di profitto');
   assert.equal(italianizeServerMessage('MySmaLong SmaLongX Foo'), 'MySmaLong SmaLongX Foo');
 });
+test('P65 fraction mapping, semantic defaults and stock symbol errors', () => {
+  const withFraction = v => strategyToFields({ kind: 'trend', trend: { takeProfitFraction: v, takeProfitR: null }, pac: null, rebalance: null }).trend.takeProfitFraction;
+  assert.equal(withFraction(0.5), '1/2'); assert.equal(withFraction(0.25), '1/4'); assert.equal(withFraction(0.3333333333333333), '1/3');
+  const f = strategyToFields(DEF); f.trend.maxPositionWeight = '10,0'; f.trend.takeProfitR = '2;3'; f.trend.riskPerTrade = '1,00';
+  assert.deepEqual(fieldsToStrategy('trend', f), { value: DEF, errors: [] });
+  assert.deepEqual(parseSymbols('ENI MI,@@', 'stock').errors, ['@@: simbolo non valido, es. ENI.MI o AAPL']);
+  assert.deepEqual(parseSymbols('-X', 'stock').errors, ['-X: simbolo non valido, es. ENI.MI o AAPL']);
+});
+test('rebalance targets are validated per market', () => {
+  const rb = symbol => ({ weights: [{ symbol, weight: '100' }], absoluteBand: '5', relativeBand: '25' });
+  assert.deepEqual(fieldsToStrategy('rebalance', { rebalance: rb('BTC/USDT') }, 'crypto').errors, ['Riga 1: BTC/USDT: solo coppie in EUR, es. BTC/EUR']);
+  assert.deepEqual(fieldsToStrategy('rebalance', { rebalance: rb('ENI.MI') }, 'crypto').errors, ['Riga 1: ENI.MI: solo coppie in EUR, es. BTC/EUR']);
+  assert.deepEqual(fieldsToStrategy('rebalance', { rebalance: rb('btc/eur') }, 'crypto').errors, []);
+  assert.deepEqual(fieldsToStrategy('rebalance', { rebalance: rb('BTC/EUR') }, 'stock').errors, ['Riga 1: BTC/EUR: simbolo non valido, es. ENI.MI o AAPL']);
+  assert.deepEqual(fieldsToStrategy('rebalance', { rebalance: rb('eni.mi') }, 'stock').value.rebalance.targetWeights, { 'ENI.MI': 1 });
+});
