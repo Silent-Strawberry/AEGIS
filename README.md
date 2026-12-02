@@ -9,7 +9,16 @@ AEGIS è un bot quantitativo per azioni ed ETF scritto in **Rust**. Nasce dalla 
 
 ---
 
-## Avvio rapido (PowerShell, dentro la cartella AEGIS)
+## Avvio rapido
+
+**Con il menu.** Fai doppio clic su `aegis.exe` o sul collegamento **AEGIS** sul desktop. Si apre una finestra con un menu numerato:
+- `1` segnali, `2` paper trading, `3` analisi di un titolo;
+- `4` backtest, `5` Monte Carlo, `6` qualità del modello, `7` verifica automatica;
+- `8` aggiorna i dati, `9` nuovo paper trading, `10` calibrazione.
+
+Con `M` passi da un mercato all'altro (USA / Europa, cioè `aegis.toml` / `aegis_europa.toml`). Con `C` scrivi un comando libero. Un errore non chiude la finestra.
+
+**Da PowerShell, dentro la cartella AEGIS:**
 
 ```powershell
 .\aegis.exe aggiorna
@@ -183,44 +192,44 @@ Tutti i numeri sono **fuori campione (walk-forward)** e al netto di commissioni,
 
 ### Europa e Italia in euro (`aegis_europa.toml`): la configurazione consigliata
 
-Walk-forward 2013–2026, 7 finestre di 2 anni:
+Walk-forward 2013–2026, 7 finestre di 2 anni (versione v14, dopo l'ultima revisione dei bug):
 
 | | AEGIS | STOXX Europe 600 (EXSA.DE) |
 |---|---|---|
-| Rendimento annuo (seme 1 / seme 2) | **+12,1% / +12,2%** | +8,2% lordo / **+6,7% netto tasse** |
-| Sharpe | 0,71 / 0,75 | 0,57 |
-| Max drawdown | **-25% / -29%** | -36% |
+| Rendimento annuo (seme 1 / seme 2) | **+11,2% / +10,7%** | +8,2% lordo / **+7,1% netto tasse** |
+| Sharpe | 0,72 / 0,69 | 0,57 |
+| Max drawdown | **-31% / -26%** | -36% |
 
 Il dettaglio per finestra è in `RISULTATI_europa.md`.
 
-**Controllo anti-survivorship.** Ho tolto i 6 titoli con il rendimento totale più alto 2009–2026, scelti in modo oggettivo dai dati: ASML +6.807%, Rheinmetall +3.284%, Recordati, Airbus, Hermès, Allianz. AEGIS fa ancora **+8,5% / +9,5%** contro +6,7% netto del benchmark, con drawdown -29% / -26% contro -36%.
+**Controllo anti-survivorship.** Ho tolto i 6 titoli con il rendimento totale più alto 2009–2026, scelti in modo oggettivo dai dati: ASML +6.807%, Rheinmetall +3.284%, Recordati, Airbus, Hermès, Allianz. AEGIS fa ancora **+8,4% / +9,3%** contro +7,1% netto del benchmark, con drawdown -27% / -25% contro -36%.
 
-**Lettura.** In Europa il vantaggio regge ai controlli, a circa +2–5,5 punti l'anno sul benchmark netto, con drawdown inferiore di 7–11 punti. Il momentum europeo è storicamente più forte, il benchmark è più debole e l'universo contiene veri disastri (Monte Paschi -100%, Saipem -89%), quindi il survivorship bias pesa meno. **Rischio a confronto con il mercato** (Monte Carlo sui rendimenti fuori campione, 5000 percorsi):
+**Lettura.** In Europa il vantaggio regge ai controlli, a circa +1,3–4,1 punti l'anno sul benchmark netto, con drawdown inferiore di 4–11 punti. Il momentum europeo è storicamente più forte, il benchmark è più debole e l'universo contiene veri disastri (Monte Paschi -100%, Saipem -89%), quindi il survivorship bias pesa meno. **Rischio a confronto con il mercato** (Monte Carlo sui rendimenti fuori campione, 5000 percorsi):
 
 | | AEGIS | STOXX Europe 600 |
 |---|---|---|
-| Probabilità di perdita su 1 anno | 25,8% | 26,6% |
-| Probabilità di perdita su 3 anni | 13,6% | 16,7% |
-| Rendimento mediano annuo | +12,1% | +9,2% |
-| Calo massimo nel peggior 5% dei casi | -27,6% | -31,3% |
-| Probabilità di un calo oltre il 35% | 0,8% | 3,6% |
+| Probabilità di perdita su 1 anno | 24,0% | 26,6% |
+| Probabilità di perdita su 3 anni | 13,5% | 16,7% |
+| Rendimento mediano annuo | +11,9% | +9,2% |
+| Calo massimo nel peggior 5% dei casi | -27,1% | -31,3% |
+| Probabilità di un calo oltre il 35% | 0,9% | 3,6% |
 
 La probabilità di chiudere un anno in perdita (circa 1 su 4) è una proprietà delle azioni: il mercato stesso ce l'ha uguale. AEGIS ha code di rischio più leggere e rende di più.
 
-**Paper trading validato.** Il paper trading avviato al 2 gennaio 2024 e il backtest sullo stesso periodo coincidono al centesimo: valore finale 15.674,74 €, commissioni 413,85 €, tasse 2.764,75 €. Quello che il paper trading mostrerà dal vivo è esattamente ciò che è stato testato. Questo periodo però cade dentro la calibrazione finale, quindi per una prova davvero "futura" lascia girare il paper trading da oggi.
+**Paper trading validato.** Il paper trading avviato al 2 gennaio 2024 e il backtest sullo stesso periodo coincidono al centesimo (verificato di nuovo con la v14): valore finale 16.780,99 €, commissioni 197,86 €, tasse 1.972,05 €. Quello che il paper trading mostrerà dal vivo è esattamente ciò che è stato testato. Questo periodo però cade dentro la calibrazione finale, quindi per una prova davvero "futura" lascia girare il paper trading da oggi.
 
 ### USA (`aegis.toml`)
 
 | Universo (walk-forward 2009–2026) | AEGIS (seme 1 / seme 2) | SPY netto tasse | Drawdown AEGIS / SPY |
 |---|---|---|---|
-| Predefinito: 48 titoli e ETF (**con survivorship bias**) | +21,1% / +20,7% | +12,0% | -27% / -30% vs -34% |
-| Bilanciato: senza 6 super-vincitori, con 13 ex-giganti caduti | +9,1% / +7,2% | +12,0% | -31% / -29% vs -34% |
+| Predefinito: 48 titoli e ETF (**con survivorship bias**) | +18,7% / +19,3% | +12,2% | -26% / -27% vs -34% |
+| Bilanciato: senza 6 super-vincitori, con 13 ex-giganti caduti | +8,9% / +8,3% | +12,2% | -25% / -27% vs -34% |
 
 ### ⚠️ Lettura onesta: il survivorship bias
 
 L'universo predefinito USA contiene i **vincitori di oggi** (NVDA, AMD, AVGO, META, NFLX, TSLA…). Una strategia momentum su questo universo "sa" in anticipo quali titoli sono sopravvissuti e cresciuti, quindi il +17/24% è gonfiato dal senno di poi.
 
-Sull'universo bilanciato AEGIS resta **sotto l'S&P 500 di 2–4 punti l'anno** al netto del fisco italiano, con un drawdown leggermente inferiore.
+Sull'universo bilanciato AEGIS resta **sotto l'S&P 500 di 3–4 punti l'anno** al netto del fisco italiano, con un drawdown leggermente inferiore.
 
 Il divario non dipende da un parametro mal tarato. Su quattro versioni del sistema provate apposta per chiuderlo, i risultati medi oscillano tra +8,1% e +9,8%, sempre sotto il 12,0% dell'indice:
 - con i settori (v7);
@@ -238,10 +247,10 @@ Sugli ETF settoriali da soli la rotazione rende ancora meno.
 
 | Criterio misurabile | Europa | USA bilanciato |
 |---|---|---|
-| Rendimento fuori campione sopra il benchmark netto, su entrambi i semi | ✅ +12,1/+12,2% vs +6,7% | ❌ +9,1/+7,2% vs +12,0% |
-| Vale anche senza i titoli più fortunati (controllo survivorship) | ✅ +8,5/+9,5% vs +6,7% | ❌ (vedi riga sopra) |
-| Calo massimo inferiore al benchmark | ✅ -25/-29% vs -36% | ✅ -31/-29% vs -34% |
-| Code di rischio migliori del mercato (Monte Carlo) | ✅ calo oltre 35%: 0,8% vs 3,6% | — |
+| Rendimento fuori campione sopra il benchmark netto, su entrambi i semi | ✅ +11,2/+10,7% vs +7,1% | ❌ +8,9/+8,3% vs +12,2% |
+| Vale anche senza i titoli più fortunati (controllo survivorship) | ✅ +8,4/+9,3% vs +7,1% | ❌ (vedi riga sopra) |
+| Calo massimo inferiore al benchmark | ✅ -31/-26% vs -36% | ✅ -25/-27% vs -34% |
+| Code di rischio migliori del mercato (Monte Carlo) | ✅ calo oltre 35%: 0,9% vs 3,6% | — |
 | Nessun look-ahead, invarianti contabili, protezioni efficaci nei crolli | ✅ | ✅ |
 | Paper trading identico al backtest | ✅ al centesimo | ✅ stesso motore |
 | Prova dal vivo in avanti (paper trading) | ⏳ avviata il 30/11/2026 (`paper_aegis_europa.json`): servono mesi di dati nuovi | ⏳ avviata (`paper.json`) |
@@ -249,6 +258,8 @@ Sugli ETF settoriali da soli la rotazione rende ancora meno.
 Per l'Europa tutti i criteri verificabili oggi sono soddisfatti. Per gli USA bilanciati no, e la causa è stata verificata (sotto).
 
 ### Da dove nasce il divario USA: verifica con e senza attriti
+
+*Le prove di questa sezione e delle due successive sono state fatte con la v12–v13, prima dell'ultima revisione dei bug: i valori assoluti sono di quella versione, le conclusioni restano valide.*
 
 Ho calibrato in walk-forward gli USA bilanciati togliendo un attrito alla volta (2 semi ciascuno, calcoli eseguiti su asus-rog):
 
@@ -295,6 +306,7 @@ Ogni ciclo è stato misurato sugli stessi 4 universi con 2 semi:
 - **v6–v7, correzione dei bug trovati dai revisori**: i numeri sono diventati più onesti (tasse sulle plusvalenze latenti, niente leakage) senza peggiorare l'Europa.
 - **v8–v9, settori**: ETF settoriali europei scartati perché peggioravano; settori USA neutri, tenuti per controllare la concentrazione.
 - **v10, dual momentum della strategia**: in Europa da 11,6% a 12,2% medio, con drawdown da circa -30% a -27%; negli USA variabilità fra semi molto più bassa; sugli USA bilanciati nessun miglioramento.
+- **v14, seconda revisione indipendente (17 bug corretti)**: Europa da 12,2% a 11,0% medio, USA da 20,9% a 19,0%, benchmark netto da 6,7% a 7,1% (Europa) e da 12,0% a 12,2% (USA). Circa 0,7 punti del calo europeo sono onestà contabile: prima la tassa sui dividendi poteva mandare la cassa sotto zero, cioè un prestito gratuito mai restituito. Il resto rientra nella variabilità della calibrazione (circa 1–2 punti fra un seme e l'altro). Il benchmark sale perché i suoi dividendi erano tassati due volte. Ogni correzione discutibile è stata misurata fuori campione con e senza (ablazione su asus-rog): la mediana corretta del modello vale +0,6 punti in Europa e +0,5 negli USA, e la nuova soglia delle entrate rapide +0,5 negli USA. Sono state tenute tutte.
 
 Le funzioni nuove sono state tenute solo dove la calibrazione fuori campione le premiava. Il trigger VIX, che peggiorava i risultati, è stato rimosso.
 
@@ -335,6 +347,27 @@ Le funzioni nuove sono state tenute solo dove la calibrazione fuori campione le 
 | `--capitale 10.000` letto come 10 € | Importi sbagliati | Numeri in formato italiano |
 | Cache scritta in seduta considerata valida la sera | Segnali sulla chiusura di ieri | Cache valida al massimo 1 ora |
 | Trigger VIX del crash guard | Falsi allarmi, circa -3 punti l'anno | Solo calo del benchmark del 12% in 10 sedute |
+| Tassa sui dividendi pagata anche senza liquidità | Cassa negativa mai restituita: un prestito gratuito, circa +0,7 punti l'anno finti in Europa | Se la liquidità non basta si cede la parte mancante della posizione |
+| Dividendi del benchmark tassati due volte (alla data di stacco e di nuovo alla vendita) | Benchmark netto sottostimato di 0,1–0,3 punti l'anno | Il dividendo netto reinvestito entra nel costo fiscale |
+| Ensemble: il peso dei titoli scartati ridistribuito a tutti in proporzione | Un titolo poteva superare il tetto individuale e di gruppo, fino al doppio | Nessun titolo supera il peso massimo datogli da un membro; l'eccesso resta liquidità |
+| Peggioramento del regime che aumentava anche le posizioni sotto obiettivo | Più esposizione proprio quando il mercato peggiora | Un peggioramento può solo ridurre; si ricompra solo all'uscita dal crash guard |
+| Soglia delle entrate rapide confrontata con score su scale diverse | Entrate rapide troppo rare o troppo frequenti a seconda dell'ensemble | Soglia calcolata con gli stessi pesi dei candidati |
+| Volatilità mai usata negli stati di P(su) (input sempre a zero) | 48 stati ridotti di fatto a 16 | Z-score della volatilità calcolato a parte per gli stati |
+| Etichetta "batte la mediana" con la mediana alta | Meno della metà dei campioni positivi, P(rel) spostata verso il basso | Mediana vera |
+| Base GBP con titoli in pence | Tutti i titoli di Londra scartati senza avviso | Solo conversione pence → sterline |
+| Valuta dedotta solo dal suffisso del simbolo | ETF di Londra in dollari trattati come pence, borse non elencate trattate come USD | Valuta dichiarata da Yahoo, salvata nella cache; suffissi aggiunti per Australia, Sudafrica, India, Corea, ecc. |
+| Cache scaricata in seduta valida dopo la chiusura | Segnali della sera sulla chiusura di ieri | La cache scade alla chiusura + 20 minuti |
+| Cambio di oggi scartato come "barra parziale" | Ultima seduta convertita col cambio di ieri, diversamente dai test | I cambi tengono la barra di oggi |
+| Dividendo perso se la barra dello stacco era incompleta | Tassa sul dividendo mai applicata | Il dividendo passa alla barra valida successiva |
+| Barre iniziali senza adjclose non rettificate | Falso crollo di prezzo all'inizio dello storico | Rettificate con il primo fattore valido |
+| Cache con 6 decimali | Risultati diversi tra dati appena scaricati e dati dalla cache | Precisione piena |
+| Zainetto mostrato con le perdite scadute | Credito fiscale sovrastimato nel report | Solo le perdite ancora utilizzabili |
+| Verifica sintetica "momentum" annualizzata con 365 giorni contro 252 | Vantaggio gonfiato di circa il 45% | Stessa annualizzazione per strategia e confronto |
+| Monte Carlo: overflow nei build di debug e crash senza dati del benchmark | Crash | Calcolo con overflow controllato; dati mancanti → statistiche vuote |
+
+**Limiti noti, non corretti perché richiedono un'altra architettura:**
+- **Prezzi rettificati.** Le azioni intere e le commissioni minime sono calcolate su prezzi rettificati per i dividendi, non su quelli realmente quotati. Dopo ogni nuovo stacco tutto lo storico si sposta un po', quindi `paper stato` può arrotondare diversamente qualche acquisto passato. L'effetto è di pochi euro.
+- **Soglie fissate guardando tutta la storia.** Il crash guard (calo del 12% in 10 sedute, esposizione 20%) e le soglie del regime sono stati scelti anche guardando i crolli del 2008 e del 2020. Il walk-forward quindi non è del tutto "cieco" su queste due scelte. La colonna "Param. default" dei report è in-sample.
 
 ## Verifiche automatiche (`aegis verifica`, `cargo test`)
 
