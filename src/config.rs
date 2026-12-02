@@ -365,6 +365,10 @@ pub struct Settings {
     /// Valuta base del portafoglio ("EUR", "USD"...). Vuoto = nessuna conversione
     /// (ogni titolo resta nella sua valuta: non mescolare valute diverse).
     pub base_currency: String,
+    /// Anni di training di ogni finestra del walk-forward in `calibra` (Europa validata con 4).
+    pub training_years: usize,
+    /// Set di parametri dell'ensemble scelti da `calibra` (Europa validata con 5).
+    pub ensemble_size: usize,
     pub universe: Universe,
     pub costs: Costs,
     pub tax: Tax,
@@ -384,6 +388,8 @@ impl Default for Settings {
             model_l2: 1e-4,
             backtest_start: "2003-01-01".into(),
             base_currency: String::new(),
+            training_years: 6,
+            ensemble_size: 10,
             universe: Universe::default(),
             costs: Costs::default(),
             tax: Tax::default(),

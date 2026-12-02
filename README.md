@@ -192,31 +192,50 @@ Tutti i numeri sono **fuori campione (walk-forward)** e al netto di commissioni,
 
 ### Europa e Italia in euro (`aegis_europa.toml`): la configurazione consigliata
 
-Walk-forward 2013–2026, 7 finestre di 2 anni (versione v14, dopo l'ultima revisione dei bug):
+Walk-forward 2013–2026, 7 finestre di 2 anni (versione v15: ensemble di 5 set di parametri, scelto con 5 semi, vedi sotto):
 
 | | AEGIS | STOXX Europe 600 (EXSA.DE) |
 |---|---|---|
-| Rendimento annuo (seme 1 / seme 2) | **+11,2% / +10,7%** | +8,2% lordo / **+7,1% netto tasse** |
-| Sharpe | 0,72 / 0,69 | 0,57 |
-| Max drawdown | **-31% / -26%** | -36% |
+| Rendimento annuo (seme 1 / seme 2) | **+11,0% / +10,6%** (media di 5 semi 11,1%, minimo 10,1%) | +8,2% lordo / **+7,1% netto tasse** |
+| Sharpe | 0,70 / 0,69 | 0,57 |
+| Max drawdown | **-29% / -25%** | -36% |
 
 Il dettaglio per finestra è in `RISULTATI_europa.md`. Circa 1–2 punti dipendono dalla soglia del crash guard, scelta conoscendo i crolli passati: la **stima prudente è circa +9% l'anno** (+8,7% con il crash guard scelto anch'esso fuori campione) (vedi "Due limiti segnalati dalla revisione").
 
-**Controllo anti-survivorship.** Ho tolto i 6 titoli con il rendimento totale più alto 2009–2026, scelti in modo oggettivo dai dati: ASML +6.807%, Rheinmetall +3.284%, Recordati, Airbus, Hermès, Allianz. AEGIS fa ancora **+8,4% / +9,3%** contro +7,1% netto del benchmark, con drawdown -27% / -25% contro -36%.
+**Controllo anti-survivorship.** Ho tolto i 6 titoli con il rendimento totale più alto 2009–2026, scelti in modo oggettivo dai dati: ASML +6.807%, Rheinmetall +3.284%, Recordati, Airbus, Hermès, Allianz. AEGIS fa ancora **+8,1% / +9,7%** (media di 5 semi 9,3%) contro +7,1% netto del benchmark, con drawdown -28% / -28% contro -36%.
 
-**Lettura.** In Europa il vantaggio regge ai controlli, a circa +1,3–4,1 punti l'anno sul benchmark netto, con drawdown inferiore di 4–11 punti. Il momentum europeo è storicamente più forte, il benchmark è più debole e l'universo contiene veri disastri (Monte Paschi -100%, Saipem -89%), quindi il survivorship bias pesa meno. **Rischio a confronto con il mercato** (Monte Carlo sui rendimenti fuori campione, 5000 percorsi):
+**Lettura.** In Europa il vantaggio regge ai controlli, a circa +1,0–4,0 punti l'anno sul benchmark netto, con drawdown inferiore di 6–11 punti. Il momentum europeo è storicamente più forte, il benchmark è più debole e l'universo contiene veri disastri (Monte Paschi -100%, Saipem -89%), quindi il survivorship bias pesa meno. **Rischio a confronto con il mercato** (Monte Carlo sui rendimenti fuori campione, 5000 percorsi):
 
 | | AEGIS | STOXX Europe 600 |
 |---|---|---|
-| Probabilità di perdita su 1 anno | 24,0% | 26,6% |
-| Probabilità di perdita su 3 anni | 13,5% | 16,7% |
-| Rendimento mediano annuo | +11,9% | +9,2% |
-| Calo massimo nel peggior 5% dei casi | -27,1% | -31,3% |
-| Probabilità di un calo oltre il 35% | 0,9% | 3,6% |
+| Probabilità di perdita su 1 anno | 24,6% | 26,6% |
+| Probabilità di perdita su 3 anni | 14,2% | 16,7% |
+| Rendimento mediano annuo | +11,7% | +9,2% |
+| Calo massimo nel peggior 5% dei casi | -27,8% | -31,3% |
+| Probabilità di un calo oltre il 35% | 0,8% | 3,6% |
 
 La probabilità di chiudere un anno in perdita (circa 1 su 4) è una proprietà delle azioni: il mercato stesso ce l'ha uguale. AEGIS ha code di rischio più leggere e rende di più.
 
 **Paper trading validato.** Il paper trading avviato al 2 gennaio 2024 e il backtest sullo stesso periodo coincidono al centesimo (verificato di nuovo con la v14): valore finale 16.773,66 €, commissioni 197,43 €, tasse 1.972,67 €. Quello che il paper trading mostrerà dal vivo è esattamente ciò che è stato testato. Questo periodo però cade dentro la calibrazione finale, quindi per una prova davvero "futura" lascia girare il paper trading da oggi.
+
+### Ottimizzazione dedicata all'Europa (v15)
+
+Griglia di impostazioni della calibrazione provata su asus-rog. Regola: una modifica entra solo se migliora **sia** l'Europa **sia** il controllo senza i 6 titoli migliori. Media di 3 semi, poi conferma con 5 semi:
+
+| Variante (walk-forward) | Europa | Controllo |
+|---|---|---|
+| Base v14 (ensemble 10, training 4 anni, 2000 prove), 5 semi | 10,5% | 8,9% |
+| **Ensemble di 5 set di parametri, 5 semi** | **11,1%** | **9,3%** |
+| Training 3 anni / 5 anni | 9,7% / 8,6% | 8,8% / 7,3% |
+| Finestre di test di 1 anno | 8,2% | 8,6% |
+| Ensemble 20 | 10,2% | 8,9% |
+| 5000 prove per finestra | 9,9% | 9,8% |
+| Senza bagging / bagging 6 | 9,7% / 9,3% | 9,3% / 8,3% |
+| Consistenza 0,5 | 11,0% | 8,4% |
+| Ensemble 5 + consistenza 0,5, 5 semi | 10,9% | 8,4% |
+| Ensemble 5 + 5000 prove | 10,3% | 8,9% |
+
+Solo l'ensemble di 5 migliora entrambi, con meno variabilità tra semi: il peggiore dei 5 semi passa da 8,9% a 10,1%. Le altre varianti migliorano un universo e peggiorano l'altro, quindi non sono state adottate. Ora `aegis_europa.toml` contiene `training_years = 4` e `ensemble_size = 5`, e `calibra` (anche dal menu) usa questi valori in automatico.
 
 ### USA (`aegis.toml`)
 
