@@ -106,6 +106,10 @@ pub struct Params {
     /// Pyramiding: guadagno latente oltre il quale un titolo riceve piu' peso (0 = off).
     pub pyr_trigger: f64,
     pub pyr_boost: f64,
+    /// Vendita fiscale delle perdite (tax-loss harvesting): se un titolo perde piu' di questa
+    /// quota rispetto al costo fiscale, si vende e si ricompra subito per mettere la minusvalenza
+    /// nello zainetto. In Italia non esiste la regola "wash sale". 0 = spento.
+    pub harvest_loss: f64,
     /// Curva dei profitti: media mobile (sedute) dell'equity; sotto la media l'esposizione cala (0 = off).
     pub eq_curve_ma: usize,
     pub eq_curve_cut: f64,
@@ -190,6 +194,7 @@ impl Default for Params {
             dd_daily: false,
             pyr_trigger: 0.0,
             pyr_boost: 0.5,
+            harvest_loss: 0.0,
             eq_curve_ma: 0,
             eq_curve_cut: 0.6,
             fast_entry: false,
