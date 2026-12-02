@@ -1,0 +1,17 @@
+# build Rust
+/target
+
+# dati di mercato scaricati (si rigenerano con `aegis aggiorna`)
+/data
+
+# output di backtest e calibrazioni
+/risultati
+
+# stato personale del paper trading
+paper.json
+paper_*.json
+
+# eseguibile copiato nella cartella (si ricompila con `cargo build --release`)
+/aegis.exe
+
+*.log

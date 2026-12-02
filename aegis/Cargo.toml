@@ -1,0 +1,23 @@
+[package]
+name = "aegis"
+version = "1.0.0"
+edition = "2021"
+description = "AEGIS - bot quantitativo per il mercato azionario (fusione di aegis-trader + BotMercati)"
+
+[dependencies]
+ureq = { version = "2", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+rand = "0.8"
+rayon = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+
+[profile.dev]
+opt-level = 1
