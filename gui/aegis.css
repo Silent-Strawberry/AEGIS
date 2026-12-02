@@ -46,3 +46,6 @@
 .act-msg { color: var(--text-2); }
 .rail-sep { width: 28px; height: 1px; background: var(--border-strong); margin: 6px 0; }
 .rail nav a.rail-crypto.active { background: var(--bg-4); color: var(--warn); box-shadow: inset 2px 0 0 var(--warn); }
+
+/* conto reale */
+.view > .banner-danger, .view > .banner-warn { border-radius: var(--r-md); margin-bottom: 12px; }

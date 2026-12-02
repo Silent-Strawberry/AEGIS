@@ -38,6 +38,7 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/views/analizza.js", include_str!("../gui/views/analizza.js"), "text/javascript; charset=utf-8"),
     ("/views/laboratorio.js", include_str!("../gui/views/laboratorio.js"), "text/javascript; charset=utf-8"),
     ("/views/controllo.js", include_str!("../gui/views/controllo.js"), "text/javascript; charset=utf-8"),
+    ("/views/reale.js", include_str!("../gui/views/reale.js"), "text/javascript; charset=utf-8"),
     ("/views/simulazione.js", include_str!("../gui/views/simulazione.js"), "text/javascript; charset=utf-8"),
     ("/views/strumenti.js", include_str!("../gui/views/strumenti.js"), "text/javascript; charset=utf-8"),
 ];
@@ -76,6 +77,26 @@ fn panel_key(st: &Settings) -> String {
 }
 
 type Shared = Arc<Mutex<State>>;
+
+/// Codice segreto della sessione: scritto nella pagina servita e richiesto a ogni comando che cambia
+/// qualcosa. Una pagina web di un altro sito aperta nel browser non puo' leggerlo, quindi non puo'
+/// comandare AEGIS (protezione contro le richieste incrociate verso 127.0.0.1).
+static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn token() -> &'static str {
+    TOKEN.get_or_init(|| {
+        use rand::RngCore;
+        let mut b = [0u8; 24];
+        rand::thread_rng().fill_bytes(&mut b);
+        hex::encode(b)
+    })
+}
+
+fn read_body(req: &mut Request) -> Value {
+    let mut body = String::new();
+    let _ = req.as_reader().take(65536).read_to_string(&mut body);
+    serde_json::from_str(&body).unwrap_or(Value::Null)
+}
 
 /// Comandi che la pagina puo' lanciare come lavoro.
 const ALLOWED: &[&str] = &["aggiorna", "backtest", "montecarlo", "modello", "verifica", "analizza", "calibra", "paper", "simula"];
@@ -237,6 +258,14 @@ fn bot_cycle(state: &Shared) {
             }
             Ok(c) => state.lock().unwrap().bot.log("errore", &m, format!("simulazione terminata con codice {c}")),
             Err(e) => state.lock().unwrap().bot.log("errore", &m, format!("simulazione: {e}")),
+        }
+        // conto reale: prepara gli ordini, che partono solo dopo l'approvazione dell'utente
+        if crate::live::load(&cfg).attivo {
+            match crate::live::propose(&cfg) {
+                Ok(s) if !s.proposte.is_empty() => state.lock().unwrap().bot.log("reale", &m, format!("{} ordini da approvare nella vista Conto reale", s.proposte.len())),
+                Ok(_) => state.lock().unwrap().bot.log("reale", &m, "conto reale gia' allineato al bot: nessun ordine"),
+                Err(e) => state.lock().unwrap().bot.log("errore", &m, format!("conto reale: {e}")),
+            }
         }
     }
 }
@@ -601,10 +630,27 @@ fn handle(mut req: Request, state: Shared) {
     let path = url.split('?').next().unwrap_or("/").to_string();
     let q = query(&url);
     let method = req.method().clone();
+    // solo richieste dirette a questo PC (blocca il "DNS rebinding")
+    let host_ok = req.headers().iter().find(|h| h.field.equiv("Host")).map(|h| {
+        let v = h.value.as_str();
+        v.starts_with("127.0.0.1:") || v.starts_with("localhost:") || v == "127.0.0.1" || v == "localhost"
+    });
+    if host_ok == Some(false) {
+        let _ = req.respond(Response::from_string("host non ammesso").with_status_code(403));
+        return;
+    }
+    if method == Method::Post {
+        let tok = req.headers().iter().find(|h| h.field.equiv("X-AEGIS-Token")).map(|h| h.value.as_str().to_string());
+        if tok.as_deref() != Some(token()) {
+            reply_err(req, 403, "richiesta non autorizzata: ricarica la pagina di AEGIS");
+            return;
+        }
+    }
     if method == Method::Get && !path.starts_with("/api/") {
         match FILES.iter().find(|f| f.0 == path) {
             Some((_, body, ct)) => {
-                let resp = Response::from_string(*body)
+                let body = if ct.starts_with("text/html") { body.replace("__AEGIS_TOKEN__", token()) } else { body.to_string() };
+                let resp = Response::from_string(body)
                     .with_header(header("Content-Type", ct))
                     .with_header(header("Cache-Control", "no-store"))
                     .with_header(header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"));
@@ -632,6 +678,94 @@ fn handle(mut req: Request, state: Shared) {
             })
         }),
         (Method::Get, "/api/live") => market_file(&q).and_then(|m| live_json(&m)),
+        (Method::Get, "/api/reale") => market_file(&q).map(|m| crate::live::status(Path::new(&m))),
+        (Method::Post, "/api/reale/chiavi") => {
+            let v = read_body(&mut req);
+            let b = v["broker"].as_str().unwrap_or("").to_string();
+            crate::broker::save_keys(&b, v["chiave"].as_str().unwrap_or(""), v["segreto"].as_str().unwrap_or("")).and_then(|_| {
+                state.lock().unwrap().bot.log("reale", "", format!("chiavi API salvate per {b} (cifrate su questo PC)"));
+                crate::broker::account(&b).map(|a| json!({ "ok": true, "valore": a.equity, "valuta": a.currency })).or_else(|e| Ok(json!({ "ok": false, "errore": e })))
+            })
+        }
+        (Method::Post, "/api/reale/chiavi/elimina") => {
+            let v = read_body(&mut req);
+            crate::broker::delete_keys(v["broker"].as_str().unwrap_or("")).map(|_| json!({ "ok": true }))
+        }
+        (Method::Post, "/api/reale/impostazioni") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let cfg = PathBuf::from(&m);
+                let mut s = crate::live::load(&cfg);
+                if let Some(b) = v["broker"].as_str() {
+                    if crate::broker::brokers_for(&m).contains(&b) && b != s.broker {
+                        s.broker = b.to_string();
+                        s.attivo = false; // cambiando conto la modalita' reale va riattivata
+                        s.proposte.clear();
+                    }
+                }
+                if let Some(x) = v["budget"].as_f64() {
+                    s.budget = x.max(0.0);
+                }
+                crate::live::save(&cfg, &s).map(|_| json!({ "ok": true }))
+            })
+        }
+        (Method::Post, "/api/reale/modalita") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let cfg = PathBuf::from(&m);
+                let mut s = crate::live::load(&cfg);
+                let on = v["attivo"].as_bool().unwrap_or(false);
+                let real = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
+                if on && real && v["conferma"].as_str() != Some("ATTIVA") {
+                    return Err("per usare soldi veri scrivi ATTIVA in maiuscolo".into());
+                }
+                if on && !crate::broker::has_keys(&s.broker) {
+                    return Err("inserisci prima le chiavi API del conto".into());
+                }
+                s.attivo = on;
+                if !on {
+                    s.proposte.clear();
+                }
+                crate::live::save(&cfg, &s)?;
+                let msg = if on { format!("modalita' REALE attivata su {} ({})", s.broker, if real { "soldi veri" } else { "conto di prova" }) } else { "modalita' reale disattivata".to_string() };
+                state.lock().unwrap().bot.log("reale", &m, msg);
+                Ok(json!({ "ok": true }))
+            })
+        }
+        (Method::Post, "/api/reale/proponi") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| crate::live::propose(Path::new(&m)).map(|s| json!({ "ok": true, "proposte": s.proposte.len() })))
+        }
+        (Method::Post, "/api/reale/approva") | (Method::Post, "/api/reale/rifiuta") => {
+            let approve = path.ends_with("approva");
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            let ids: Vec<String> = v["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            market_file(&mq).and_then(|m| {
+                if approve {
+                    let done = crate::live::approve(Path::new(&m), &ids)?;
+                    let mut st = state.lock().unwrap();
+                    for r in &done {
+                        st.bot.log(if r.esito == "INVIATO" { "reale" } else { "errore" }, &m, format!("ordine {} {} {} ({:.2}): {} {}", r.lato, r.titolo, r.broker, r.importo, r.esito, r.dettaglio));
+                    }
+                    Ok(json!({ "ok": true, "inviati": done.iter().filter(|r| r.esito == "INVIATO").count(), "errori": done.iter().filter(|r| r.esito != "INVIATO").map(|r| format!("{}: {}", r.titolo, r.dettaglio)).collect::<Vec<_>>() }))
+                } else {
+                    crate::live::reject(Path::new(&m), &ids).map(|_| json!({ "ok": true }))
+                }
+            })
+        }
+        (Method::Post, "/api/reale/kill") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let r = crate::live::kill(Path::new(&m));
+                state.lock().unwrap().bot.log("kill", &m, format!("KILL-SWITCH del conto reale: {}", r.clone().unwrap_or_else(|e| e)));
+                r.map(|x| json!({ "ok": true, "messaggio": x }))
+            })
+        }
         (Method::Post, "/api/bot/avvia") => {
             let mut body = String::new();
             let _ = req.as_reader().take(65536).read_to_string(&mut body);
@@ -686,6 +820,14 @@ fn handle(mut req: Request, state: Shared) {
                 j.output.push_str("\n[fermato dal KILL-SWITCH]\n");
             }
             st.bot.log("kill", "", "KILL-SWITCH: bot fermato e comandi in corso interrotti");
+            drop(st);
+            for (_, m) in crate::markets() {
+                let cfg = PathBuf::from(&m);
+                if crate::live::load(&cfg).attivo {
+                    let r = crate::live::kill(&cfg);
+                    state.lock().unwrap().bot.log("kill", &m, format!("conto reale: {}", r.unwrap_or_else(|e| e)));
+                }
+            }
             Ok(json!({ "ok": true }))
         }
         (Method::Get, "/api/lavori") => {

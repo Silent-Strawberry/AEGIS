@@ -234,6 +234,17 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
         .map(|x| json!({ "data": day_to_date(pn.days[x.t]), "lato": if x.buy { "ACQUISTO" } else { "VENDITA" }, "titolo": pn.syms[x.s], "azioni": x.qty * pn.adj(x.s, x.t), "prezzo": pn.quoted(x.s, x.t, x.price), "pnl": if x.buy { None } else { Some(x.pnl) }, "motivo": x.reason.name() }))
         .collect();
     let next_study = sch.last().map(|x| x.0 + state.mesi_per_periodo * 21);
+    // portafoglio obiettivo per la prossima apertura (posizioni attuali corrette dagli ordini in attesa):
+    // e' quello che il conto reale deve copiare
+    let mut target: std::collections::BTreeMap<usize, f64> = r.final_positions.iter().map(|(s, q)| (*s, q.qty * pn.last[*s][t_last])).collect();
+    for o in &r.pending {
+        target.insert(o.s, o.target_value.max(0.0));
+    }
+    let goals: Vec<Value> = target
+        .iter()
+        .filter(|(_, v)| **v > eq * 0.001)
+        .map(|(s, v)| json!({ "titolo": pn.syms[*s], "peso": v / eq, "motivo": r.pending.iter().find(|o| o.s == *s).map(|o| o.reason.name()).unwrap_or("mantenimento") }))
+        .collect();
     json!({
         "inizio": state.inizio, "fine": day_to_date(pn.days[t_last]), "capitale": state.capitale, "valore": eq,
         "rendimento": eq / state.capitale - 1.0, "cagr": m.cagr, "maxDrawdown": m.max_dd, "sharpe": m.sharpe,
@@ -242,7 +253,8 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
         "prossimoStudioTraSedute": next_study.map(|x| x.saturating_sub(t_last)),
         "periodi": periods, "periodiSottoIndice": lost, "peggiori": worst, "migliori": best,
         "peggiorCalo": { "valore": dd, "da": day_to_date(pn.days[t0 + dd_a]), "a": day_to_date(pn.days[t0 + dd_b]) },
-        "posizioni": pos, "operazioni": recent, "curva": curve, "benchmark": st.universe.benchmark,
+        "posizioni": pos, "operazioni": recent, "curva": curve, "benchmark": st.universe.benchmark, "obiettivi": goals,
+        "universo": st.universe.symbols,
         "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() },
     })
 }
