@@ -1,11 +1,11 @@
-// Simulazioni: backtest con grafico, Monte Carlo, qualita' del modello e verifiche automatiche.
+// Laboratorio: backtest con grafico, Monte Carlo, qualita' del modello e verifiche automatiche.
 import { get } from '../api.js';
 import { h, card, tabs, field, textInput, btn } from '../ui.js';
 import { lineChart, autoRedraw } from '../charts.js';
 import { jobConsole } from '../console.js';
 import { num } from '../format.js';
 
-export const title = 'Simulazioni';
+export const title = 'Backtest e verifiche';
 
 export async function mount(root, { signal } = {}) {
   const body = h('div');

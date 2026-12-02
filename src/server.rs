@@ -36,7 +36,9 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/views/pannello.js", include_str!("../gui/views/pannello.js"), "text/javascript; charset=utf-8"),
     ("/views/segnali.js", include_str!("../gui/views/segnali.js"), "text/javascript; charset=utf-8"),
     ("/views/analizza.js", include_str!("../gui/views/analizza.js"), "text/javascript; charset=utf-8"),
-    ("/views/simulazioni.js", include_str!("../gui/views/simulazioni.js"), "text/javascript; charset=utf-8"),
+    ("/views/laboratorio.js", include_str!("../gui/views/laboratorio.js"), "text/javascript; charset=utf-8"),
+    ("/views/controllo.js", include_str!("../gui/views/controllo.js"), "text/javascript; charset=utf-8"),
+    ("/views/simulazione.js", include_str!("../gui/views/simulazione.js"), "text/javascript; charset=utf-8"),
     ("/views/strumenti.js", include_str!("../gui/views/strumenti.js"), "text/javascript; charset=utf-8"),
 ];
 
@@ -60,6 +62,8 @@ struct State {
     next_id: u64,
     /// Pannelli gia' preparati, per impronta delle impostazioni che li determinano: (istante, pannello).
     cache: HashMap<String, (Instant, Arc<Panel>)>,
+    /// Il bot in esecuzione continua (sempre in simulazione).
+    bot: crate::bot::Bot,
 }
 
 /// Una sola preparazione dei dati alla volta (download e modello sono pesanti; evita doppioni in parallelo).
@@ -74,7 +78,7 @@ fn panel_key(st: &Settings) -> String {
 type Shared = Arc<Mutex<State>>;
 
 /// Comandi che la pagina puo' lanciare come lavoro.
-const ALLOWED: &[&str] = &["aggiorna", "backtest", "montecarlo", "modello", "verifica", "analizza", "calibra", "paper"];
+const ALLOWED: &[&str] = &["aggiorna", "backtest", "montecarlo", "modello", "verifica", "analizza", "calibra", "paper", "simula"];
 
 fn safe_arg(a: &str) -> bool {
     !a.is_empty() && a.len() <= 40 && a.chars().all(|c| c.is_ascii_alphanumeric() || "-._^=,:".contains(c))
@@ -166,6 +170,145 @@ fn start_job(state: &Shared, file: &str, cmd: &str, args: &[String]) -> Result<u
         }
     });
     Ok(id)
+}
+
+/// Aspetta la fine di un lavoro e ne restituisce il codice d'uscita (None se interrotto o sparito).
+fn wait_job(state: &Shared, id: u64) -> Option<i32> {
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let st = state.lock().unwrap();
+        match st.jobs.iter().find(|j| j.id == id) {
+            Some(j) if j.running => {}
+            Some(j) => return j.code,
+            None => return None,
+        }
+    }
+}
+
+/// Lancia un lavoro appena il server e' libero (attende fino a 30 minuti gli altri lavori) e lo aspetta.
+fn run_job_blocking(state: &Shared, file: &str, cmd: &str, args: &[String]) -> Result<i32, String> {
+    let t = Instant::now();
+    loop {
+        match start_job(state, file, cmd, args) {
+            Ok(id) => return wait_job(state, id).ok_or_else(|| "interrotto".to_string()),
+            Err(e) if e.contains("gia' in corso") && t.elapsed() < Duration::from_secs(1800) => std::thread::sleep(Duration::from_secs(3)),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Un giro del bot: per ogni mercato gestito aggiorna i dati e fa avanzare la simulazione che impara.
+fn bot_cycle(state: &Shared) {
+    let markets = state.lock().unwrap().bot.markets.clone();
+    state.lock().unwrap().bot.log("ciclo", "", format!("Ciclo del bot: aggiorno {} mercati", markets.len()));
+    for m in markets {
+        {
+            let st = state.lock().unwrap();
+            if !st.bot.running && !st.bot.run_now {
+                break;
+            }
+        }
+        let cfg = PathBuf::from(&m);
+        let before = crate::bot::read_report(&cfg);
+        match run_job_blocking(state, &m, "aggiorna", &[]) {
+            Ok(0) => {}
+            Ok(c) => state.lock().unwrap().bot.log("errore", &m, format!("aggiornamento dei dati terminato con codice {c}")),
+            Err(e) => {
+                state.lock().unwrap().bot.log("errore", &m, format!("aggiornamento dei dati: {e}"));
+                continue;
+            }
+        }
+        if crate::learn::load_state(&cfg).is_none() {
+            state.lock().unwrap().bot.log("info", &m, "nessuna simulazione avviata per questo mercato: avviala dalla vista Simulazione");
+            continue;
+        }
+        match run_job_blocking(state, &m, "simula", &["--continua".to_string()]) {
+            Ok(0) => {
+                if let Some(after) = crate::bot::read_report(&cfg) {
+                    let evs = crate::bot::diff_events(before.as_ref(), &after);
+                    let mut st = state.lock().unwrap();
+                    if evs.is_empty() {
+                        st.bot.log("info", &m, format!("nessuna nuova operazione; valore {:.2} {}", after["valore"].as_f64().unwrap_or(0.0), after["valuta"].as_str().unwrap_or("")));
+                    }
+                    for (k, msg) in evs {
+                        st.bot.log(&k, &m, msg);
+                    }
+                }
+            }
+            Ok(c) => state.lock().unwrap().bot.log("errore", &m, format!("simulazione terminata con codice {c}")),
+            Err(e) => state.lock().unwrap().bot.log("errore", &m, format!("simulazione: {e}")),
+        }
+    }
+}
+
+fn bot_loop(state: Shared) {
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let due = {
+            let mut st = state.lock().unwrap();
+            let b = &mut st.bot;
+            let due = !b.in_cycle && (b.run_now || (b.running && b.next_cycle.map(|n| Instant::now() >= n).unwrap_or(true)));
+            if due {
+                b.in_cycle = true;
+            }
+            due
+        };
+        if !due {
+            continue;
+        }
+        bot_cycle(&state);
+        let mut st = state.lock().unwrap();
+        let b = &mut st.bot;
+        b.in_cycle = false;
+        b.run_now = false;
+        b.last_cycle = Some(crate::bot::now_ts());
+        b.next_cycle = Some(Instant::now() + Duration::from_secs(b.interval_min * 60));
+    }
+}
+
+fn bot_status(state: &Shared) -> Value {
+    let st = state.lock().unwrap();
+    let mut v = st.bot.to_json();
+    v["tuttiMercati"] = json!(crate::markets()
+        .into_iter()
+        .map(|(n, f)| json!({ "nome": n, "file": f, "gestito": st.bot.markets.contains(&f), "simulazione": crate::learn::load_state(Path::new(&f)).is_some() }))
+        .collect::<Vec<_>>());
+    v
+}
+
+fn live_json(file: &str) -> Result<Value, String> {
+    let cfg = PathBuf::from(file);
+    let rep = crate::bot::read_report(&cfg).ok_or("nessuna simulazione per questo mercato")?;
+    let st = Settings::load(&cfg)?;
+    let mut rows = Vec::new();
+    let (mut tot, mut tot_prev, mut tot_sim, mut known) = (0.0, 0.0, 0.0, 0usize);
+    let mut last_ts: Option<i64> = None;
+    for p in rep["posizioni"].as_array().into_iter().flatten() {
+        let sym = p["titolo"].as_str().unwrap_or("");
+        let qty = p["azioni"].as_f64().unwrap_or(0.0);
+        let sim_px = p["ultimo"].as_f64().unwrap_or(f64::NAN);
+        let live = crate::bot::live_in_base(sym, &st.base_currency, &st.universe.currencies);
+        let (px, prev) = match live {
+            Some((x, pr, ts)) => {
+                known += 1;
+                last_ts = last_ts.max(ts);
+                (x, pr.unwrap_or(sim_px))
+            }
+            None => (sim_px, sim_px),
+        };
+        tot += qty * px;
+        tot_prev += qty * prev;
+        tot_sim += qty * sim_px;
+        rows.push(json!({ "titolo": sym, "azioni": qty, "prezzoMedio": p["prezzoMedio"], "chiusura": sim_px, "live": px, "variazioneOggi": px / prev - 1.0,
+            "valore": qty * px, "pnl": px / p["prezzoMedio"].as_f64().unwrap_or(px) - 1.0, "inDiretta": live.is_some() }));
+    }
+    let cash = rep["liquidita"].as_f64().unwrap_or(0.0);
+    Ok(json!({ "posizioni": rows, "valoreLive": cash + tot, "valoreChiusura": cash + tot_sim, "pnlOggi": tot - tot_prev, "liquidita": cash,
+        "prezziLive": known, "oraPrezzi": last_ts, "valuta": rep["valuta"], "capitale": rep["capitale"] }))
+}
+
+fn markets_with_sim() -> Vec<String> {
+    crate::markets().into_iter().map(|x| x.1).filter(|m| crate::learn::load_state(Path::new(m)).is_some()).collect()
 }
 
 fn job_json(j: &Job) -> Value {
@@ -262,7 +405,7 @@ fn paper_json(state: &Shared, file: &str) -> Result<Value, String> {
         let fa = pn.adj(s, t);
         let last = pn.last[s][t] / fa;
         let cur = r.final_positions.iter().find(|x| x.0 == s).map(|x| x.1.qty * fa).unwrap_or(0.0);
-        let target_q = if o.target_value <= 0.0 { 0.0 } else { (o.target_value / last).floor() };
+        let target_q = if o.target_value <= 0.0 { 0.0 } else { st.costs.shown_qty(o.target_value / last) };
         let d = target_q - cur;
         if d.abs() < 1e-9 {
             continue;
@@ -321,7 +464,7 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
             let ss = sym_stats(pn, &st, *s, t);
             invested += v;
             json!({
-                "titolo": pn.syms[*s], "peso": v / eq, "valore": v * k, "azioni": (q.qty * fa * k).floor(), "prezzo": px / fa,
+                "titolo": pn.syms[*s], "peso": v / eq, "valore": v * k, "azioni": st.costs.shown_qty(q.qty * fa * k), "prezzo": px / fa,
                 "stop": if q.stop > 0.0 { Some(q.stop / fa) } else { None }, "guadagno": px / (q.cost / q.qty) - 1.0,
                 "pSu": ss.p_abs, "pRel": ss.p_rel, "conferme": crate::engine::n_confirm(pn, *s, t), "confermeMax": crate::engine::N_CONFIRM,
             })
@@ -337,7 +480,7 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
             continue;
         }
         orders.push(json!({
-            "lato": if delta > 0.0 { "COMPRA" } else { "VENDI" }, "titolo": pn.syms[s], "azioni": (delta.abs() / (px / pn.adj(s, t))).floor(),
+            "lato": if delta > 0.0 { "COMPRA" } else { "VENDI" }, "titolo": pn.syms[s], "azioni": st.costs.shown_qty(delta.abs() / (px / pn.adj(s, t))),
             "valore": delta.abs(), "pesoObiettivo": o.target_value / eq, "motivo": o.reason.name(), "rinviato": o.age > 0 || !pn.has_bar(s, t),
         }));
     }
@@ -481,6 +624,70 @@ fn handle(mut req: Request, state: Shared) {
         (Method::Get, "/api/paper") => market_file(&q).and_then(|m| paper_json(&state, &m)),
         (Method::Get, "/api/segnali") => market_file(&q).and_then(|m| signals_json(&state, &m, q.get("capitale").and_then(|c| crate::parse_num(c)))),
         (Method::Get, "/api/backtest") => backtest_json(),
+        (Method::Get, "/api/bot") => Ok(bot_status(&state)),
+        (Method::Get, "/api/simulazione") => market_file(&q).map(|m| {
+            crate::bot::read_report(Path::new(&m)).unwrap_or_else(|| {
+                let st = Settings::load(Path::new(&m)).unwrap_or_default();
+                json!({ "attiva": false, "capitalePredefinito": st.capital })
+            })
+        }),
+        (Method::Get, "/api/live") => market_file(&q).and_then(|m| live_json(&m)),
+        (Method::Post, "/api/bot/avvia") => {
+            let mut body = String::new();
+            let _ = req.as_reader().take(65536).read_to_string(&mut body);
+            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let all: Vec<String> = crate::markets().into_iter().map(|x| x.1).collect();
+            let chosen: Vec<String> = v["mercati"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).filter(|m| all.contains(m)).collect()).unwrap_or_default();
+            let with_sim = markets_with_sim();
+            let mut st = state.lock().unwrap();
+            let b = &mut st.bot;
+            if !chosen.is_empty() {
+                b.markets = chosen;
+            }
+            if b.markets.is_empty() {
+                b.markets = with_sim;
+            }
+            if b.markets.is_empty() {
+                Err("avvia prima una simulazione (vista Simulazione) per almeno un mercato".to_string())
+            } else {
+                if let Some(i) = v["intervallo"].as_u64() {
+                    b.interval_min = i.clamp(5, 1440);
+                }
+                b.running = true;
+                b.run_now = true;
+                let msg = format!("Bot avviato in SIMULAZIONE su {} (un ciclo ogni {} minuti)", b.markets.join(", "), b.interval_min);
+                b.log("avvio", "", msg);
+                Ok(json!({ "ok": true }))
+            }
+        }
+        (Method::Post, "/api/bot/pausa") => {
+            let mut st = state.lock().unwrap();
+            st.bot.running = false;
+            st.bot.log("pausa", "", "Bot in pausa: nessun nuovo ciclo finche' non lo riavvii");
+            Ok(json!({ "ok": true }))
+        }
+        (Method::Post, "/api/bot/ciclo") => {
+            let with_sim = markets_with_sim();
+            let mut st = state.lock().unwrap();
+            if st.bot.markets.is_empty() {
+                st.bot.markets = with_sim;
+            }
+            st.bot.run_now = true;
+            Ok(json!({ "ok": true }))
+        }
+        (Method::Post, "/api/bot/kill") => {
+            let mut st = state.lock().unwrap();
+            st.bot.running = false;
+            st.bot.run_now = false;
+            for j in st.jobs.iter_mut().filter(|j| j.running) {
+                if let Some(c) = j.child.as_mut() {
+                    let _ = c.kill();
+                }
+                j.output.push_str("\n[fermato dal KILL-SWITCH]\n");
+            }
+            st.bot.log("kill", "", "KILL-SWITCH: bot fermato e comandi in corso interrotti");
+            Ok(json!({ "ok": true }))
+        }
         (Method::Get, "/api/lavori") => {
             let st = state.lock().unwrap();
             Ok(json!({ "lavori": st.jobs.iter().rev().map(|j| { let mut v = job_json(j); v["output"] = json!(""); v }).collect::<Vec<_>>() }))
@@ -534,6 +741,10 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
         let _ = Command::new("cmd").args(["/c", "start", "", &url]).spawn();
     }
     let state: Shared = Arc::new(Mutex::new(State::default()));
+    {
+        let s = state.clone();
+        std::thread::spawn(move || bot_loop(s));
+    }
     for req in server.incoming_requests() {
         let st = state.clone();
         std::thread::spawn(move || handle(req, st));

@@ -369,12 +369,22 @@ pub struct Settings {
     pub training_years: usize,
     /// Set di parametri dell'ensemble scelti da `calibra` (Europa validata con 5).
     pub ensemble_size: usize,
+    /// Mercati aperti 7 giorni su 7 (crypto): il bot opera dal lunedi' al venerdi' e le barre del
+    /// weekend confluiscono nel lunedi' (rendimento, massimo e minimo), cosi' restano 252 sedute l'anno.
+    pub weekdays_only: bool,
     pub universe: Universe,
     pub costs: Costs,
     pub tax: Tax,
     pub params: Params,
     /// Altri set di parametri dell'ensemble (calibrati da `aegis calibra`).
     pub ensemble: Vec<Params>,
+}
+
+impl Costs {
+    /// Quantita' da mostrare all'utente: intere per le azioni, frazionarie (6 decimali) per le crypto.
+    pub fn shown_qty(&self, q: f64) -> f64 {
+        if self.whole_shares { q.floor() } else { (q * 1e6).floor() / 1e6 }
+    }
 }
 
 impl Default for Settings {
@@ -390,6 +400,7 @@ impl Default for Settings {
             base_currency: String::new(),
             training_years: 6,
             ensemble_size: 10,
+            weekdays_only: false,
             universe: Universe::default(),
             costs: Costs::default(),
             tax: Tax::default(),

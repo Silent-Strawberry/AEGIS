@@ -1,0 +1,169 @@
+//! Il bot di AEGIS in esecuzione continua (come il bot di aegis-trader), sempre in SIMULAZIONE:
+//! a intervalli regolari aggiorna i dati dei mercati gestiti e fa avanzare la simulazione che impara
+//! (`aegis simula --continua`), registrando acquisti, vendite e nuovi studi nel registro eventi.
+//! Fornisce anche i prezzi live (Yahoo, con cache) per valorizzare le posizioni durante la giornata.
+//! Non si collega a nessun broker o exchange: nessun ordine reale.
+
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+pub struct Event {
+    pub time: i64,
+    pub kind: String,
+    pub market: String,
+    pub msg: String,
+}
+
+pub struct Bot {
+    pub running: bool,
+    pub interval_min: u64,
+    pub markets: Vec<String>,
+    pub last_cycle: Option<i64>,
+    pub next_cycle: Option<Instant>,
+    pub in_cycle: bool,
+    pub run_now: bool,
+    pub events: VecDeque<Event>,
+}
+
+impl Default for Bot {
+    fn default() -> Self {
+        let mut b = Bot { running: false, interval_min: 30, markets: vec![], last_cycle: None, next_cycle: None, in_cycle: false, run_now: false, events: VecDeque::new() };
+        b.events = load_events();
+        b
+    }
+}
+
+const EVENTS_FILE: &str = "risultati/eventi_bot.jsonl";
+
+pub fn now_ts() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn load_events() -> VecDeque<Event> {
+    let txt = std::fs::read_to_string(EVENTS_FILE).unwrap_or_default();
+    let mut v: VecDeque<Event> = txt
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|j| Event {
+            time: j["t"].as_i64().unwrap_or(0),
+            kind: j["k"].as_str().unwrap_or("").to_string(),
+            market: j["m"].as_str().unwrap_or("").to_string(),
+            msg: j["x"].as_str().unwrap_or("").to_string(),
+        })
+        .collect();
+    while v.len() > 300 {
+        v.pop_front();
+    }
+    v
+}
+
+impl Bot {
+    pub fn log(&mut self, kind: &str, market: &str, msg: impl Into<String>) {
+        let e = Event { time: now_ts(), kind: kind.into(), market: market.into(), msg: msg.into() };
+        let _ = std::fs::create_dir_all("risultati");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(EVENTS_FILE) {
+            let _ = writeln!(f, "{}", json!({ "t": e.time, "k": e.kind, "m": e.market, "x": e.msg }));
+        }
+        self.events.push_back(e);
+        while self.events.len() > 300 {
+            self.events.pop_front();
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let next = self.next_cycle.map(|n| n.saturating_duration_since(Instant::now()).as_secs());
+        json!({
+            "inEsecuzione": self.running, "inCiclo": self.in_cycle, "intervalloMinuti": self.interval_min, "mercati": self.markets,
+            "ultimoCiclo": self.last_cycle, "prossimoCicloTraSecondi": if self.running { next } else { None },
+            "eventi": self.events.iter().rev().take(150).map(|e| json!({ "t": e.time, "tipo": e.kind, "mercato": e.market, "testo": e.msg })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Differenze tra due report della simulazione: nuove operazioni e nuovi studi, come eventi leggibili.
+pub fn diff_events(before: Option<&Value>, after: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let last_date = before.and_then(|b| b["operazioni"].as_array()).and_then(|a| a.first()).and_then(|o| o["data"].as_str()).unwrap_or("").to_string();
+    let seen: std::collections::HashSet<String> = before
+        .and_then(|b| b["operazioni"].as_array())
+        .map(|a| a.iter().map(|o| format!("{}|{}|{}", o["data"], o["titolo"], o["lato"])).collect())
+        .unwrap_or_default();
+    let cur = after["valuta"].as_str().unwrap_or("EUR");
+    if let Some(ops) = after["operazioni"].as_array() {
+        for o in ops.iter().rev() {
+            let key = format!("{}|{}|{}", o["data"], o["titolo"], o["lato"]);
+            if before.is_some() && (seen.contains(&key) || o["data"].as_str().unwrap_or("") < last_date.as_str()) {
+                continue;
+            }
+            if before.is_none() {
+                continue; // primo giro: non riempie il registro con tutto lo storico
+            }
+            let pnl = o["pnl"].as_f64().map(|p| format!(", risultato {p:+.2} {cur}")).unwrap_or_default();
+            out.push((
+                if o["lato"] == "ACQUISTO" { "acquisto" } else { "vendita" }.to_string(),
+                format!("{} {} {} a {:.4} ({}){}", o["data"].as_str().unwrap_or(""), o["lato"].as_str().unwrap_or(""), o["titolo"].as_str().unwrap_or(""), o["prezzo"].as_f64().unwrap_or(0.0), o["motivo"].as_str().unwrap_or(""), pnl),
+            ));
+        }
+    }
+    let (sb, sa) = (before.and_then(|b| b["studi"].as_u64()).unwrap_or(0), after["studi"].as_u64().unwrap_or(0));
+    if before.is_some() && sa > sb {
+        if let Some(p) = after["periodi"].as_array().and_then(|a| a.last()) {
+            let what = p["cambiamenti"].as_array().map(|a| a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+            out.push(("studio".into(), format!("Nuovo studio del mercato (dati fino al {}): {}", p["da"].as_str().unwrap_or(""), what)));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- prezzi live
+
+static QUOTES: Mutex<Option<HashMap<String, (Instant, Value)>>> = Mutex::new(None);
+
+/// Ultimo prezzo di un simbolo Yahoo (cache di 60 secondi): {prezzo, chiusuraPrecedente, ora, valuta}.
+pub fn quote(sym: &str) -> Option<Value> {
+    {
+        let g = QUOTES.lock().unwrap();
+        if let Some((at, v)) = g.as_ref().and_then(|m| m.get(sym)) {
+            if at.elapsed() < Duration::from_secs(60) {
+                return Some(v.clone());
+            }
+        }
+    }
+    let url = format!("https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1d&interval=5m", sym.replace('^', "%5E"));
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let v: Value = agent.get(&url).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)").call().ok()?.into_json().ok()?;
+    let m = &v["chart"]["result"][0]["meta"];
+    let px = m["regularMarketPrice"].as_f64()?;
+    let q = json!({ "prezzo": px, "chiusuraPrecedente": m["chartPreviousClose"].as_f64(), "ora": m["regularMarketTime"].as_i64(), "valuta": m["currency"].as_str() });
+    QUOTES.lock().unwrap().get_or_insert_with(HashMap::new).insert(sym.to_string(), (Instant::now(), q.clone()));
+    Some(q)
+}
+
+/// Prezzo live di un simbolo convertito nella valuta base del mercato (None se non disponibile).
+pub fn live_in_base(sym: &str, base: &str, overrides: &HashMap<String, String>) -> Option<(f64, Option<f64>, Option<i64>)> {
+    let q = quote(sym)?;
+    let px = q["prezzo"].as_f64()?;
+    let prev = q["chiusuraPrecedente"].as_f64();
+    let ts = q["ora"].as_i64();
+    if base.is_empty() {
+        return Some((px, prev, ts));
+    }
+    let (cur, k) = crate::fx::normalize(&crate::fx::currency_of(sym, q["valuta"].as_str().unwrap_or(""), overrides));
+    let base = base.to_uppercase();
+    let rate = if cur == base { 1.0 } else { quote(&crate::fx::pair_symbol(&base, &cur))?["prezzo"].as_f64()? };
+    if rate <= 0.0 {
+        return None;
+    }
+    let f = k / rate;
+    Some((px * f, prev.map(|p| p * f), ts))
+}
+
+/// File di report della simulazione (letto senza ricalcolare nulla).
+pub fn read_report(cfg: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(crate::learn::report_path(cfg)).ok()?).ok()
+}

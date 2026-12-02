@@ -743,8 +743,22 @@ impl<'a> Sim<'a> {
 
     /// Esegue la simulazione su [t0, t1). Con `emit_final` genera anche gli ordini per il giorno dopo t1-1.
     pub fn run(&self, t0: usize, t1: usize, capital: f64) -> BtResult {
+        self.run_schedule(t0, t1, capital, &[])
+    }
+
+    /// Come `run`, ma i parametri cambiano nel tempo: dalla seduta `t` di ogni voce di `schedule` in poi si
+    /// usano i suoi parametri ed ensemble (simulazione che impara: ricalibrazioni successive senza
+    /// liquidare il portafoglio tra un periodo e l'altro).
+    pub fn run_schedule(&self, t0: usize, t1: usize, capital: f64, schedule: &[(usize, Params, Vec<Params>)]) -> BtResult {
         let pn = self.pn;
-        let p = self.p;
+        let mut p: &Params = self.p;
+        let mut ens: &[Params] = self.ens;
+        for (ts, sp, se) in schedule {
+            if *ts <= t0 {
+                p = sp;
+                ens = se;
+            }
+        }
         let ns = pn.n_sym();
         let t1 = t1.min(pn.n_days());
         let mut res = BtResult { t0, ..Default::default() };
@@ -777,6 +791,10 @@ impl<'a> Sim<'a> {
         let mut bench_basis = capital;
 
         for t in t0..t1 {
+            if let Some((_, sp, se)) = schedule.iter().find(|x| x.0 == t && t > t0) {
+                p = sp;
+                ens = se;
+            }
             let year = year_of(pn.days[t]);
             // --- benchmark ---
             if let Some(b) = bidx {
@@ -1168,7 +1186,7 @@ impl<'a> Sim<'a> {
                         None => f64::NAN,
                     })
                     .collect();
-                let tg = targets_multi(pn, p, self.ens, t, &held, &blocked, ctx);
+                let tg = targets_multi(pn, p, ens, t, &held, &blocked, ctx);
                 pending.clear();
                 let mut in_target = vec![false; ns];
                 for x in &tg {

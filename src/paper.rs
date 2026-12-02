@@ -117,17 +117,17 @@ pub fn status(path: &Path, pn: &Panel, st: &Settings) -> Result<(), String> {
             let f = pn.adj(s, t);
             let last = pn.last[s][t] / f;
             let cur = r.final_positions.iter().find(|x| x.0 == s).map(|x| x.1.qty * f).unwrap_or(0.0);
-            let target_q = if o.target_value <= 0.0 { 0.0 } else { (o.target_value / last).floor() };
+            let target_q = if o.target_value <= 0.0 { 0.0 } else { st.costs.shown_qty(o.target_value / last) };
             let d = target_q - cur;
             if d.abs() < 1e-9 {
                 continue;
             }
             println!(
-                "  {} {:<8} ~{:.0} azioni (obiettivo {:.0}, valore ~{:.2}, peso {}){}",
+                "  {} {:<8} ~{} azioni (obiettivo {}, valore ~{:.2}, peso {}){}",
                 if d > 0.0 { "COMPRA" } else { "VENDI " },
                 pn.syms[s],
-                d.abs(),
-                target_q,
+                crate::analysis::fmt_qty(st.costs.shown_qty(d.abs())),
+                crate::analysis::fmt_qty(target_q),
                 o.target_value,
                 pctu(o.target_value / eq),
                 if o.age > 0 || !pn.has_bar(s, t) {
