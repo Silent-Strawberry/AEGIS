@@ -7,7 +7,7 @@ import { money } from '../console.js';
 
 export const title = 'Conto reale';
 
-const LINKS = { alpaca_paper: 'https://app.alpaca.markets/paper/dashboard/overview', alpaca_live: 'https://app.alpaca.markets', bitvavo: 'https://account.bitvavo.com/user/api' };
+const LINKS = { alpaca_paper: 'https://app.alpaca.markets/paper/dashboard/overview', alpaca_live: 'https://app.alpaca.markets', bitvavo: 'https://account.bitvavo.com/user/api', ibkr: 'https://www.interactivebrokers.com/campus/ibkr-api-page/cpapi-v1/' };
 
 export async function mount(root, { signal } = {}) {
   const box = h('div');
@@ -17,7 +17,7 @@ export async function mount(root, { signal } = {}) {
   function render(d) {
     if (!d.brokers.length) {
       return h('section', { class: 'card big-empty' }, h('h2', { text: `Nessun conto reale collegabile per ${marketName()}` }),
-        h('p', { text: "Per le azioni europee nessuno dei broker supportati (Alpaca, Bitvavo) offre un collegamento: i broker italiani non hanno API pubbliche per i bot. Usa la vista Segnali e inserisci tu gli ordini nel tuo broker. Il conto reale è disponibile per USA (Alpaca) e Crypto (Bitvavo)." }));
+        h('p', { text: 'Il conto reale è disponibile per USA (Alpaca), Europa (Interactive Brokers) e Crypto (Bitvavo).' }));
     }
     const out = [];
     const b = d.brokers.find(x => x.id === d.broker) ?? d.brokers[0];
@@ -42,11 +42,12 @@ export async function mount(root, { signal } = {}) {
         if (!(v >= 0)) { toast('Budget non valido.', 'warn'); return; }
         try { await post('/api/reale/impostazioni', { m: market(), broker: brokerSel.value, budget: v }); toast('Impostazioni salvate.', 'success'); load(); } catch { /* errore mostrato */ }
       }, 'btn-ghost')),
-      h('h4', { class: 'sub-title', text: `Chiavi API di ${b.nome}` }),
-      h('p', { class: 'muted' }, b.haChiavi ? 'Chiavi inserite: sono salvate solo su questo PC, cifrate con la protezione di Windows. ' : 'Crea le chiavi nel sito del broker (permessi: lettura e trading, MAI prelievo) e incollale qui. ',
+      b.id === 'ibkr' ? ibkrSteps() : null,
+      b.id === 'ibkr' ? null : h('h4', { class: 'sub-title', text: `Chiavi API di ${b.nome}` }),
+      b.id === 'ibkr' ? null : h('p', { class: 'muted' }, b.haChiavi ? 'Chiavi inserite: sono salvate solo su questo PC, cifrate con la protezione di Windows. ' : 'Crea le chiavi nel sito del broker (permessi: lettura e trading, MAI prelievo) e incollale qui. ',
         h('a', { attrs: { href: LINKS[b.id], target: '_blank', rel: 'noopener' }, text: 'Apri il sito del broker' })),
-      h('div', { class: 'form-grid' }, field('API key', keyIn), field('API secret', secIn)),
-      h('div', { class: 'form-actions' },
+      b.id === 'ibkr' ? null : h('div', { class: 'form-grid' }, field('API key', keyIn), field('API secret', secIn)),
+      b.id === 'ibkr' ? h('div', { class: 'form-actions' }, btn('Prova il collegamento', () => load(), 'btn-primary')) : h('div', { class: 'form-actions' },
         btn(b.haChiavi ? 'Sostituisci e prova' : 'Salva e prova', async () => {
           try {
             const r = await post('/api/reale/chiavi', { broker: b.id, chiave: keyIn.value, segreto: secIn.value }, { timeoutMs: 60000 });
@@ -59,6 +60,17 @@ export async function mount(root, { signal } = {}) {
           if (!(await confirmModal({ title: 'Eliminare le chiavi?', text: 'AEGIS non potrà più leggere il conto né inviare ordini finché non le reinserisci.', confirmLabel: 'Elimina', danger: true }))) return;
           try { await post('/api/reale/chiavi/elimina', { broker: b.id }); load(); } catch { /* errore mostrato */ }
         }, 'btn-ghost') : null));
+
+    function ibkrSteps() {
+      return h('div', null,
+        h('h4', { class: 'sub-title', text: 'Collegamento a Interactive Brokers (senza chiavi API)' }),
+        h('ol', { class: 'plain-list' },
+          h('li', null, 'Scarica il ', h('a', { attrs: { href: LINKS.ibkr, target: '_blank', rel: 'noopener' }, text: 'Client Portal Gateway' }), " di Interactive Brokers (serve Java) e scompattalo."),
+          h('li', { text: 'Avvialo: nella sua cartella esegui  bin\run.bat root\conf.yaml' }),
+          h('li', { text: "Apri https://localhost:5000 nel browser ed esegui l'accesso: con il nome utente del conto PAPER provi senza soldi veri, con quello reale usi il conto vero." }),
+          h('li', { text: 'Torna qui e premi "Prova il collegamento". Il Gateway deve restare aperto mentre AEGIS lavora; se la sessione scade, ripeti l'accesso.' })),
+        h('p', { class: 'hint', text: "Sulle azioni europee gli ordini sono in azioni intere e partono solo sopra i 100 € (le commissioni minime di IBKR renderebbero sconvenienti gli ordini più piccoli). I prezzi in franchi o sterline sono convertiti in euro." }));
+    }
     out.push(conn.el);
 
     // ---- stato del conto ----

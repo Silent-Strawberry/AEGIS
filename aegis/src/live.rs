@@ -84,6 +84,7 @@ pub fn plan(
     min_floor: f64,
     price_of: &dyn Fn(&str) -> Option<f64>,
     t: i64,
+    whole: bool,
 ) -> Vec<Proposal> {
     let managed_now: f64 = holdings.iter().filter(|h| universe.contains(&h.symbol)).map(|h| h.value).sum();
     let mut capital = cash.max(0.0) + managed_now;
@@ -112,8 +113,17 @@ pub fn plan(
             out.push(Proposal { id: format!("{t}-{sym}"), lato: "NON DISPONIBILE".into(), titolo: sym.clone(), importo: diff.abs(), quantita: 0.0, prezzo: 0.0, peso_obiettivo: w, motivo: "prezzo non disponibile presso il broker".into(), creata: t });
             continue;
         };
-        let (lato, qty) = if diff > 0.0 { ("COMPRA", diff / px) } else { ("VENDI", if full_exit { held_qty } else { (-diff / px).min(held_qty) }) };
-        out.push(Proposal { id: format!("{t}-{sym}"), lato: lato.into(), titolo: sym, importo: diff.abs(), quantita: qty, prezzo: px, peso_obiettivo: w, motivo: why, creata: t });
+        let (lato, mut qty) = if diff > 0.0 { ("COMPRA", diff / px) } else { ("VENDI", if full_exit { held_qty } else { (-diff / px).min(held_qty) }) };
+        let mut importo = diff.abs();
+        if whole {
+            // azioni intere: si arrotonda per difetto (mai oltre l'obiettivo o il budget)
+            qty = qty.floor();
+            if qty < 1.0 {
+                continue;
+            }
+            importo = qty * px;
+        }
+        out.push(Proposal { id: format!("{t}-{sym}"), lato: lato.into(), titolo: sym, importo, quantita: qty, prezzo: px, peso_obiettivo: w, motivo: why, creata: t });
     }
     out.sort_by(|a, b| (a.lato != "VENDI").cmp(&(b.lato != "VENDI")).then(b.importo.total_cmp(&a.importo)));
     out
@@ -136,14 +146,20 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
         .collect();
     let prices = if s.broker == "bitvavo" { broker::bitvavo_prices().unwrap_or_default() } else { Default::default() };
     let is_bitvavo = s.broker == "bitvavo";
+    let is_ibkr = s.broker == "ibkr";
     let price_of = |sym: &str| -> Option<f64> {
         if is_bitvavo {
             prices.get(&broker::to_broker("bitvavo", sym)).copied()
+        } else if is_ibkr {
+            // azioni europee: prezzo live convertito in euro (franchi svizzeri, sterline)
+            crate::bot::live_in_base(sym, "EUR", &Default::default()).map(|x| x.0)
         } else {
             crate::bot::quote(sym).and_then(|q| q["prezzo"].as_f64())
         }
     };
-    s.proposte = plan(&goals, &acct.holdings, acct.cash, s.budget, &universe, if is_bitvavo { 5.0 } else { 1.0 }, &price_of, now());
+    // con commissioni minime per ordine (IBKR) gli ordini troppo piccoli non convengono
+    let floor = if is_bitvavo { 5.0 } else if is_ibkr { 100.0 } else { 1.0 };
+    s.proposte = plan(&goals, &acct.holdings, acct.cash, s.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s.broker));
     save(cfg, &s)?;
     Ok(s)
 }
@@ -220,7 +236,7 @@ pub fn status(cfg: &Path) -> Value {
         Value::Null
     };
     json!({
-        "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "budget": s.budget, "conto": account,
+        "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "budget": s.budget, "conto": account, "azioniIntere": broker::whole_shares(&s.broker),
         "soldiVeri": broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false),
         "proposte": s.proposte, "storico": s.storico.iter().rev().take(100).cloned().collect::<Vec<_>>(),
         "simulazione": crate::bot::read_report(cfg).is_some(),
@@ -243,7 +259,7 @@ mod tests {
         // conto: 1000 di liquidita', CCC (uscito dal bot) 10 x 20, ZZZ fuori universo 5 x 100
         let hold = vec![h("CCC", 10.0, 20.0), h("ZZZ", 5.0, 100.0)];
         let px = |s: &str| match s { "AAA" => Some(10.0), "BBB" => Some(50.0), _ => None };
-        let p = plan(&goals, &hold, 1000.0, 0.0, &universe, 1.0, &px, 7);
+        let p = plan(&goals, &hold, 1000.0, 0.0, &universe, 1.0, &px, 7, false);
         // ZZZ mai toccato
         assert!(!p.iter().any(|o| o.titolo == "ZZZ"));
         // CCC venduto tutto e per primo
@@ -257,7 +273,15 @@ mod tests {
         let b = p.iter().find(|o| o.titolo == "BBB").unwrap();
         assert!((b.importo - 360.0).abs() < 1e-9);
         // con budget 500 gli acquisti scendono a 250 e 150
-        let p2 = plan(&goals, &hold, 1000.0, 500.0, &universe, 1.0, &px, 7);
+        let p2 = plan(&goals, &hold, 1000.0, 500.0, &universe, 1.0, &px, 7, false);
+        // azioni intere: 250 / 10 = 25 azioni di AAA, 150 / 50 = 3 di BBB, importi ricalcolati
+        let p3 = plan(&goals, &hold, 1000.0, 500.0, &universe, 1.0, &px, 7, true);
+        let a3 = p3.iter().find(|o| o.titolo == "AAA").unwrap();
+        assert_eq!(a3.quantita, 25.0);
+        assert!((a3.importo - 250.0).abs() < 1e-9);
+        // 4% di 1000 = 40, meno di un'azione da 50: nessun ordine con azioni intere
+        let b3 = plan(&[("BBB".to_string(), 0.04, "z".to_string())], &[], 1000.0, 0.0, &universe, 1.0, &px, 7, true);
+        assert!(b3.is_empty());
         assert!((p2.iter().find(|o| o.titolo == "AAA").unwrap().importo - 250.0).abs() < 1e-9);
         assert!(p2.iter().filter(|o| o.lato == "COMPRA").map(|o| o.importo).sum::<f64>() <= 500.0 + 1e-9);
     }
@@ -269,7 +293,7 @@ mod tests {
         // AAA gia' quasi al peso giusto (495 su 1000): differenza 5 < 1% di 1000 = 10
         let hold = vec![h("AAA", 49.5, 10.0)];
         let px = |s: &str| if s == "AAA" { Some(10.0) } else { None };
-        let p = plan(&goals, &hold, 505.0, 0.0, &universe, 1.0, &px, 1);
+        let p = plan(&goals, &hold, 505.0, 0.0, &universe, 1.0, &px, 1, false);
         assert!(!p.iter().any(|o| o.titolo == "AAA"));
         let d = p.iter().find(|o| o.titolo == "DDD").unwrap();
         assert_eq!(d.lato, "NON DISPONIBILE");

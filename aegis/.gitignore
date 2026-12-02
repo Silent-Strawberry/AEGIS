@@ -14,6 +14,8 @@ paper_*.json
 simulazione_*.json
 # stato del conto reale (ordini proposti e storico; le chiavi sono cifrate fuori dal progetto)
 reale_*.json
+# contratti Interactive Brokers gia' cercati (cache locale)
+ibkr_conid.json
 aegis_vecchio*.exe
 
 # eseguibile copiato nella cartella (si ricompila con `cargo build --release`)
