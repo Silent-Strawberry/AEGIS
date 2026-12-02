@@ -26,7 +26,7 @@ use std::time::Instant;
 const HELP: &str = r#"
 AEGIS - bot quantitativo per azioni ed ETF (Rust)
 
-USO: aegis <comando> [opzioni]
+USO: aegis <comando> [opzioni]      (senza comandi: modalita' interattiva)
 
 COMANDI
   aggiorna                 Scarica/aggiorna i dati storici (Yahoo Finance)
@@ -599,7 +599,14 @@ fn real_main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_num;
+    use super::{parse_num, split_line};
+    #[test]
+    fn righe_interattive() {
+        assert_eq!(split_line("  paper   stato "), vec!["paper", "stato"]);
+        assert_eq!(split_line("analizza \"ENI.MI\" --da 2020-01-01"), vec!["analizza", "ENI.MI", "--da", "2020-01-01"]);
+        assert_eq!(split_line("config \"file con spazi.toml\""), vec!["config", "file con spazi.toml"]);
+        assert!(split_line("   ").is_empty());
+    }
     #[test]
     fn numeri_italiani() {
         assert_eq!(parse_num("10.000"), Some(10000.0));
@@ -613,7 +620,117 @@ mod tests {
     }
 }
 
+/// Divide una riga di comando in parole, rispettando le virgolette doppie.
+fn split_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
+}
+
+/// Modalita' interattiva (avvio senza argomenti, es. doppio clic sull'eseguibile):
+/// la finestra resta aperta e ogni comando viene eseguito come processo separato,
+/// cosi' un errore non chiude la console.
+fn interactive() {
+    use std::io::{BufRead, Write};
+    // se avviato da un'altra cartella, lavora in quella dell'eseguibile (dove stanno config e dati)
+    if !Path::new("aegis.toml").exists() {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            if dir.join("aegis.toml").exists() {
+                let _ = std::env::set_current_dir(&dir);
+            }
+        }
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Errore: {e}");
+            return;
+        }
+    };
+    let mut config: Option<String> = None;
+    println!("{HELP}");
+    println!("MODALITA' INTERATTIVA - scrivi un comando senza 'aegis' davanti, per esempio:");
+    println!("  paper stato            segnali            analizza AAPL");
+    println!("  config aegis_europa.toml   usa la configurazione europea per i comandi seguenti");
+    println!("  config                 torna alla configurazione predefinita (aegis.toml)");
+    println!("  esci                   chiude AEGIS
+");
+    let stdin = std::io::stdin();
+    loop {
+        let label = config.as_deref().unwrap_or("aegis.toml");
+        print!("AEGIS [{label}]> ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let mut words = split_line(&line);
+        if words.first().is_some_and(|w| w.eq_ignore_ascii_case("aegis") || w.eq_ignore_ascii_case("aegis.exe")) {
+            words.remove(0);
+        }
+        let Some(first) = words.first().map(|w| w.to_lowercase()) else { continue };
+        match first.as_str() {
+            "esci" | "exit" | "quit" | "q" => break,
+            "config" => {
+                match words.get(1) {
+                    Some(f) if Path::new(f).exists() => config = Some(f.clone()),
+                    Some(f) => println!("File '{f}' non trovato nella cartella {}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()),
+                    None => config = None,
+                }
+                continue;
+            }
+            "" | "aiuto" | "help" | "-h" => {
+                println!("{HELP}");
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(c) = &config {
+            if !words.iter().any(|w| w == "--config") {
+                words.push("--config".into());
+                words.push(c.clone());
+            }
+        }
+        let t = Instant::now();
+        match std::process::Command::new(&exe).args(&words).status() {
+            Ok(s) if s.success() => println!("
+(completato in {:.1} s)
+", t.elapsed().as_secs_f64()),
+            Ok(_) => println!(),
+            Err(e) => eprintln!("Errore nell'avvio del comando: {e}"),
+        }
+    }
+}
+
 fn main() {
+    if std::env::args().len() <= 1 {
+        interactive();
+        return;
+    }
     if let Err(e) = real_main() {
         eprintln!("Errore: {e}");
         std::process::exit(1);
