@@ -390,3 +390,13 @@ Se usi `--offline` senza aver mai scaricato i cambi necessari, AEGIS si ferma co
 | `paper.rs` | Paper trading deterministico |
 | `stress.rs` | Mercati sintetici e verifiche |
 | `metrics.rs` | CAGR, Sharpe, Sortino, drawdown, Calmar, statistiche delle operazioni |
+
+### Icona dell'eseguibile
+
+<img src="assets/aegis_256.png" width="96" alt="Icona di AEGIS">
+
+`aegis.exe` ha la sua icona: la "A" di AEGIS nello stesso stile di BotMercati (cornice a gradiente indaco → viola → ciano, fondo quasi nero, puntino ciano). Nelle proprietà del file compaiono anche nome, descrizione e versione.
+- `make_icon.ps1` genera `assets/aegis.ico` (16, 32, 48 e 256 px) e l'anteprima `assets/aegis_256.png`.
+- `aegis.rc` e `build.rs` incorporano icona e informazioni di versione a ogni `cargo build`.
+
+Se Esplora risorse mostra ancora l'icona generica, è la sua cache: basta riavviare Esplora risorse o rinominare il file.
