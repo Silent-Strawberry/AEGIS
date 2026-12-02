@@ -82,7 +82,8 @@ pub fn input_names() -> Vec<String> {
 /// trend (sopra/sotto SMA200) x momentum 6m (+/-) x regime (4) x volatilita' (terzili).
 pub const NB: usize = 48;
 
-fn bucket_of(p: &Panel, s: usize, t: usize, x: &[f64; NIN]) -> usize {
+/// `zv` = z-score cross-sezionale della volatilita' a 60 giorni (non e' tra gli input del modello).
+fn bucket_of(p: &Panel, s: usize, t: usize, zv: f64) -> usize {
     let tr = (p.feat[s][t][f::TREND200] > 0.0) as usize;
     let mo = (p.feat[s][t][f::MOM_6] > 0.0) as usize;
     let rg = match p.regime[t] {
@@ -91,7 +92,6 @@ fn bucket_of(p: &Panel, s: usize, t: usize, x: &[f64; NIN]) -> usize {
         Regime::RiskOff => 2,
         Regime::Crisis => 3,
     };
-    let zv = x[f::VOL60];
     let vt = if zv < -0.43 { 0 } else if zv > 0.43 { 2 } else { 1 };
     ((tr * 2 + mo) * 4 + rg) * 3 + vt
 }
@@ -144,6 +144,12 @@ impl Buckets {
         let base = (self.gup + 1.0) / (self.gn + 2.0);
         (self.up[b] + Self::PRIOR * base) / (self.n[b] + Self::PRIOR)
     }
+}
+
+/// Z-score cross-sezionale della volatilita' a 60 giorni, per i bucket di P(su).
+fn vol_z(p: &Panel, t: usize, valid: &[usize]) -> Vec<f64> {
+    let col: Vec<(usize, f64)> = valid.iter().map(|&s| (s, p.feat[s][t][f::VOL60])).collect();
+    cross_z(&col).into_iter().map(|x| x.1).collect()
 }
 
 fn inputs(p: &Panel, t: usize, valid: &[usize]) -> Vec<[f64; NIN]> {
@@ -247,7 +253,8 @@ pub fn train(p: &mut Panel, horizon: usize, lr: f64, l2: f64) -> ModelReport {
     for t in 0..tn {
         let valid: Vec<usize> = (0..p.n_sym()).filter(|&s| p.tradable[s] && p.feat_valid(s, t)).collect();
         let xs = inputs(p, t, &valid);
-        let bks: Vec<usize> = valid.iter().enumerate().map(|(i, &s)| bucket_of(p, s, t, &xs[i])).collect();
+        let zv = vol_z(p, t, &valid);
+        let bks: Vec<usize> = valid.iter().enumerate().map(|(i, &s)| bucket_of(p, s, t, zv[i])).collect();
         abs.decay();
         // 1) predizione con il modello addestrato fino a ieri
         let ready = rel.seen >= MIN_SAMPLES;
@@ -275,7 +282,10 @@ pub fn train(p: &mut Panel, horizon: usize, lr: f64, l2: f64) -> ModelReport {
             if samples.len() >= 5 {
                 let mut rets: Vec<f64> = samples.iter().map(|x| x.2).collect();
                 rets.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let med = rets[rets.len() / 2];
+                // mediana vera (con n pari la media dei due centrali): prima era quella "alta",
+                // che etichettava come positivi meno della meta' dei campioni
+                let n = rets.len();
+                let med = if n % 2 == 0 { 0.5 * (rets[n / 2 - 1] + rets[n / 2]) } else { rets[n / 2] };
                 // statistiche out-of-sample (predizioni fatte a t0, prima di vedere l'esito)
                 if ready_at[t0] {
                     let pr: Vec<f64> = samples.iter().map(|x| p.p_rel[x.0][t0]).collect();

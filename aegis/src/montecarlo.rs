@@ -28,12 +28,19 @@ fn pct(v: &[f64], q: f64) -> f64 {
 }
 
 pub fn simulate(rets: &[f64], days: usize, paths: usize, mean_block: usize, seed: u64) -> McStats {
+    // rendimenti non validi (es. benchmark senza dati) esclusi; nessun dato -> statistiche NaN
+    let rets: Vec<f64> = rets.iter().copied().filter(|x| x.is_finite()).collect();
+    let rets = &rets[..];
     let n = rets.len();
+    if n == 0 || paths == 0 {
+        let nan = f64::NAN;
+        return McStats { ret_pct: [nan; 5], cagr_median: nan, prob_loss: nan, prob_double: nan, dd_median: nan, dd_p95: nan, prob_dd_20: nan, prob_dd_35: nan };
+    }
     let p_new = 1.0 / mean_block.max(1) as f64;
     let res: Vec<(f64, f64)> = (0..paths)
         .into_par_iter()
         .map(|k| {
-            let mut rng = StdRng::seed_from_u64(seed.wrapping_add(k as u64 * 0x9E3779B97F4A7C15));
+            let mut rng = StdRng::seed_from_u64(seed.wrapping_add((k as u64).wrapping_mul(0x9E3779B97F4A7C15)));
             let mut eq = 1.0f64;
             let mut peak = 1.0f64;
             let mut mdd = 0.0f64;
