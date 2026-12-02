@@ -37,7 +37,8 @@ COMANDI
   calibra [--prove N] [--dd 0.40] [--consistenza 0] [--anni-training 6] [--anni-test 2] [--ensemble 10] [--seme 1]
                            Calibra i parametri in walk-forward e li salva in aegis.toml
                            (--crash-calo 0.12 --crash-esposizione 0.2: crash guard; calo 0 = spento;
-                            --crash-calibrato: soglie scelte dalla calibrazione in ogni finestra)
+                            --crash-calibrato: soglie scelte dalla calibrazione in ogni finestra;
+                            --perdite-fiscali: prova anche la vendita fiscale delle perdite)
   modello                  Qualita' out-of-sample del modello probabilistico
   montecarlo [--anni N] [--percorsi N]
                            Distribuzione dei risultati futuri (block bootstrap)
@@ -425,6 +426,9 @@ fn cmd_calibra(pn: &panel::Panel, st: &mut Settings, a: &Args, cfg: &Path) -> Re
     }
     if a.flags.iter().any(|f| f == "crash-calibrato") || a.opt.contains_key("crash-calibrato") {
         obj.crash_search = true;
+    }
+    if a.flags.iter().any(|f| f == "perdite-fiscali") || a.opt.contains_key("perdite-fiscali") {
+        obj.harvest_search = true;
     }
     if a.opt.contains_key("crash-calo") || a.opt.contains_key("crash-esposizione") {
         let d = Params::default();

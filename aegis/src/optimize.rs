@@ -28,11 +28,13 @@ pub struct Objective {
     /// Crash guard scelto dalla calibrazione stessa (acceso/spento, soglia, esposizione), usando
     /// solo i dati di training di ogni finestra: stima davvero fuori campione anche per questa regola.
     pub crash_search: bool,
+    /// Cerca anche la soglia della vendita fiscale delle perdite.
+    pub harvest_search: bool,
 }
 
 impl Default for Objective {
     fn default() -> Self {
-        Objective { dd_limit: 0.40, dd_penalty: 2.0, consistency: 0.0, bags: 3, bag_keep: 0.7, crash: None, crash_search: false }
+        Objective { dd_limit: 0.40, dd_penalty: 2.0, consistency: 0.0, bags: 3, bag_keep: 0.7, crash: None, crash_search: false, harvest_search: false }
     }
 }
 
@@ -84,6 +86,7 @@ pub fn sample(rng: &mut StdRng) -> Params {
         dd_daily: rng.gen_bool(0.5),
         pyr_trigger: if rng.gen_bool(0.5) { 0.0 } else { rng.gen_range(0.08..0.6) },
         pyr_boost: rng.gen_range(0.2..1.5),
+        harvest_loss: 0.0,
         eq_curve_ma: [0, 0, 50, 100, 200][rng.gen_range(0..5)],
         eq_curve_cut: rng.gen_range(0.3..0.9),
         fast_entry: rng.gen_bool(0.4),
@@ -266,6 +269,12 @@ fn score_result(pn: &Panel, r: &BtResult, t0: usize, obj: &Objective) -> (f64, M
 pub fn search(pn: &Panel, st: &Settings, t0: usize, t1: usize, n: usize, seed: u64, obj: &Objective, verbose: bool, inject: bool) -> Vec<(f64, Params)> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut cands: Vec<Params> = (0..n).map(|_| sample(&mut rng)).collect();
+    if obj.harvest_search {
+        let mut rh = StdRng::seed_from_u64(seed ^ 0x4A2F_77);
+        for c in cands.iter_mut() {
+            c.harvest_loss = if rh.gen_bool(0.3) { 0.0 } else { rh.gen_range(0.04..0.30) };
+        }
+    }
     if obj.crash_search {
         // generatore separato: gli altri parametri restano quelli della ricerca standard
         let mut rc = StdRng::seed_from_u64(seed ^ 0xC4A5_11);

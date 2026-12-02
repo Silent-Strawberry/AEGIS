@@ -87,6 +87,8 @@ pub struct BtResult {
     pub last_targets: Vec<Target>,
     pub loss_carry: f64,
     pub rebalances: usize,
+    /// Vendite fiscali delle perdite eseguite.
+    pub harvests: usize,
     /// Seduta dell'ultimo ribilanciamento (per `segnali`).
     pub last_rebal: Option<usize>,
 }
@@ -837,6 +839,44 @@ impl<'a> Sim<'a> {
                             *lb = bench_basis;
                         }
                     }
+                }
+            }
+
+            // --- 0b. vendita fiscale delle perdite (decisa sulla chiusura di ieri, eseguita
+            //         all'apertura di oggi): vendi e ricompra subito, la minusvalenza entra nello
+            //         zainetto e compensa le plusvalenze future; quantita' invariata, costo fiscale
+            //         riportato al prezzo attuale; paga due commissioni e due volte lo slippage.
+            if p.harvest_loss > 0.0 && self.tax.enabled && t > t0 {
+                for s in 0..ns {
+                    let (qty, cost) = match pos[s].as_ref() {
+                        Some(ps) => (ps.qty, ps.cost),
+                        None => continue,
+                    };
+                    let prev = pn.last[s][t - 1];
+                    let open = pn.open[s][t];
+                    if !(prev.is_finite() && open.is_finite() && open > 0.0 && pn.has_bar(s, t) && cost > 0.0) {
+                        continue;
+                    }
+                    if qty * prev / cost - 1.0 >= -p.harvest_loss {
+                        continue;
+                    }
+                    let sell_px = self.exec_price(open, false);
+                    let buy_px = self.exec_price(open, true);
+                    let n_sell = qty * sell_px;
+                    let n_buy = qty * buy_px;
+                    let f1 = self.costs.fee(n_sell);
+                    let f2 = self.costs.fee(n_buy);
+                    let loss = n_sell - f1 - cost;
+                    if loss >= 0.0 || cash + n_sell - f1 - n_buy - f2 < 0.0 {
+                        continue;
+                    }
+                    let _ = ledger.realize(year, loss, pn.is_etf[s], self.tax);
+                    cash += n_sell - f1 - n_buy - f2;
+                    res.fees += f1 + f2;
+                    if let Some(ps) = pos[s].as_mut() {
+                        ps.cost = n_buy + f2;
+                    }
+                    res.harvests += 1;
                 }
             }
 
