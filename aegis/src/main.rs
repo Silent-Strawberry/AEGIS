@@ -34,8 +34,9 @@ COMANDI
   analizza <TITOLO>        Analisi statistica e probabilistica di un titolo
   backtest [--da AAAA-MM-GG] [--a AAAA-MM-GG] [--capitale X]
                            Simulazione storica con costi e tasse italiane
-  calibra [--prove N] [--dd 0.40] [--consistenza 0] [--anni-training 6] [--anni-test 2] [--ensemble 10] [--seme 1]
+  calibra [--prove 2000] [--dd 0.40] [--consistenza 0] [--anni-training N] [--anni-test 2] [--ensemble N] [--seme 1]
                            Calibra i parametri in walk-forward e li salva in aegis.toml
+                           (anni di training ed ensemble predefiniti: training_years / ensemble_size del file)
                            (--crash-calo 0.12 --crash-esposizione 0.2: crash guard; calo 0 = spento;
                             --crash-calibrato: soglie scelte dalla calibrazione in ogni finestra;
                             --perdite-fiscali: prova anche la vendita fiscale delle perdite)
@@ -413,7 +414,7 @@ fn cmd_montecarlo(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) {
 }
 
 fn cmd_calibra(pn: &panel::Panel, st: &mut Settings, a: &Args, cfg: &Path) -> Result<(), String> {
-    let n = a.usize("prove").unwrap_or(500).max(20);
+    let n = a.usize("prove").unwrap_or(2000).max(20);
     let mut obj = optimize::Objective::default();
     if let Some(d) = a.f64("dd") {
         obj.dd_limit = d.abs();
@@ -436,14 +437,14 @@ fn cmd_calibra(pn: &panel::Panel, st: &mut Settings, a: &Args, cfg: &Path) -> Re
     }
     let test_years = a.usize("anni-test").unwrap_or(2).max(1);
     let start = pn.day_index(data::date_to_day(&st.backtest_start).ok_or("backtest_start non valida")?);
-    let first_test = start + a.usize("anni-training").unwrap_or(6).max(2) * 252;
+    let first_test = start + a.usize("anni-training").unwrap_or(st.training_years).max(2) * 252;
     if first_test + 120 >= pn.n_days() {
         return Err("storico troppo corto per il walk-forward".into());
     }
     let tm = Instant::now();
     println!("=== Calibrazione walk-forward: {} prove per fold, DD tollerato {:.0}% ===", n, obj.dd_limit * 100.0);
     let seed = a.usize("seme").unwrap_or(1) as u64;
-    let k_ens = a.usize("ensemble").unwrap_or(10).clamp(1, 20);
+    let k_ens = a.usize("ensemble").unwrap_or(st.ensemble_size).clamp(1, 20);
     let wf = optimize::walk_forward(pn, st, start, first_test, test_years * 252, n, &obj, seed, k_ens);
     let mo = metrics::from_equity(&wf.oos_equity, &wf.oos_days);
     let mb = metrics::from_equity(&wf.oos_bench, &wf.oos_days);
