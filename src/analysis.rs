@@ -54,7 +54,7 @@ pub fn analyze(pn: &Panel, st: &Settings, sym: &str) -> Result<(), String> {
     let ss = sym_stats(pn, st, s, t);
     let h = st.model_horizon;
     println!("\n=== AEGIS - analisi {} al {} ===", pn.syms[s], day_to_date(pn.days[t]));
-    println!("Prezzo (rettificato): {:.2}", px);
+    println!("Prezzo: {:.2} (quotato; le statistiche usano i prezzi rettificati per dividendi e split)", pn.quoted(s, t, px));
     println!(
         "Regime di mercato: {}  (score {:+.2}, breadth {}, VIX {:.1})",
         pn.regime[t].name(),
@@ -239,6 +239,7 @@ pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
     rows.sort_by(|a, b| b.1.total_cmp(&a.1));
     for (s, v) in &rows {
         let q = &r.final_positions.iter().find(|x| x.0 == *s).unwrap().1;
+        let fa = pn.adj(*s, t);
         let px = pn.last[*s][t];
         let ss = sym_stats(pn, st, *s, t);
         invested += v;
@@ -247,9 +248,9 @@ pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
             pn.syms[*s],
             v / eq * 100.0,
             v * k,
-            (q.qty * k).floor(),
-            px,
-            if q.stop > 0.0 { format!("{:.2}", q.stop) } else { "-".into() },
+            (q.qty * fa * k).floor(),
+            px / fa,
+            if q.stop > 0.0 { format!("{:.2}", q.stop / fa) } else { "-".into() },
             pct(px / (q.cost / q.qty) - 1.0),
             pctu(ss.p_abs),
             pctu(ss.p_rel),
@@ -278,7 +279,7 @@ pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
                 "  {} {:<9} ~{:>6.0} azioni (~{:>10.2}) -> peso obiettivo {:>5.1}%  [{}]{}",
                 if delta > 0.0 { "COMPRA" } else { "VENDI " },
                 pn.syms[s],
-                (delta.abs() / px).floor(),
+                (delta.abs() / (px / pn.adj(s, t))).floor(),
                 delta.abs(),
                 o.target_value / eq * 100.0,
                 o.reason.name(),

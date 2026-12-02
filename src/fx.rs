@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn conversion_and_gaps() {
-        let mk = |day, px| Candle { day, open: px, high: px, low: px, close: px, volume: 1.0, div: 0.0 };
+        let mk = |day, px| Candle { day, open: px, high: px, low: px, close: px, volume: 1.0, div: 0.0, adj: 1.0 };
         let mut s = Series { symbol: "AAPL".into(), candles: vec![mk(10, 110.0), mk(11, 120.0), mk(30, 130.0)], ..Default::default() };
         // EURUSD = 1.10 dal giorno 10; nessun dato dopo il 12 -> la barra del 30 e' scartata
         let r = Rates { pts: vec![(10, 1.10), (12, 1.20)] };
@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn pence_in_base_gbp_are_kept() {
         // base GBP e titolo in pence: niente cambio, solo /100 (prima tutte le barre sparivano)
-        let mk = |day, px| Candle { day, open: px, high: px, low: px, close: px, volume: 1.0, div: 0.0 };
+        let mk = |day, px| Candle { day, open: px, high: px, low: px, close: px, volume: 1.0, div: 0.0, adj: 1.0 };
         let mut v = vec![Series { symbol: "VOD.L".into(), candles: (0..60).map(|d| mk(d, 250.0)).collect(), ..Default::default() }];
         convert_all(&mut v, "GBP", &HashMap::new(), &[], Path::new("."), 0, true);
         assert_eq!(v.len(), 1);

@@ -19,6 +19,10 @@ pub struct Candle {
     /// Dividendo staccato in questa seduta, come frazione del prezzo precedente (0 = nessuno).
     /// Serve a tassarlo: i prezzi rettificati lo includono gia' al lordo.
     pub div: f64,
+    /// Fattore di rettifica (prezzo rettificato / prezzo quotato quel giorno; 1 = nessuno).
+    /// Prezzo realmente quotato = prezzo rettificato / adj: non cambia con i download successivi,
+    /// quindi azioni intere e prezzi mostrati restano stabili dopo ogni nuovo stacco.
+    pub adj: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -110,7 +114,8 @@ pub fn read_csv(p: &Path, symbol: &str) -> Result<Series, String> {
         };
         let num = |s: &str| s.trim().parse::<f64>().unwrap_or(f64::NAN);
         let dv = f.get(6).map(|x| num(x)).filter(|x| x.is_finite()).unwrap_or(0.0);
-        let c = Candle { day, open: num(f[1]), high: num(f[2]), low: num(f[3]), close: num(f[4]), volume: num(f[5]), div: dv };
+        let adj = f.get(7).map(|x| num(x)).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.0);
+        let c = Candle { day, open: num(f[1]), high: num(f[2]), low: num(f[3]), close: num(f[4]), volume: num(f[5]), div: dv, adj };
         if valid(&c) {
             candles.push(c);
         }
@@ -131,7 +136,7 @@ fn valid(c: &Candle) -> bool {
 
 pub fn write_csv(p: &Path, s: &Series) -> Result<(), String> {
     let mut f = fs::File::create(p).map_err(|e| e.to_string())?;
-    let mut head = String::from("date,open,high,low,close,volume,div");
+    let mut head = String::from("date,open,high,low,close,volume,div,adj");
     if !s.currency.is_empty() {
         head.push_str(&format!(",currency={}", s.currency));
     }
@@ -143,7 +148,7 @@ pub fn write_csv(p: &Path, s: &Series) -> Result<(), String> {
     // i prezzi molto rettificati (es. 0.04) perdevano ~1e-5 relativo e i risultati letti dalla
     // cache differivano da quelli calcolati sui dati appena scaricati
     for c in &s.candles {
-        writeln!(f, "{},{},{},{},{},{:.0},{}", day_to_date(c.day), c.open, c.high, c.low, c.close, c.volume, c.div)
+        writeln!(f, "{},{},{},{},{},{:.0},{},{}", day_to_date(c.day), c.open, c.high, c.low, c.close, c.volume, c.div, c.adj)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -220,6 +225,7 @@ pub fn fetch_yahoo(symbol: &str) -> Result<Series, String> {
             close: close * factor,
             volume: get(&q["volume"], i),
             div,
+            adj: if factor.is_finite() && factor > 0.0 { factor } else { 1.0 },
         };
         if valid(&c) {
             // il fattore avanza solo sulle barre tenute: se la barra dello stacco viene scartata
@@ -335,7 +341,7 @@ mod tests {
             expires: 1_767_225_600,
             symbol: "X".into(),
             candles: (0..3)
-                .map(|i| Candle { day: 19000 + i, open: 10.0, high: 11.0, low: 9.0, close: 10.0, volume: 5.0, div: if i == 1 { 0.02 } else { 0.0 } })
+                .map(|i| Candle { day: 19000 + i, open: 10.0, high: 11.0, low: 9.0, close: 10.0, volume: 5.0, div: if i == 1 { 0.02 } else { 0.0 }, adj: if i == 0 { 0.97 } else { 1.0 } })
                 .collect(),
         };
         write_csv(&p, &s).unwrap();
@@ -343,6 +349,7 @@ mod tests {
         assert_eq!(r.candles.len(), 3);
         assert!((r.candles[1].div - 0.02).abs() < 1e-9);
         assert_eq!(r.currency, "GBp");
+        assert!((r.candles[0].adj - 0.97).abs() < 1e-12 && r.candles[1].adj == 1.0);
         assert_eq!(r.expires, 1_767_225_600);
         // precisione piena: un prezzo molto rettificato si rilegge identico
         let mut s2 = s.clone();

@@ -58,7 +58,7 @@ pub fn synth_ex(n: usize, days: usize, seed: u64, momentum: f64, crash: Option<(
             let open = prev * (1.0 + 0.003 * gauss(rng));
             let hi = c.max(open) * (1.0 + 0.006 * gauss(rng).abs());
             let lo = c.min(open) * (1.0 - 0.006 * gauss(rng).abs());
-            cs.push(Candle { day: start_day + i as i64, open, high: hi, low: lo, close: c, volume: 1e6 * (1.0 + 0.3 * gauss(rng).abs()), div: 0.0 });
+            cs.push(Candle { day: start_day + i as i64, open, high: hi, low: lo, close: c, volume: 1e6 * (1.0 + 0.3 * gauss(rng).abs()), div: 0.0, adj: 1.0 });
         }
         Series { symbol: sym, candles: cs, ..Default::default() }
     };

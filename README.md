@@ -216,7 +216,7 @@ Il dettaglio per finestra è in `RISULTATI_europa.md`.
 
 La probabilità di chiudere un anno in perdita (circa 1 su 4) è una proprietà delle azioni: il mercato stesso ce l'ha uguale. AEGIS ha code di rischio più leggere e rende di più.
 
-**Paper trading validato.** Il paper trading avviato al 2 gennaio 2024 e il backtest sullo stesso periodo coincidono al centesimo (verificato di nuovo con la v14): valore finale 16.780,99 €, commissioni 197,86 €, tasse 1.972,05 €. Quello che il paper trading mostrerà dal vivo è esattamente ciò che è stato testato. Questo periodo però cade dentro la calibrazione finale, quindi per una prova davvero "futura" lascia girare il paper trading da oggi.
+**Paper trading validato.** Il paper trading avviato al 2 gennaio 2024 e il backtest sullo stesso periodo coincidono al centesimo (verificato di nuovo con la v14): valore finale 16.773,66 €, commissioni 197,43 €, tasse 1.972,67 €. Quello che il paper trading mostrerà dal vivo è esattamente ciò che è stato testato. Questo periodo però cade dentro la calibrazione finale, quindi per una prova davvero "futura" lascia girare il paper trading da oggi.
 
 ### USA (`aegis.toml`)
 

@@ -21,11 +21,15 @@ pub struct Objective {
     pub bags: usize,
     /// Quota di titoli tenuti in ogni sotto-universo.
     pub bag_keep: f64,
+    /// Crash guard imposto a tutti i candidati: (calo del benchmark, esposizione). Calo 0 = spento.
+    /// None = regola standard (12%, 20%). Serve a misurare quanto i risultati dipendono da
+    /// questa scelta, fatta guardando anche i crolli del 2008 e del 2020.
+    pub crash: Option<(f64, f64)>,
 }
 
 impl Default for Objective {
     fn default() -> Self {
-        Objective { dd_limit: 0.40, dd_penalty: 2.0, consistency: 0.0, bags: 3, bag_keep: 0.7 }
+        Objective { dd_limit: 0.40, dd_penalty: 2.0, consistency: 0.0, bags: 3, bag_keep: 0.7, crash: None }
     }
 }
 
@@ -259,6 +263,16 @@ fn score_result(pn: &Panel, r: &BtResult, t0: usize, obj: &Objective) -> (f64, M
 pub fn search(pn: &Panel, st: &Settings, t0: usize, t1: usize, n: usize, seed: u64, obj: &Objective, verbose: bool, inject: bool) -> Vec<(f64, Params)> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut cands: Vec<Params> = (0..n).map(|_| sample(&mut rng)).collect();
+    if let Some((drop, expo)) = obj.crash {
+        for c in cands.iter_mut() {
+            c.crash_guard = drop > 0.0;
+            if drop > 0.0 {
+                c.crash_drop = drop;
+                c.crash_expo = expo;
+            }
+            c.sanitize();
+        }
+    }
     if inject {
         cands.push(st.params.clone());
         cands.extend(st.ensemble.iter().cloned());
