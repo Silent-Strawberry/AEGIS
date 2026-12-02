@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Finestra di AEGIS: stesso guscio di BotMercati.Desktop (WinForms + WebView2) sul server locale `aegis server`. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Aegis.Desktop</RootNamespace>
+    <AssemblyName>AEGIS.Desktop</AssemblyName>
+    <Product>AEGIS</Product>
+    <Description>AEGIS - bot quantitativo per azioni ed ETF</Description>
+    <Version>1.0.0</Version>
+    <ApplicationIcon>..\assets\aegis.ico</ApplicationIcon>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <SatelliteResourceLanguages>it</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>
+
+  <!-- Solo WinForms: il pacchetto referenzia anche il controllo WPF, che entra in conflitto con il profilo WinForms (MSB3277). -->
+  <Target Name="DropWebView2Wpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
+
+</Project>

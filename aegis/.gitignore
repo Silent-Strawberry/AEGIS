@@ -15,3 +15,8 @@ paper_*.json
 /aegis.exe
 
 *.log
+
+# interfaccia grafica compilata (dotnet publish in app/)
+app/
+desktop/bin/
+desktop/obj/
