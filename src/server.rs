@@ -271,8 +271,16 @@ fn bot_cycle(state: &Shared) {
 }
 
 fn bot_loop(state: Shared) {
+    let mut last_tickle = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(3));
+        // sessione del Client Portal Gateway di Interactive Brokers: va tenuta viva ogni pochi minuti
+        if last_tickle.elapsed() > Duration::from_secs(240) {
+            last_tickle = Instant::now();
+            if crate::markets().iter().any(|(_, m)| { let s = crate::live::load(Path::new(m)); s.attivo && s.broker == "ibkr" }) {
+                std::thread::spawn(crate::broker::ib_tickle);
+            }
+        }
         let due = {
             let mut st = state.lock().unwrap();
             let b = &mut st.bot;

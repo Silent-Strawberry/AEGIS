@@ -20,23 +20,29 @@ pub const BROKERS: &[BrokerInfo] = &[
     BrokerInfo { id: "alpaca_paper", name: "Alpaca paper (conto di prova)", real_money: false, currency: "USD" },
     BrokerInfo { id: "alpaca_live", name: "Alpaca reale", real_money: true, currency: "USD" },
     BrokerInfo { id: "bitvavo", name: "Bitvavo (crypto in euro)", real_money: true, currency: "EUR" },
+    BrokerInfo { id: "ibkr", name: "Interactive Brokers (Client Portal Gateway)", real_money: true, currency: "EUR" },
 ];
 
 pub fn info(id: &str) -> Option<&'static BrokerInfo> {
     BROKERS.iter().find(|b| b.id == id)
 }
 
-/// Broker ammessi per un mercato: Alpaca per le azioni USA, Bitvavo per le crypto; l'Europa non ha un
-/// broker con API pubbliche tra quelli supportati.
+/// Broker ammessi per un mercato: Alpaca per le azioni USA, Bitvavo per le crypto, Interactive Brokers
+/// per le azioni europee.
 pub fn brokers_for(cfg_file: &str) -> Vec<&'static str> {
     let f = cfg_file.to_lowercase();
     if f.contains("crypto") {
         vec!["bitvavo"]
     } else if f.contains("europa") {
-        vec![]
+        vec!["ibkr"]
     } else {
         vec!["alpaca_paper", "alpaca_live"]
     }
+}
+
+/// Il broker usa azioni intere (Interactive Brokers sulle azioni europee) invece di importi frazionari.
+pub fn whole_shares(broker: &str) -> bool {
+    broker == "ibkr"
 }
 
 // ---------------------------------------------------------------- chiavi cifrate (DPAPI)
@@ -111,8 +117,9 @@ pub fn delete_keys(broker: &str) -> Result<(), String> {
     save_all(&all)
 }
 
+/// Interactive Brokers non usa chiavi: l'accesso si fa nel Client Portal Gateway.
 pub fn has_keys(broker: &str) -> bool {
-    load_all().get(broker).is_some()
+    broker == "ibkr" || load_all().get(broker).is_some()
 }
 
 fn keys(broker: &str) -> Result<(String, String), String> {
@@ -221,6 +228,237 @@ pub fn bitvavo_prices() -> Result<std::collections::HashMap<String, f64>, String
         .collect())
 }
 
+// ---------------------------------------------------------------- Interactive Brokers (Client Portal Gateway)
+
+const IB: &str = "https://localhost:5000/v1/api";
+
+/// Accetta il certificato autofirmato del Gateway SOLO se il server e' questo PC (localhost/127.0.0.1).
+#[derive(Debug)]
+struct LocalGatewayCert(Vec<rustls::SignatureScheme>);
+
+impl rustls::client::danger::ServerCertVerifier for LocalGatewayCert {
+    fn verify_server_cert(
+        &self,
+        _end: &rustls::pki_types::CertificateDer<'_>,
+        _inter: &[rustls::pki_types::CertificateDer<'_>],
+        name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let local = match name {
+            rustls::pki_types::ServerName::DnsName(d) => d.as_ref() == "localhost",
+            rustls::pki_types::ServerName::IpAddress(ip) => std::net::IpAddr::from(*ip).is_loopback(),
+            _ => false,
+        };
+        if local {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("certificato accettato solo per il Gateway locale".into()))
+        }
+    }
+    fn verify_tls12_signature(&self, _m: &[u8], _c: &rustls::pki_types::CertificateDer<'_>, _d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(&self, _m: &[u8], _c: &rustls::pki_types::CertificateDer<'_>, _d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.clone()
+    }
+}
+
+fn ib_agent() -> &'static ureq::Agent {
+    static A: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    A.get_or_init(|| {
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let schemes = provider.signature_verification_algorithms.supported_schemes();
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocolli TLS")
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(LocalGatewayCert(schemes)))
+            .with_no_client_auth();
+        ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).tls_config(std::sync::Arc::new(cfg)).build()
+    })
+}
+
+fn ib(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    let req = ib_agent().request(method, &format!("{IB}{path}")).set("User-Agent", "AEGIS").set("Accept", "application/json");
+    let resp = match body {
+        Some(b) => req.send_json(b.clone()),
+        None => req.call(),
+    }
+    .map_err(|e| match e {
+        ureq::Error::Transport(_) => "Client Portal Gateway non raggiungibile su https://localhost:5000: avvialo ed esegui l'accesso".to_string(),
+        ureq::Error::Status(401, _) => "Gateway non autenticato: apri https://localhost:5000 ed esegui l'accesso a Interactive Brokers".to_string(),
+        other => api_error(other),
+    })?;
+    let txt = resp.into_string().unwrap_or_default();
+    Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) })
+}
+
+/// Mantiene viva la sessione del Gateway (va chiamata ogni pochi minuti).
+pub fn ib_tickle() {
+    let _ = ib("POST", "/tickle", Some(&json!({})));
+}
+
+fn ib_account_id() -> Result<String, String> {
+    let st = ib("GET", "/iserver/auth/status", None)?;
+    if st["authenticated"].as_bool() == Some(false) {
+        return Err("Gateway non autenticato: apri https://localhost:5000 ed esegui l'accesso a Interactive Brokers".into());
+    }
+    let _ = ib("GET", "/iserver/accounts", None); // richiesto da IBKR prima degli ordini
+    let a = ib("GET", "/portfolio/accounts", None)?;
+    a.as_array()
+        .and_then(|x| x.first())
+        .and_then(|x| x["accountId"].as_str().or(x["id"].as_str()))
+        .map(String::from)
+        .ok_or_else(|| "nessun conto trovato nel Gateway".into())
+}
+
+/// Borsa IBKR e valuta per il suffisso Yahoo del simbolo.
+pub fn ib_exchange(sym: &str) -> (String, &'static str, &'static str) {
+    let (base, suf) = sym.rsplit_once('.').map(|(b, s)| (b.to_string(), s)).unwrap_or((sym.to_string(), ""));
+    let (ex, cur) = match suf {
+        "MI" => ("BVME", "EUR"),
+        "DE" => ("IBIS", "EUR"),
+        "F" => ("FWB", "EUR"),
+        "PA" => ("SBF", "EUR"),
+        "AS" => ("AEB", "EUR"),
+        "MC" => ("BM", "EUR"),
+        "BR" => ("ENEXT.BE", "EUR"),
+        "LS" => ("BVL", "EUR"),
+        "HE" => ("HEX", "EUR"),
+        "VI" => ("VSE", "EUR"),
+        "IR" => ("ISED", "EUR"),
+        "SW" => ("EBS", "CHF"),
+        "L" => ("LSE", "GBP"),
+        _ => return (sym.to_string(), "SMART", "USD"),
+    };
+    (base, ex, cur)
+}
+
+/// Suffisso Yahoo per una borsa IBKR (inverso di `ib_exchange`).
+pub fn yahoo_suffix(exchange: &str) -> Option<&'static str> {
+    Some(match exchange {
+        "BVME" => "MI",
+        "IBIS" | "IBIS2" => "DE",
+        "FWB" | "FWB2" => "F",
+        "SBF" => "PA",
+        "AEB" => "AS",
+        "BM" => "MC",
+        "ENEXT.BE" => "BR",
+        "BVL" => "LS",
+        "HEX" => "HE",
+        "VSE" => "VI",
+        "ISED" => "IR",
+        "EBS" => "SW",
+        "LSE" => "L",
+        _ => return None,
+    })
+}
+
+fn conid_cache_path() -> PathBuf {
+    PathBuf::from("ibkr_conid.json")
+}
+
+/// Identificativo IBKR del contratto (conid) di un titolo, cercato una volta e poi ricordato.
+fn ib_conid(sym: &str) -> Result<i64, String> {
+    let mut cache: Value = std::fs::read_to_string(conid_cache_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    if let Some(c) = cache[sym].as_i64() {
+        return Ok(c);
+    }
+    let (base, ex, _) = ib_exchange(sym);
+    let r = ib("GET", &format!("/iserver/secdef/search?symbol={}&secType=STK", base.replace(' ', "%20")), None)?;
+    let num = |v: &Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
+    let list = r.as_array().cloned().unwrap_or_default();
+    let pick = list
+        .iter()
+        .find(|x| x["description"].as_str() == Some(ex))
+        .or_else(|| list.iter().find(|x| x["sections"].as_array().into_iter().flatten().any(|s| s["secType"] == "STK" && s["exchange"].as_str().unwrap_or("").split(';').any(|e| e == ex))))
+        .or_else(|| if ex == "SMART" { list.first() } else { None })
+        .ok_or_else(|| format!("{sym}: contratto non trovato su {ex} presso Interactive Brokers"))?;
+    let c = num(&pick["conid"]).ok_or("conid non valido")?;
+    cache[sym] = json!(c);
+    let _ = std::fs::write(conid_cache_path(), serde_json::to_string_pretty(&cache).unwrap());
+    Ok(c)
+}
+
+fn ib_fx_to_eur(cur: &str) -> f64 {
+    if cur == "EUR" || cur.is_empty() {
+        return 1.0;
+    }
+    crate::bot::quote(&format!("EUR{cur}=X")).and_then(|q| q["prezzo"].as_f64()).filter(|r| *r > 0.0).map(|r| 1.0 / r).unwrap_or(f64::NAN)
+}
+
+fn ib_account() -> Result<Account, String> {
+    let id = ib_account_id()?;
+    let f = |v: &Value| v["amount"].as_f64().or(v.as_f64()).unwrap_or(0.0);
+    let sum = ib("GET", &format!("/portfolio/{id}/summary"), None)?;
+    let pos = ib("GET", &format!("/portfolio/{id}/positions/0"), None)?;
+    let cache: Value = std::fs::read_to_string(conid_cache_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    let by_conid = |c: i64| cache.as_object().and_then(|o| o.iter().find(|(_, v)| v.as_i64() == Some(c)).map(|(k, _)| k.clone()));
+    let mut holdings = Vec::new();
+    for p in pos.as_array().into_iter().flatten() {
+        let qty = p["position"].as_f64().unwrap_or(0.0);
+        if qty == 0.0 {
+            continue;
+        }
+        let conid = p["conid"].as_i64().unwrap_or(0);
+        let ticker = p["ticker"].as_str().or(p["contractDesc"].as_str()).unwrap_or("").to_string();
+        let sym = by_conid(conid).or_else(|| p["listingExchange"].as_str().and_then(yahoo_suffix).map(|s| format!("{ticker}.{s}"))).unwrap_or(ticker);
+        let fx = ib_fx_to_eur(p["currency"].as_str().unwrap_or("EUR"));
+        let price = p["mktPrice"].as_f64().unwrap_or(0.0) * fx;
+        holdings.push(Holding { symbol: sym, qty, price, value: qty * price });
+    }
+    Ok(Account {
+        equity: f(&sum["netliquidation"]),
+        cash: f(&sum["totalcashvalue"]),
+        currency: sum["netliquidation"]["currency"].as_str().unwrap_or("EUR").to_string(),
+        holdings,
+        market_open: None,
+        status: if id.starts_with("DU") { format!("conto PAPER {id} (nessun soldo vero)") } else { format!("conto REALE {id}") },
+    })
+}
+
+fn ib_place(sym: &str, buy: bool, qty: f64) -> Result<Value, String> {
+    let q = qty.floor();
+    if q < 1.0 {
+        return Err("importo troppo piccolo per comprare o vendere un'azione intera".into());
+    }
+    let id = ib_account_id()?;
+    let conid = ib_conid(sym)?;
+    let order = json!({ "orders": [{ "conid": conid, "orderType": "MKT", "side": if buy { "BUY" } else { "SELL" }, "quantity": q, "tif": "DAY", "cOID": format!("aegis-{}-{}", sym, chrono::Utc::now().timestamp_millis()) }] });
+    let mut r = ib("POST", &format!("/iserver/account/{id}/orders"), Some(&order))?;
+    // IBKR puo' chiedere di confermare avvisi precauzionali: l'utente ha gia' approvato l'ordine in AEGIS
+    let mut notes = Vec::new();
+    for _ in 0..5 {
+        let first = r.as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
+        let Some(reply_id) = first["id"].as_str().filter(|_| first.get("order_id").is_none()) else { break };
+        notes.extend(first["message"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)));
+        r = ib("POST", &format!("/iserver/reply/{reply_id}"), Some(&json!({ "confirmed": true })))?;
+    }
+    let first = r.as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
+    if let Some(e) = r["error"].as_str().or(first["error"].as_str()) {
+        return Err(format!("Interactive Brokers: {e}"));
+    }
+    Ok(json!({ "status": first["order_status"].as_str().unwrap_or("inviato"), "id": first["order_id"], "avvisi": notes }))
+}
+
+fn ib_cancel_all() -> Result<(), String> {
+    let id = ib_account_id()?;
+    let o = ib("GET", "/iserver/account/orders?force=true", None)?;
+    for x in o["orders"].as_array().into_iter().flatten() {
+        let st = x["status"].as_str().unwrap_or("");
+        if ["PreSubmitted", "Submitted", "PendingSubmit", "Inactive"].contains(&st) {
+            if let Some(oid) = x["orderId"].as_i64().map(|v| v.to_string()).or(x["orderId"].as_str().map(String::from)) {
+                let _ = ib("DELETE", &format!("/iserver/account/{id}/order/{oid}"), None);
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- conto e ordini
 
 #[derive(Clone, Debug)]
@@ -284,6 +522,7 @@ pub fn account(broker: &str) -> Result<Account, String> {
             let equity = cash + holdings.iter().map(|h| h.value).sum::<f64>();
             Ok(Account { equity, cash, currency: "EUR".into(), holdings, market_open: Some(true), status: "attivo".into() })
         }
+        "ibkr" => ib_account(),
         _ => Err("broker sconosciuto".into()),
     }
 }
@@ -310,6 +549,7 @@ pub fn place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64) -> Resul
             }
             bitvavo("POST", "/order", Some(&o))
         }
+        "ibkr" => ib_place(sym, buy, qty),
         _ => Err("broker sconosciuto".into()),
     }
 }
@@ -319,6 +559,7 @@ pub fn cancel_all(broker: &str) -> Result<(), String> {
     match broker {
         "alpaca_paper" | "alpaca_live" => alpaca(broker, "DELETE", "/v2/orders", None).map(|_| ()),
         "bitvavo" => bitvavo("DELETE", "/orders", None).map(|_| ()),
+        "ibkr" => ib_cancel_all(),
         _ => Err("broker sconosciuto".into()),
     }
 }
@@ -342,6 +583,13 @@ mod tests {
         assert_eq!(to_broker("bitvavo", "BTC-USD"), "BTC-EUR");
         assert_eq!(from_broker("bitvavo", "ETH-EUR"), "ETH-USD");
         assert_eq!(brokers_for("aegis_crypto.toml"), vec!["bitvavo"]);
-        assert!(brokers_for("aegis_europa.toml").is_empty());
+        assert_eq!(brokers_for("aegis_europa.toml"), vec!["ibkr"]);
+        assert_eq!(ib_exchange("ENI.MI"), ("ENI".to_string(), "BVME", "EUR"));
+        assert_eq!(ib_exchange("NESN.SW"), ("NESN".to_string(), "EBS", "CHF"));
+        assert_eq!(ib_exchange("AAPL").1, "SMART");
+        for s in ["ENI.MI", "SAP.DE", "MC.PA", "ASML.AS", "IBE.MC", "NESN.SW"] {
+            let (b, ex, _) = ib_exchange(s);
+            assert_eq!(format!("{b}.{}", yahoo_suffix(ex).unwrap()), s);
+        }
     }
 }

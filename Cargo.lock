@@ -18,6 +18,7 @@ dependencies = [
  "hmac",
  "rand",
  "rayon",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
