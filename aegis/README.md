@@ -13,6 +13,7 @@ AEGIS è un bot quantitativo per azioni ed ETF scritto in **Rust**. Nasce dalla 
 
 **Con l'interfaccia grafica (consigliato).** Il collegamento **AEGIS** sul desktop apre `app\AEGIS.Desktop.exe`: una finestra con la stessa grafica di BotMercati (tema scuro, barra laterale, schede, grafici) che avvia da sola il motore di AEGIS e lo chiude quando la chiudi.
 - **Controllo bot** (come la dashboard di aegis-trader): **Avvia bot / Metti in pausa / Aggiorna ora / Kill-Switch**, stato e prossimo ciclo, indicatori (valore con prezzi live, guadagno totale, guadagno di oggi, liquidità, calo massimo, indice), curva del capitale, posizioni con prezzi in diretta e **registro eventi** (acquisti, vendite, nuovi studi, errori). Il bot lavora **solo in simulazione**: non si collega a broker o exchange.
+- **Conto reale**: collega il conto vero (**Alpaca** per le azioni USA, con conto di prova e conto reale, come aegis-trader; **Bitvavo** per le crypto in euro, come BotMercati). Il conto copia il portafoglio del bot che impara: AEGIS **propone** gli ordini e partono **solo quelli che approvi tu** (vedi sotto).
 - **Simulazione che impara**: il bot parte da una data del passato senza conoscere il futuro, ogni periodo ristudia il mercato usando solo i dati già visti, investe con quello che ha imparato e poi studia i propri errori (vedi sotto).
 - **Paper trading** con parametri fissi, **Segnali** per il tuo capitale, **Analizza un titolo**, **Backtest e verifiche** (backtest con grafico, Monte Carlo, qualità del modello, test automatici) e **Strumenti** (aggiornamento dati, calibrazione, guida).
 - In alto: cambio mercato **USA / CRYPTO / EUROPA**, data degli ultimi dati, regime di mercato e **Aggiorna dati**; l'icona ₿ nella barra laterale porta direttamente al bot sulle crypto; il pannello **Attività** elenca i comandi in corso.
@@ -20,6 +21,18 @@ AEGIS è un bot quantitativo per azioni ed ETF scritto in **Rust**. Nasce dalla 
 I comandi lunghi girano in background come processi separati: puoi cambiare vista mentre finiscono e fermarli con **Interrompi**. Il motore ascolta solo su `127.0.0.1` (porta 8791), quindi non è raggiungibile da altri computer. Senza il Runtime WebView2 (già presente in Windows 10/11 aggiornati) l'interfaccia si apre nel browser predefinito. In alternativa: `aegis server --apri`.
 
 Per ricompilare la finestra serve il .NET 8 SDK: `dotnet publish desktop -c Release -o app`.
+
+### Conto reale (Alpaca e Bitvavo)
+
+1. **Chiavi API.** Le crei nel sito del broker (permessi di lettura e trading, **mai di prelievo**) e le incolli nella vista Conto reale. Restano solo su questo PC, in `%LOCALAPPDATA%\AEGIS\chiavi.bin`, cifrate con la protezione dati di Windows (DPAPI) legata al tuo utente; non finiscono mai nel repo né nei file di AEGIS.
+2. **Conto e budget.** USA → Alpaca (prima il **conto di prova**, poi quello reale); Crypto → Bitvavo. Il budget massimo limita il capitale che il bot può usare; i titoli del conto che non fanno parte dell'universo di AEGIS **non vengono mai toccati**.
+3. **Modalità reale.** Va attivata a mano; per i conti con soldi veri devi scrivere **ATTIVA**. Cambiando conto si disattiva da sola.
+4. **Ordini da approvare.** Dopo ogni ciclo del bot (o con *Calcola gli ordini*) AEGIS confronta il conto vero con il portafoglio obiettivo del bot che impara e propone gli ordini: prima le vendite, poi gli acquisti, ignorando le differenze sotto l'1% del capitale. Selezioni quelli che vuoi e confermi: solo allora partono, a mercato (acquisti per importo, anche frazionari; vendite per quantità). Esiti e dettagli restano nello storico e nel registro eventi.
+5. **Kill-Switch.** Disattiva la modalità reale, annulla tutti gli ordini aperti presso il broker e cancella le proposte; il kill-switch del bot fa lo stesso su tutti i conti attivi.
+
+**Sicurezza.** Il motore ascolta solo su 127.0.0.1 e accetta comandi solo con il codice segreto della sessione scritto nella pagina di AEGIS: una pagina web di un altro sito aperta nel browser non può inviare ordini. Le richieste con un host diverso da 127.0.0.1/localhost sono rifiutate.
+
+**Cosa è stato verificato e cosa no.** Sono verificati con test automatici: il calcolo degli ordini (universo, budget, uscite totali, ordine vendite/acquisti, prezzi mancanti), la firma HMAC-SHA256 di Bitvavo (vettore di prova standard), la conversione dei simboli, i blocchi (ATTIVA, modalità disattivata, codice di sessione, host). **Non è stato possibile provare ordini veri**: il primo collaudo va fatto da te sul **conto paper di Alpaca**, che non usa soldi veri. Per le azioni europee nessun broker supportato ha API pubbliche: usa la vista Segnali e inserisci gli ordini nel tuo broker.
 
 ### Il bot che impara (simulazione)
 
@@ -513,6 +526,8 @@ Se usi `--offline` senza aver mai scaricato i cambi necessari, AEGIS si ferma co
 | `stress.rs` | Mercati sintetici e verifiche |
 | `metrics.rs` | CAGR, Sharpe, Sortino, drawdown, Calmar, statistiche delle operazioni |
 | `learn.rs` | Simulazione che impara: studi successivi solo sul passato, parametri che cambiano nel tempo, studio degli errori |
+| `broker.rs` | Connettori Alpaca e Bitvavo, chiavi API cifrate con DPAPI |
+| `live.rs` | Conto reale: ordini proposti, approvazione, budget, kill-switch |
 | `bot.rs` | Bot in esecuzione continua (in simulazione): cicli, registro eventi, prezzi live |
 | `server.rs` | Comando `server`: interfaccia grafica locale (pagina incorporata da `gui/`), API JSON e comandi in background |
 

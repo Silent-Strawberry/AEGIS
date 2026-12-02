@@ -27,9 +27,9 @@ export async function mount(root, { signal } = {}) {
   const killBtn = btn('Kill-Switch', onKill, 'btn-danger');
   const control = h('section', { class: 'card control-bar' },
     h('div', { class: 'control-row' },
-      h('span', { class: 'pill pill-paper', text: 'SIMULAZIONE' }), statusPill, nextPill, marketsPill,
+      h('span', { class: 'pill pill-paper', text: 'SIMULAZIONE' }), statusPill, nextPill, marketsPill, h('a', { class: 'pill', attrs: { href: '#/reale' }, text: 'Conto reale →' }),
       h('div', { class: 'control-actions' }, startBtn, pauseBtn, cycleBtn, killBtn)),
-    h('div', { class: 'hint', text: "Il bot non si collega a broker o exchange: investe soldi finti. Ad ogni ciclo aggiorna i dati, fa avanzare la simulazione che impara (ristudia il mercato quando un periodo finisce) e registra le operazioni qui sotto." }));
+    h('div', { class: 'hint', text: "Ad ogni ciclo il bot aggiorna i dati, fa avanzare la simulazione che impara (ristudia il mercato quando un periodo finisce) e registra le operazioni qui sotto. Se hai attivato il Conto reale, prepara anche gli ordini per il conto vero: partono solo quando li approvi tu." }));
 
   // ---- indicatori ----
   const k = { val: kpi('Valore (prezzi live)'), tot: kpi('Guadagno totale'), today: kpi('Oggi'), cash: kpi('Liquidità'), dd: kpi('Calo massimo'), idx: kpi('Indice') };

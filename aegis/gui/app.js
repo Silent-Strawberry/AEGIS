@@ -7,7 +7,7 @@ import { date, num } from './format.js';
 
 const $ = id => document.getElementById(id);
 const NAV = [
-  ['controllo', 'Controllo bot', 'gauge'], ['simulazione', 'Simulazione che impara', 'flask'], ['pannello', 'Paper trading', 'book'],
+  ['controllo', 'Controllo bot', 'gauge'], ['simulazione', 'Simulazione che impara', 'flask'], ['reale', 'Conto reale', 'wallet'], ['pannello', 'Paper trading', 'book'],
   ['segnali', 'Segnali', 'compass'], ['analizza', 'Analizza un titolo', 'line-chart'], ['laboratorio', 'Backtest e verifiche', 'terminal'],
   ['strumenti', 'Strumenti', 'settings'],
 ];

@@ -7,7 +7,7 @@ export class ApiError extends Error {
 }
 
 export async function request(method, path, body, { timeoutMs = 180000, quiet = false, signal } = {}) {
-  const headers = { Accept: 'application/json' };
+  const headers = { Accept: 'application/json', 'X-AEGIS-Token': document.querySelector('meta[name="aegis-token"]')?.getAttribute('content') ?? '' };
   let payload;
   if (body !== undefined && method !== 'GET') { payload = JSON.stringify(body); headers['Content-Type'] = 'application/json'; }
   const timeout = AbortSignal.timeout(timeoutMs);
