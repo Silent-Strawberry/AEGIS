@@ -259,15 +259,18 @@ Solo l'ensemble di 5 migliora entrambi, con meno variabilità tra semi: il peggi
 
 ### Aggiornamento del 02/12/2026: dati nuovi, azioni intere reali, simulazione che impara
 
-Con i dati scaricati il 02/12/2026 (fattori di rettifica per seduta, quindi azioni intere calcolate sul prezzo davvero quotato) il walk-forward europeo con **10.000 €** fa **+8,9% l'anno** contro +8,3% lordo dell'indice. Con **100.000 €** fa **+10,4%**. La differenza è un costo reale dei conti piccoli: azioni intere di titoli cari (Hermès supera i 2.000 € ad azione) e commissioni minime impediscono di dare a ogni titolo il peso giusto. Con un conto piccolo conviene un broker con commissione fissa bassa o con azioni frazionate.
+Con i dati scaricati il 02/12/2026 (fattori di rettifica per seduta, quindi azioni intere calcolate sul prezzo davvero quotato) il walk-forward europeo con **10.000 €** fa **+8,9% / +9,5% / +10,1%** (3 semi, media 9,5%) contro +8,3% lordo e **+7,2% netto** dell'indice; senza i 6 titoli migliori 8,2% / 9,6% / 8,2%. Con **100.000 €** il seme 1 sale da 8,9% a **+10,4%**. La differenza è un costo reale dei conti piccoli: azioni intere di titoli cari (Hermès supera i 2.000 € ad azione) e commissioni minime impediscono di dare a ogni titolo il peso giusto. Con un conto piccolo conviene un broker con commissione fissa bassa o con azioni frazionate.
 
 **Simulazione che impara** (dati al 02/12/2026, 2000 prove, studio ogni 24 mesi, 10.000 €):
 
 | Mercato | Bot che impara | Indice (lordo) | Calo massimo bot / indice |
 |---|---|---|---|
-| Europa (dal 06/2013) | +8,5% l'anno | +8,3% | -31% / -36% |
+| Europa (dal 06/2013, 3 semi) | **+8,5% / +11,4% / +11,0%** (media 10,3%) | +8,3% (+7,2% netto) | -31% / -36% |
+| Europa senza i 6 titoli migliori (3 semi) | +12,8% / +12,1% / +11,8% | +6,9% (periodo più breve) | -26% / -36% |
 | USA (dal 01/2009, universo con survivorship) | +19,3% l'anno | +13,8% (SPY) | -25% / -34% |
 | Crypto (dal 11/2019, studio ogni 12 mesi) | +21,8% l'anno | +35,4% (Bitcoin; +29,0% netto tasse 33%) | -46% / -74% |
+
+**Ogni quanti mesi ristudiare** (Europa, media di 3 semi; tra parentesi il controllo senza i 6 titoli migliori): ogni 6 mesi 9,2% (8,1%), ogni 12 mesi 9,8% (9,8%) ma molto variabile da un seme all'altro (6,6–13,7%), **ogni 24 mesi 10,3% (12,2%)**. Ristudiare troppo spesso insegue il rumore: con pochi dati nuovi i parametri cambiano molto da uno studio all'altro (per esempio da 12 a 4 titoli e ritorno) e il bot paga commissioni e tasse per cambiare idea. Per questo il valore predefinito è 24 mesi; per le crypto, con uno storico breve, 12 mesi.
 
 ### Crypto (`aegis_crypto.toml`)
 
