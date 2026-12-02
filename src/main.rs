@@ -26,7 +26,7 @@ use std::time::Instant;
 const HELP: &str = r#"
 AEGIS - bot quantitativo per azioni ed ETF (Rust)
 
-USO: aegis <comando> [opzioni]      (senza comandi: modalita' interattiva)
+USO: aegis <comando> [opzioni]      (senza comandi: menu interattivo)
 
 COMANDI
   aggiorna                 Scarica/aggiorna i dati storici (Yahoo Finance)
@@ -179,13 +179,15 @@ fn print_metrics_table(rows: &[(&str, &metrics::Metrics)]) -> String {
 }
 
 /// CAGR di un buy & hold liquidato alla fine con tassazione della plusvalenza.
-fn after_tax_cagr(eq: &[f64], days: &[i64], st: &Settings) -> f64 {
+/// `basis` = costo fiscale finale (capitale + dividendi netti reinvestiti); None = capitale.
+fn after_tax_cagr(eq: &[f64], days: &[i64], st: &Settings, basis: Option<f64>) -> f64 {
     if eq.len() < 2 || days.len() < 2 {
         return f64::NAN;
     }
     let c = st.capital;
     let v = *eq.last().unwrap();
-    let net = if st.tax.enabled { v - st.tax.rate * (v - c).max(0.0) } else { v };
+    let b = basis.filter(|x| x.is_finite()).unwrap_or(c);
+    let net = if st.tax.enabled { v - st.tax.rate * (v - b).max(0.0) } else { v };
     let years = (days[days.len() - 1] - days[0]) as f64 / 365.25;
     (net / c).powf(1.0 / years.max(1e-3)) - 1.0
 }
@@ -231,7 +233,7 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args) -> Result<(), String
     println!("\nCapitale finale: {:.2} (benchmark {:.2}, al lordo delle tasse finali)", r.equity.last().unwrap(), r.bench.last().unwrap_or(&0.0));
     println!(
         "CAGR benchmark se venduto alla fine e tassato: {}  (AEGIS e' gia' netto di tasse e costi)",
-        pct(after_tax_cagr(&r.bench, &pn.days[t0..t0 + r.bench.len()], &st2))
+        pct(after_tax_cagr(&r.bench, &pn.days[t0..t0 + r.bench.len()], &st2, r.bench_basis.last().copied()))
     );
     println!(
         "Operazioni chiuse {} | vincenti {} | profit factor {:.2} | guadagno medio {} | perdita media {} | durata media {:.0} sedute",
@@ -442,7 +444,7 @@ fn cmd_calibra(pn: &panel::Panel, st: &mut Settings, a: &Args, cfg: &Path) -> Re
         rep,
         "AEGIS e' gia' al netto di commissioni e tasse; il benchmark buy & hold e' al lordo. CAGR del benchmark venduto alla fine e tassato al {:.0}%: {}\n",
         st.tax.rate * 100.0,
-        pct(after_tax_cagr(&wf.oos_bench, &wf.oos_days, st))
+        pct(after_tax_cagr(&wf.oos_bench, &wf.oos_days, st, wf.oos_bench_basis))
     );
     let _ = writeln!(rep, "| Test | AEGIS | Benchmark | Default | Max DD | Titoli | Ribil. | Stop ATR | Target vol |\n|---|---|---|---|---|---|---|---|---|");
     for fo in &wf.folds {
@@ -650,11 +652,59 @@ fn split_line(line: &str) -> Vec<String> {
     out
 }
 
-/// Modalita' interattiva (avvio senza argomenti, es. doppio clic sull'eseguibile):
-/// la finestra resta aperta e ogni comando viene eseguito come processo separato,
-/// cosi' un errore non chiude la console.
-fn interactive() {
+/// Mercati disponibili: i file aegis*.toml nella cartella (aegis.toml = USA per primo).
+fn markets() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = std::fs::read_dir(".")
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.to_lowercase().starts_with("aegis") && n.to_lowercase().ends_with(".toml"))
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f: String| {
+            let stem = f.trim_end_matches(".toml").trim_start_matches("aegis").trim_start_matches(['_', '-']);
+            let name = match stem.to_lowercase().as_str() {
+                "" => "USA".to_string(),
+                "europa" => "Europa".to_string(),
+                s => {
+                    let mut c = s.chars();
+                    c.next().map(|x| x.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+                }
+            };
+            (name, f)
+        })
+        .collect();
+    v.sort_by_key(|x| (x.1 != "aegis.toml", x.1.clone()));
+    if v.is_empty() {
+        v.push(("USA".into(), "aegis.toml".into()));
+    }
+    v
+}
+
+fn ask(prompt: &str) -> Option<String> {
     use std::io::{BufRead, Write};
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim().to_string()),
+    }
+}
+
+fn clear_screen() {
+    if cfg!(windows) {
+        let _ = std::process::Command::new("cmd").args(["/c", "cls"]).status();
+    } else {
+        print!("\x1b[2J\x1b[H");
+    }
+}
+
+/// Menu interattivo (avvio senza argomenti, es. doppio clic o collegamento sul desktop).
+/// Ogni comando gira come processo separato, cosi' un errore non chiude la finestra.
+fn interactive() {
     // se avviato da un'altra cartella, lavora in quella dell'eseguibile (dove stanno config e dati)
     if !Path::new("aegis.toml").exists() {
         if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
@@ -670,58 +720,138 @@ fn interactive() {
             return;
         }
     };
-    let mut config: Option<String> = None;
-    println!("{HELP}");
-    println!("MODALITA' INTERATTIVA - scrivi un comando senza 'aegis' davanti, per esempio:");
-    println!("  paper stato            segnali            analizza AAPL");
-    println!("  config aegis_europa.toml   usa la configurazione europea per i comandi seguenti");
-    println!("  config                 torna alla configurazione predefinita (aegis.toml)");
-    println!("  esci                   chiude AEGIS
-");
-    let stdin = std::io::stdin();
+    if cfg!(windows) {
+        let _ = std::process::Command::new("cmd").args(["/c", "title AEGIS"]).status();
+    }
+    let mkts = markets();
+    let mut m = 0usize;
     loop {
-        let label = config.as_deref().unwrap_or("aegis.toml");
-        print!("AEGIS [{label}]> ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        clear_screen();
+        let (mname, mfile) = mkts[m].clone();
+        println!();
+        println!("   +------------------------------------------------------------+");
+        println!("   |   AEGIS  -  bot quantitativo per azioni ed ETF             |");
+        println!("   +------------------------------------------------------------+");
+        println!("     Mercato attivo: {mname}   ({mfile})");
+        println!();
+        println!("     OGNI GIORNO");
+        println!("       1   Segnali: portafoglio consigliato per la prossima seduta");
+        println!("       2   Paper trading: posizioni, guadagni e ordini di domani");
+        println!("       3   Analizza un titolo (probabilita', rischio, statistiche)");
+        println!();
+        println!("     STUDIO E SIMULAZIONI");
+        println!("       4   Backtest: simulazione storica con costi e tasse");
+        println!("       5   Monte Carlo: possibili risultati futuri");
+        println!("       6   Qualita' del modello probabilistico");
+        println!("       7   Verifica automatica (test su mercati sintetici)");
+        println!();
+        println!("     GESTIONE");
+        println!("       8   Aggiorna i dati di mercato");
+        println!("       9   Avvia un nuovo paper trading");
+        println!("      10   Calibra i parametri (lungo, puo' richiedere ore)");
+        println!();
+        if mkts.len() > 1 {
+            println!("       M   Cambia mercato ({})", mkts.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" / "));
         }
-        let mut words = split_line(&line);
-        if words.first().is_some_and(|w| w.eq_ignore_ascii_case("aegis") || w.eq_ignore_ascii_case("aegis.exe")) {
-            words.remove(0);
-        }
-        let Some(first) = words.first().map(|w| w.to_lowercase()) else { continue };
-        match first.as_str() {
-            "esci" | "exit" | "quit" | "q" => break,
-            "config" => {
-                match words.get(1) {
-                    Some(f) if Path::new(f).exists() => config = Some(f.clone()),
-                    Some(f) => println!("File '{f}' non trovato nella cartella {}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()),
-                    None => config = None,
+        println!("       C   Comando libero (es. backtest --da 2015-01-01)");
+        println!("       G   Guida completa dei comandi");
+        println!("       0   Esci");
+        println!();
+        let Some(choice) = ask("   Scelta: ") else { break };
+        let mut words: Vec<String> = match choice.to_lowercase().as_str() {
+            "1" => {
+                let Some(c) = ask("   Capitale (Invio = quello della configurazione): ") else { break };
+                let mut w = vec!["segnali".to_string()];
+                if !c.is_empty() {
+                    w.extend(["--capitale".to_string(), c]);
+                }
+                w
+            }
+            "2" => vec!["paper".into(), "stato".into()],
+            "3" => {
+                let Some(sym) = ask("   Titolo (es. AAPL, ENI.MI): ") else { break };
+                if sym.is_empty() {
+                    continue;
+                }
+                vec!["analizza".into(), sym]
+            }
+            "4" => {
+                let Some(da) = ask("   Dal giorno AAAA-MM-GG (Invio = inizio predefinito): ") else { break };
+                let mut w = vec!["backtest".to_string()];
+                if !da.is_empty() {
+                    w.extend(["--da".to_string(), da]);
+                }
+                w
+            }
+            "5" => {
+                let Some(y) = ask("   Anni da simulare (Invio = 1): ") else { break };
+                let mut w = vec!["montecarlo".to_string()];
+                if !y.is_empty() {
+                    w.extend(["--anni".to_string(), y]);
+                }
+                w
+            }
+            "6" => vec!["modello".into()],
+            "7" => vec!["verifica".into()],
+            "8" => vec!["aggiorna".into()],
+            "9" => {
+                let Some(c) = ask("   Capitale iniziale (Invio = quello della configurazione): ") else { break };
+                let Some(ok) = ask("   Il paper trading attuale di questo mercato verra' sostituito. Confermi? (s/n): ") else { break };
+                if !ok.eq_ignore_ascii_case("s") {
+                    continue;
+                }
+                let mut w = vec!["paper".to_string(), "avvia".to_string()];
+                if !c.is_empty() {
+                    w.extend(["--capitale".to_string(), c]);
+                }
+                w
+            }
+            "10" => {
+                let Some(ok) = ask("   La calibrazione e' lunga e riscrive i parametri del file di configurazione. Confermi? (s/n): ") else { break };
+                if !ok.eq_ignore_ascii_case("s") {
+                    continue;
+                }
+                vec!["calibra".into()]
+            }
+            "m" if mkts.len() > 1 => {
+                m = (m + 1) % mkts.len();
+                continue;
+            }
+            "c" => {
+                let Some(l) = ask("   aegis> ") else { break };
+                let mut w = split_line(&l);
+                if w.first().is_some_and(|x| x.eq_ignore_ascii_case("aegis") || x.eq_ignore_ascii_case("aegis.exe")) {
+                    w.remove(0);
+                }
+                if w.is_empty() {
+                    continue;
+                }
+                w
+            }
+            "g" => {
+                clear_screen();
+                println!("{HELP}");
+                if ask("   Premi Invio per tornare al menu...").is_none() {
+                    break;
                 }
                 continue;
             }
-            "" | "aiuto" | "help" | "-h" => {
-                println!("{HELP}");
-                continue;
-            }
-            _ => {}
+            "0" | "q" | "esci" | "exit" => break,
+            _ => continue,
+        };
+        if !words.iter().any(|w| w == "--config") && mfile != "aegis.toml" {
+            words.extend(["--config".to_string(), mfile.clone()]);
         }
-        if let Some(c) = &config {
-            if !words.iter().any(|w| w == "--config") {
-                words.push("--config".into());
-                words.push(c.clone());
-            }
-        }
+        clear_screen();
+        println!("   AEGIS > {}   [{mname}]\n", words.join(" "));
         let t = Instant::now();
         match std::process::Command::new(&exe).args(&words).status() {
-            Ok(s) if s.success() => println!("
-(completato in {:.1} s)
-", t.elapsed().as_secs_f64()),
-            Ok(_) => println!(),
+            Ok(s) if s.success() => println!("\n   (completato in {:.1} s)", t.elapsed().as_secs_f64()),
+            Ok(_) => println!("\n   (terminato con errori)"),
             Err(e) => eprintln!("Errore nell'avvio del comando: {e}"),
+        }
+        if ask("\n   Premi Invio per tornare al menu...").is_none() {
+            break;
         }
     }
 }

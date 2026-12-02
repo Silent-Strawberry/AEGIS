@@ -335,6 +335,8 @@ pub struct WalkForward {
     pub folds: Vec<Fold>,
     pub oos_equity: Vec<f64>,
     pub oos_bench: Vec<f64>,
+    /// Costo fiscale finale del benchmark (dividendi netti reinvestiti inclusi).
+    pub oos_bench_basis: Option<f64>,
     pub oos_default: Vec<f64>,
     pub oos_days: Vec<i64>,
 }
@@ -347,7 +349,7 @@ fn chain(dst: &mut Vec<f64>, src: &[f64], capital: f64) {
 }
 
 pub fn walk_forward(pn: &Panel, st: &Settings, start: usize, first_test: usize, test_len: usize, n: usize, obj: &Objective, seed: u64, k_ens: usize) -> WalkForward {
-    let mut wf = WalkForward { folds: vec![], oos_equity: vec![], oos_bench: vec![], oos_default: vec![], oos_days: vec![] };
+    let mut wf = WalkForward { folds: vec![], oos_equity: vec![], oos_bench: vec![], oos_bench_basis: None, oos_default: vec![], oos_days: vec![] };
     let end = pn.n_days();
     // Benchmark: compra e tieni CONTINUO su tutto il periodo fuori campione (tassato una sola
     // volta alla fine da `after_tax_cagr`). AEGIS invece viene liquidato a fine di ogni finestra:
@@ -396,5 +398,6 @@ pub fn walk_forward(pn: &Panel, st: &Settings, start: usize, first_test: usize, 
         k += 1;
     }
     wf.oos_bench = bench_run.bench.iter().take(wf.oos_days.len()).copied().collect();
+    wf.oos_bench_basis = wf.oos_bench.len().checked_sub(1).and_then(|i| bench_run.bench_basis.get(i).copied());
     wf
 }

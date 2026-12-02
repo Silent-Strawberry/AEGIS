@@ -60,7 +60,7 @@ pub fn synth_ex(n: usize, days: usize, seed: u64, momentum: f64, crash: Option<(
             let lo = c.min(open) * (1.0 - 0.006 * gauss(rng).abs());
             cs.push(Candle { day: start_day + i as i64, open, high: hi, low: lo, close: c, volume: 1e6 * (1.0 + 0.3 * gauss(rng).abs()), div: 0.0 });
         }
-        Series { symbol: sym, candles: cs }
+        Series { symbol: sym, candles: cs, ..Default::default() }
     };
     let mut idx = vec![100.0; days];
     for d in 1..days {
@@ -151,7 +151,7 @@ pub fn run_all(params: &Params, ens: &[Params]) -> Vec<Check> {
         let cut = 2600;
         let trunc: Vec<Series> = full
             .iter()
-            .map(|s| Series { symbol: s.symbol.clone(), candles: s.candles[..cut].to_vec() })
+            .map(|s| Series { symbol: s.symbol.clone(), candles: s.candles[..cut].to_vec(), ..Default::default() })
             .collect();
         let pf = build(&full, &st);
         let pt = build(&trunc, &st);
@@ -180,7 +180,7 @@ pub fn run_all(params: &Params, ens: &[Params]) -> Vec<Check> {
         st2.params = pa.clone();
         let full = synth(n, days, 77, 0.3);
         let cut = 2600;
-        let trunc: Vec<Series> = full.iter().map(|s| Series { symbol: s.symbol.clone(), candles: s.candles[..cut].to_vec() }).collect();
+        let trunc: Vec<Series> = full.iter().map(|s| Series { symbol: s.symbol.clone(), candles: s.candles[..cut].to_vec(), ..Default::default() }).collect();
         let pf = build(&full, &st2);
         let pt = build(&trunc, &st2);
         let rf = Sim { pn: &pf, p: &pa, ens: &[], excl: &[], liquidate: false, costs: &st2.costs, tax: &st2.tax }.run(400, cut, st2.capital);
@@ -279,8 +279,13 @@ pub fn run_all(params: &Params, ens: &[Params]) -> Vec<Check> {
                 / n as f64;
             let yrs = (days - 400) as f64 / 252.0;
             let ew_cagr = (1.0 + ew_ret).powf(1.0 / yrs) - 1.0;
-            let ms = metrics::of_result(&r, &pn.days);
-            excess.push(ms.cagr - ew_cagr);
+            // stessa annualizzazione del confronto (i giorni sintetici sono consecutivi, quindi
+            // la CAGR di calendario /365.25 gonfiava la strategia di ~45% rispetto a /252)
+            let st_cagr = match (r.equity.first(), r.equity.last()) {
+                (Some(&a), Some(&b)) if a > 0.0 => (b / a).powf(1.0 / yrs) - 1.0,
+                _ => f64::NAN,
+            };
+            excess.push(st_cagr - ew_cagr);
         }
         let m = excess.iter().sum::<f64>() / excess.len() as f64;
         let a = aucs.iter().sum::<f64>() / aucs.len() as f64;

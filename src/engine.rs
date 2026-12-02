@@ -75,6 +75,9 @@ pub struct BtResult {
     pub equity: Vec<f64>,
     pub exposure: Vec<f64>,
     pub bench: Vec<f64>,
+    /// Costo fiscale del benchmark giorno per giorno: capitale iniziale + dividendi netti
+    /// reinvestiti (che non vanno tassati una seconda volta alla vendita).
+    pub bench_basis: Vec<f64>,
     pub trades: Vec<Trade>,
     pub fees: f64,
     pub taxes: f64,
@@ -121,8 +124,9 @@ impl Ledger {
         }
         taxable.max(0.0) * tax.rate
     }
-    fn total(&self) -> f64 {
-        self.losses.iter().map(|x| x.1).sum()
+    /// Minusvalenze ancora utilizzabili nell'anno indicato (quelle scadute non contano).
+    fn total(&self, year: i32, carry: i32) -> f64 {
+        self.losses.iter().filter(|(y, _)| year <= y + carry).map(|x| x.1).sum()
     }
 }
 
@@ -651,11 +655,15 @@ pub fn targets_multi(pn: &Panel, p: &Params, ens: &[Params], t: usize, held: &[f
     let mut w = vec![0.0; pn.n_sym()];
     let mut sc = vec![0.0; pn.n_sym()];
     let mut cnt = vec![0usize; pn.n_sym()];
+    // peso massimo assegnato a ogni titolo da un singolo membro: rispetta gia' il tetto
+    // individuale, i tetti di gruppo e le quote di core e beni rifugio di quel membro
+    let mut mx = vec![0.0f64; pn.n_sym()];
     for q in std::iter::once(p).chain(ens.iter()) {
         for x in targets(pn, q, t, held, blocked, ctx) {
             w[x.s] += x.weight / k;
             sc[x.s] += x.score;
             cnt[x.s] += 1;
+            mx[x.s] = mx[x.s].max(x.weight);
         }
     }
     // Consolidamento: le quote troppo piccole (poco consenso nell'ensemble) non valgono
@@ -665,9 +673,33 @@ pub fn targets_multi(pn: &Panel, p: &Params, ens: &[Params], t: usize, held: &[f
     if keep.is_empty() {
         keep = (0..pn.n_sym()).filter(|&s| w[s] > 1e-6).collect();
     }
-    let kept: f64 = keep.iter().map(|&s| w[s]).sum();
-    let ww: Vec<f64> = keep.iter().map(|&s| if kept > 0.0 { w[s] * total / kept } else { 0.0 }).collect();
-    // (i tetti individuali e di gruppo sono gia' applicati da ogni membro dell'ensemble)
+    // Il peso scartato viene ridistribuito in proporzione, ma nessun titolo puo' superare il peso
+    // massimo che gli ha dato un membro: prima un riscalamento uniforme poteva raddoppiare
+    // il tetto individuale (es. 0.10 -> 0.20). Quello che non trova posto resta liquidita'.
+    let mut ww: Vec<f64> = keep.iter().map(|&s| w[s]).collect();
+    let mut free = total - ww.iter().sum::<f64>();
+    for _ in 0..20 {
+        if free <= 1e-12 {
+            break;
+        }
+        let room: f64 = keep.iter().zip(&ww).filter(|(&s, &x)| x < mx[s] - 1e-12).map(|(_, &x)| x).sum();
+        if room <= 1e-12 {
+            break;
+        }
+        let f = free / room;
+        free = 0.0;
+        for (i, &s) in keep.iter().enumerate() {
+            if ww[i] < mx[s] - 1e-12 {
+                let nw = ww[i] * (1.0 + f);
+                if nw > mx[s] {
+                    free += nw - mx[s];
+                    ww[i] = mx[s];
+                } else {
+                    ww[i] = nw;
+                }
+            }
+        }
+    }
     keep.iter()
         .zip(ww)
         .map(|(&s, wt)| Target { s, weight: wt, score: sc[s] / cnt[s] as f64 })
@@ -734,6 +766,7 @@ impl<'a> Sim<'a> {
         let bidx = pn.bench;
         let mut bench_units = 0.0;
         let mut bench_cash = capital;
+        let mut bench_basis = capital;
 
         for t in t0..t1 {
             let year = year_of(pn.days[t]);
@@ -747,6 +780,7 @@ impl<'a> Sim<'a> {
                 }
                 let v = bench_cash + bench_units * pn.last[b][t].max(0.0);
                 res.bench.push(if v.is_finite() { v } else { capital });
+                res.bench_basis.push(bench_basis);
             }
 
             // --- 0. dividendi dello stacco di oggi: spettano a chi possedeva il titolo alla chiusura
@@ -764,7 +798,18 @@ impl<'a> Sim<'a> {
                                 ps.cost += gross;
                                 if self.tax.enabled && self.tax.dividend_rate > 0.0 {
                                     let tx = self.tax.dividend_rate * gross;
-                                    cash -= tx;
+                                    // la tassa si paga con la liquidita'; se non basta (portafoglio
+                                    // investito al 100%) si cede la parte mancante della posizione,
+                                    // come un reinvestimento solo del dividendo netto
+                                    let from_cash = tx.min(cash.max(0.0));
+                                    cash -= from_cash;
+                                    let rest = tx - from_cash;
+                                    if rest > 0.0 {
+                                        let px = prev * (1.0 - dv);
+                                        let q = (rest / px).min(ps.qty);
+                                        ps.cost *= 1.0 - q / ps.qty;
+                                        ps.qty -= q;
+                                    }
                                     res.taxes += tx;
                                 }
                             }
@@ -774,7 +819,17 @@ impl<'a> Sim<'a> {
                 if let Some(b) = bidx {
                     let dv = pn.div[b][t];
                     if dv > 0.0 && bench_units > 0.0 && self.tax.enabled {
+                        // dividendo lordo = dv * valore alla chiusura precedente; reinvestito al netto
+                        let prev = pn.last[b][t - 1];
+                        if prev.is_finite() && prev > 0.0 {
+                            bench_basis += (1.0 - self.tax.dividend_rate) * dv * bench_units * prev;
+                        }
                         bench_units *= 1.0 - self.tax.dividend_rate * dv;
+                        // il valore registrato oggi deve gia' riflettere la tassa
+                        if let (Some(last), Some(lb)) = (res.bench.last_mut(), res.bench_basis.last_mut()) {
+                            *last = bench_cash + bench_units * pn.last[b][t].max(0.0);
+                            *lb = bench_basis;
+                        }
                     }
                 }
             }
@@ -966,6 +1021,7 @@ impl<'a> Sim<'a> {
             }
             // crash guard: riduzione immediata all'attivazione, rientro immediato alla fine
             let crash_now = crash_step(pn, p, t, crash_on);
+            let crash_exit = crash_on && !crash_now;
             if crash_now != crash_on {
                 regime_worse = true; // forza il ribilanciamento oggi
             }
@@ -1074,9 +1130,11 @@ impl<'a> Sim<'a> {
                     if cur > 0.0 && (tv - cur).abs() < p.min_trade_frac * equity {
                         continue;
                     }
-                    // Posizione gia' aperta: non la ritocca (salvo riduzione per regime peggiorato
-                    // o sovrappeso oltre il doppio dell'obiettivo).
-                    if cur > 0.0 && !p.resize_held && !regime_worse && cur < 2.0 * tv {
+                    // Posizione gia' aperta: non la ritocca, salvo riduzione per regime peggiorato,
+                    // sovrappeso oltre il doppio dell'obiettivo o rientro alla fine del crash guard.
+                    // (prima un peggioramento poteva anche AUMENTARE le posizioni sotto obiettivo)
+                    let shrink = regime_worse && tv < cur;
+                    if cur > 0.0 && !p.resize_held && !shrink && !crash_exit && cur < 2.0 * tv {
                         continue;
                     }
                     pending.push(Order { s: x.s, target_value: tv, priority: x.score, reason: Reason::Rebalance, age: 0 });
@@ -1091,7 +1149,10 @@ impl<'a> Sim<'a> {
                 last_cut = tg
                     .iter()
                     .filter(|x| pn.tradable[x.s] && !pn.is_haven[x.s] && Some(x.s) != pn.bench)
-                    .map(|x| x.score)
+                    // stessa scala dei candidati delle entrate rapide (parametri principali):
+                    // lo score medio dell'ensemble usa pesi diversi e non e' confrontabile
+                    .map(|x| score(p, &pn.comp[x.s][t]))
+                    .filter(|x| x.is_finite())
                     .fold(f64::INFINITY, f64::min);
                 fast_count = 0;
                 last_targets = tg;
@@ -1126,7 +1187,8 @@ impl<'a> Sim<'a> {
             if let Some(last) = res.bench.last_mut() {
                 let v = *last;
                 let fee = self.costs.fee(v);
-                let gain = v - fee - capital;
+                let basis = res.bench_basis.last().copied().unwrap_or(capital);
+                let gain = v - fee - basis;
                 let tax = if self.tax.enabled && gain > 0.0 { gain * self.tax.rate } else { 0.0 };
                 *last = v - fee - tax;
             }
@@ -1136,7 +1198,7 @@ impl<'a> Sim<'a> {
         res.pending = pending;
         res.last_targets = last_targets;
         res.last_rebal = last_rebal;
-        res.loss_carry = ledger.total();
+        res.loss_carry = if t1 > t0 { ledger.total(year_of(pn.days[t1 - 1]), self.tax.loss_carry_years) } else { 0.0 };
         res
     }
 

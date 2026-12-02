@@ -21,10 +21,16 @@ pub struct Candle {
     pub div: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Series {
     pub symbol: String,
     pub candles: Vec<Candle>,
+    /// Valuta di quotazione dichiarata da Yahoo (es. "USD", "GBp", "CHF"); vuota se ignota.
+    pub currency: String,
+    /// Istante Unix dopo il quale la cache non e' piu' valida (0 = nessun limite): se al
+    /// download la seduta era in corso, la cache scade alla chiusura + 20 minuti, cosi' un
+    /// avvio dopo la chiusura riscarica la barra di oggi invece di usare quella di ieri.
+    pub expires: i64,
 }
 
 impl Series {
@@ -79,6 +85,16 @@ pub fn read_csv(p: &Path, symbol: &str) -> Result<Series, String> {
     if !txt.lines().next().unwrap_or("").contains("div") {
         return Err(format!("{}: cache in formato vecchio (senza dividendi)", p.display()));
     }
+    // metadati opzionali in coda all'intestazione: ",currency=USD,expires=1767225600"
+    let mut currency = String::new();
+    let mut expires = 0i64;
+    for f in txt.lines().next().unwrap_or("").split(',') {
+        if let Some(v) = f.strip_prefix("currency=") {
+            currency = v.trim().to_string();
+        } else if let Some(v) = f.strip_prefix("expires=") {
+            expires = v.trim().parse().unwrap_or(0);
+        }
+    }
     let mut candles = Vec::new();
     for (i, line) in txt.lines().enumerate() {
         if i == 0 || line.trim().is_empty() {
@@ -99,7 +115,7 @@ pub fn read_csv(p: &Path, symbol: &str) -> Result<Series, String> {
             candles.push(c);
         }
     }
-    Ok(Series { symbol: symbol.to_string(), candles })
+    Ok(Series { symbol: symbol.to_string(), candles, currency, expires })
 }
 
 fn valid(c: &Candle) -> bool {
@@ -115,9 +131,19 @@ fn valid(c: &Candle) -> bool {
 
 pub fn write_csv(p: &Path, s: &Series) -> Result<(), String> {
     let mut f = fs::File::create(p).map_err(|e| e.to_string())?;
-    writeln!(f, "date,open,high,low,close,volume,div").map_err(|e| e.to_string())?;
+    let mut head = String::from("date,open,high,low,close,volume,div");
+    if !s.currency.is_empty() {
+        head.push_str(&format!(",currency={}", s.currency));
+    }
+    if s.expires > 0 {
+        head.push_str(&format!(",expires={}", s.expires));
+    }
+    writeln!(f, "{head}").map_err(|e| e.to_string())?;
+    // precisione piena (la rappresentazione piu' corta che si rilegge identica): con 6 decimali
+    // i prezzi molto rettificati (es. 0.04) perdevano ~1e-5 relativo e i risultati letti dalla
+    // cache differivano da quelli calcolati sui dati appena scaricati
     for c in &s.candles {
-        writeln!(f, "{},{:.6},{:.6},{:.6},{:.6},{:.0},{:.6}", day_to_date(c.day), c.open, c.high, c.low, c.close, c.volume, c.div)
+        writeln!(f, "{},{},{},{},{},{:.0},{}", day_to_date(c.day), c.open, c.high, c.low, c.close, c.volume, c.div)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -155,9 +181,18 @@ pub fn fetch_yahoo(symbol: &str) -> Result<Series, String> {
     let q = &res["indicators"]["quote"][0];
     let adj = &res["indicators"]["adjclose"][0]["adjclose"];
     let gmtoff = res["meta"]["gmtoffset"].as_i64().unwrap_or(0);
+    let currency = res["meta"]["currency"].as_str().unwrap_or("").to_string();
     let get = |k: &serde_json::Value, i: usize| k.get(i).and_then(|x| x.as_f64()).unwrap_or(f64::NAN);
     let mut candles: Vec<Candle> = Vec::with_capacity(ts.len());
     let mut prev_factor = f64::NAN;
+    // fattore della prima barra con adjclose valido: usato per le barre iniziali senza adjclose,
+    // che altrimenti resterebbero non rettificate (fattore 1) con un salto di prezzo finto dopo
+    let first_factor = (0..ts.len())
+        .find_map(|i| {
+            let (a, c) = (get(adj, i), get(&q["close"], i));
+            (a.is_finite() && c.is_finite() && c > 0.0 && a > 0.0).then(|| a / c)
+        })
+        .unwrap_or(1.0);
     for (i, t) in ts.iter().enumerate() {
         let t = match t.as_i64() {
             Some(t) => t,
@@ -172,14 +207,11 @@ pub fn fetch_yahoo(symbol: &str) -> Result<Series, String> {
         } else if prev_factor.is_finite() {
             prev_factor
         } else {
-            1.0
+            first_factor
         };
         // il fattore di rettifica cresce nel tempo a ogni stacco: dividendo = 1 - f(t-1)/f(t)
         let div = if prev_factor.is_finite() && factor > 0.0 { (1.0 - prev_factor / factor).clamp(0.0, 0.5) } else { 0.0 };
         let div = if div < 1e-5 { 0.0 } else { div };
-        if a.is_finite() && close.is_finite() {
-            prev_factor = factor;
-        }
         let c = Candle {
             day: session_day(t, gmtoff),
             open: get(&q["open"], i) * factor,
@@ -190,6 +222,11 @@ pub fn fetch_yahoo(symbol: &str) -> Result<Series, String> {
             div,
         };
         if valid(&c) {
+            // il fattore avanza solo sulle barre tenute: se la barra dello stacco viene scartata
+            // (es. open mancante), il dividendo passa alla barra valida successiva e viene tassato
+            if a.is_finite() && close.is_finite() {
+                prev_factor = factor;
+            }
             // Yahoo a volte duplica l'ultimo giorno (barra intraday): tieni l'ultima.
             if let Some(last) = candles.last_mut() {
                 if last.day == c.day {
@@ -205,10 +242,16 @@ pub fn fetch_yahoo(symbol: &str) -> Result<Series, String> {
     // Seduta in corso: la barra di oggi e' parziale (prezzo "live", volume incompleto).
     // Decidere su di essa e' un errore classico (bug B29 di aegis-trader): la scarto finche'
     // non sono passati 20 minuti dalla chiusura ufficiale.
+    // I cambi (simboli "=X") sono esclusi: trattano quasi 24 ore e nello storico il cambio del
+    // giorno t e' quello di fine giornata, quindi anche dal vivo serve il tasso di oggi e non
+    // quello di ieri (altrimenti l'ultima seduta avrebbe un salto di cambio mai visto nei test).
+    let mut expires = 0;
     let reg = &res["meta"]["currentTradingPeriod"]["regular"];
-    if let (Some(start), Some(end)) = (reg["start"].as_i64(), reg["end"].as_i64()) {
+    let is_fx = symbol.ends_with("=X");
+    if let (Some(start), Some(end), false) = (reg["start"].as_i64(), reg["end"].as_i64(), is_fx) {
         let session_day = session_day(start, gmtoff);
         if now < end + 20 * 60 {
+            expires = end + 20 * 60;
             if let Some(last) = candles.last() {
                 if last.day >= session_day {
                     candles.pop();
@@ -227,7 +270,7 @@ pub fn fetch_yahoo(symbol: &str) -> Result<Series, String> {
     if candles.len() < 50 {
         return Err(format!("{symbol}: storico troppo corto ({} barre)", candles.len()));
     }
-    Ok(Series { symbol: symbol.to_string(), candles })
+    Ok(Series { symbol: symbol.to_string(), candles, currency, expires })
 }
 
 /// Carica dalla cache se recente, altrimenti scarica (e in caso di errore usa la cache vecchia).
@@ -237,7 +280,8 @@ pub fn load(symbol: &str, dir: &Path, max_age_hours: u64, offline: bool) -> Resu
     // al massimo 1 ora: un download fatto durante la seduta non contiene la barra di oggi
     if offline || is_fresh(&p, Duration::from_secs(max_age_hours.min(1) * 3600)) {
         if let Ok(s) = read_csv(&p, symbol) {
-            if s.len() >= 50 {
+            let expired = s.expires > 0 && chrono::Utc::now().timestamp() >= s.expires;
+            if s.len() >= 50 && (offline || !expired) {
                 return Ok(s);
             }
         }
@@ -287,6 +331,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("X.csv");
         let s = Series {
+            currency: "GBp".into(),
+            expires: 1_767_225_600,
             symbol: "X".into(),
             candles: (0..3)
                 .map(|i| Candle { day: 19000 + i, open: 10.0, high: 11.0, low: 9.0, close: 10.0, volume: 5.0, div: if i == 1 { 0.02 } else { 0.0 } })
@@ -296,6 +342,14 @@ mod tests {
         let r = read_csv(&p, "X").unwrap();
         assert_eq!(r.candles.len(), 3);
         assert!((r.candles[1].div - 0.02).abs() < 1e-9);
+        assert_eq!(r.currency, "GBp");
+        assert_eq!(r.expires, 1_767_225_600);
+        // precisione piena: un prezzo molto rettificato si rilegge identico
+        let mut s2 = s.clone();
+        s2.candles[0].close = 0.041234567891234;
+        s2.candles[0].low = 0.04;
+        write_csv(&p, &s2).unwrap();
+        assert_eq!(read_csv(&p, "X").unwrap().candles[0].close, 0.041234567891234);
     }
 
     #[test]
