@@ -38,11 +38,11 @@ export async function mount(root, { signal } = {}) {
       run(args, 'Simulazione pronta.');
     };
     const c = card(restart ? 'Ricomincia la simulazione' : `Avvia la simulazione che impara (${marketName()})`);
-    c.body.append(
+    c.body.append(...[
       restart ? null : h('p', { class: 'muted', text: "Il bot parte da una data del passato senza conoscere il futuro. Ogni periodo ristudia il mercato usando solo i dati già visti (calibra i parametri come fa `calibra`), poi investe con quello che ha imparato, senza vendere tutto tra un periodo e l'altro. Alla fine confronta le sue previsioni con quello che è successo davvero. Quando arrivano dati nuovi continua da solo (Controllo bot)." }),
       h('div', { class: 'form-grid' }, field('Data di inizio (AAAA-MM-GG)', da), field('Capitale', cap), field('Ristudia il mercato', mesi), field('Accuratezza dello studio', prove)),
       h('div', { class: 'form-actions' }, btn(restart ? 'Ricomincia' : 'Avvia la simulazione', go, restart ? 'btn-danger' : 'btn-primary')),
-      h('div', { class: 'hint', text: 'Studi più frequenti seguono prima i cambiamenti del mercato ma rischiano di inseguire il rumore: nelle prove su asus-rog i periodi lunghi sono stati più stabili.' }));
+      h('div', { class: 'hint', text: 'Studi più frequenti seguono prima i cambiamenti del mercato ma rischiano di inseguire il rumore: nelle prove su asus-rog i periodi lunghi sono stati più stabili.' })].filter(Boolean));
     return c.el;
   }
 
