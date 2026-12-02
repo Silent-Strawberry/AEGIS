@@ -25,11 +25,14 @@ pub struct Objective {
     /// None = regola standard (12%, 20%). Serve a misurare quanto i risultati dipendono da
     /// questa scelta, fatta guardando anche i crolli del 2008 e del 2020.
     pub crash: Option<(f64, f64)>,
+    /// Crash guard scelto dalla calibrazione stessa (acceso/spento, soglia, esposizione), usando
+    /// solo i dati di training di ogni finestra: stima davvero fuori campione anche per questa regola.
+    pub crash_search: bool,
 }
 
 impl Default for Objective {
     fn default() -> Self {
-        Objective { dd_limit: 0.40, dd_penalty: 2.0, consistency: 0.0, bags: 3, bag_keep: 0.7, crash: None }
+        Objective { dd_limit: 0.40, dd_penalty: 2.0, consistency: 0.0, bags: 3, bag_keep: 0.7, crash: None, crash_search: false }
     }
 }
 
@@ -263,6 +266,16 @@ fn score_result(pn: &Panel, r: &BtResult, t0: usize, obj: &Objective) -> (f64, M
 pub fn search(pn: &Panel, st: &Settings, t0: usize, t1: usize, n: usize, seed: u64, obj: &Objective, verbose: bool, inject: bool) -> Vec<(f64, Params)> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut cands: Vec<Params> = (0..n).map(|_| sample(&mut rng)).collect();
+    if obj.crash_search {
+        // generatore separato: gli altri parametri restano quelli della ricerca standard
+        let mut rc = StdRng::seed_from_u64(seed ^ 0xC4A5_11);
+        for c in cands.iter_mut() {
+            c.crash_guard = rc.gen_bool(0.8);
+            c.crash_drop = rc.gen_range(0.06..0.25);
+            c.crash_expo = rc.gen_range(0.0..0.6);
+            c.sanitize();
+        }
+    }
     if let Some((drop, expo)) = obj.crash {
         for c in cands.iter_mut() {
             c.crash_guard = drop > 0.0;
