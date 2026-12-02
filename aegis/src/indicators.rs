@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn donchian_excludes_today() {
         let c: Vec<Candle> = (0..5)
-            .map(|i| Candle { day: i, open: 1.0, high: (i + 1) as f64, low: 0.5, close: 1.0, volume: 1.0, div: 0.0 })
+            .map(|i| Candle { day: i, open: 1.0, high: (i + 1) as f64, low: 0.5, close: 1.0, volume: 1.0, div: 0.0, adj: 1.0 })
             .collect();
         let d = donchian_high_prev(&c, 3);
         assert_eq!(d[4], 4.0); // massimi di 1,2,3 -> 4.0 (indice 3), non 5.0 di oggi

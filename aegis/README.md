@@ -200,7 +200,7 @@ Walk-forward 2013–2026, 7 finestre di 2 anni (versione v14, dopo l'ultima revi
 | Sharpe | 0,72 / 0,69 | 0,57 |
 | Max drawdown | **-31% / -26%** | -36% |
 
-Il dettaglio per finestra è in `RISULTATI_europa.md`.
+Il dettaglio per finestra è in `RISULTATI_europa.md`. Circa 1–2 punti dipendono dalla soglia del crash guard, scelta conoscendo i crolli passati: la **stima prudente è circa +9% l'anno** (vedi "Due limiti segnalati dalla revisione").
 
 **Controllo anti-survivorship.** Ho tolto i 6 titoli con il rendimento totale più alto 2009–2026, scelti in modo oggettivo dai dati: ASML +6.807%, Rheinmetall +3.284%, Recordati, Airbus, Hermès, Allianz. AEGIS fa ancora **+8,4% / +9,3%** contro +7,1% netto del benchmark, con drawdown -27% / -25% contro -36%.
 
@@ -216,7 +216,7 @@ Il dettaglio per finestra è in `RISULTATI_europa.md`.
 
 La probabilità di chiudere un anno in perdita (circa 1 su 4) è una proprietà delle azioni: il mercato stesso ce l'ha uguale. AEGIS ha code di rischio più leggere e rende di più.
 
-**Paper trading validato.** Il paper trading avviato al 2 gennaio 2024 e il backtest sullo stesso periodo coincidono al centesimo (verificato di nuovo con la v14): valore finale 16.780,99 €, commissioni 197,86 €, tasse 1.972,05 €. Quello che il paper trading mostrerà dal vivo è esattamente ciò che è stato testato. Questo periodo però cade dentro la calibrazione finale, quindi per una prova davvero "futura" lascia girare il paper trading da oggi.
+**Paper trading validato.** Il paper trading avviato al 2 gennaio 2024 e il backtest sullo stesso periodo coincidono al centesimo (verificato di nuovo con la v14): valore finale 16.773,66 €, commissioni 197,43 €, tasse 1.972,67 €. Quello che il paper trading mostrerà dal vivo è esattamente ciò che è stato testato. Questo periodo però cade dentro la calibrazione finale, quindi per una prova davvero "futura" lascia girare il paper trading da oggi.
 
 ### USA (`aegis.toml`)
 
@@ -365,9 +365,21 @@ Le funzioni nuove sono state tenute solo dove la calibrazione fuori campione le 
 | Verifica sintetica "momentum" annualizzata con 365 giorni contro 252 | Vantaggio gonfiato di circa il 45% | Stessa annualizzazione per strategia e confronto |
 | Monte Carlo: overflow nei build di debug e crash senza dati del benchmark | Crash | Calcolo con overflow controllato; dati mancanti → statistiche vuote |
 
-**Limiti noti, non corretti perché richiedono un'altra architettura:**
-- **Prezzi rettificati.** Le azioni intere e le commissioni minime sono calcolate su prezzi rettificati per i dividendi, non su quelli realmente quotati. Dopo ogni nuovo stacco tutto lo storico si sposta un po', quindi `paper stato` può arrotondare diversamente qualche acquisto passato. L'effetto è di pochi euro.
-- **Soglie fissate guardando tutta la storia.** Il crash guard (calo del 12% in 10 sedute, esposizione 20%) e le soglie del regime sono stati scelti anche guardando i crolli del 2008 e del 2020. Il walk-forward quindi non è del tutto "cieco" su queste due scelte. La colonna "Param. default" dei report è in-sample.
+**Due limiti segnalati dalla revisione, ora risolti o misurati:**
+- **Prezzi rettificati (risolto).** Prima azioni intere e commissioni minime erano calcolate su prezzi rettificati per i dividendi, che cambiano a ogni nuovo stacco. Il paper trading poteva quindi riarrotondare acquisti passati, e prezzo medio e stop mostrati non coincidevano con la quotazione del broker. Ora la cache salva per ogni seduta il fattore di rettifica: azioni intere, ordini, prezzo medio e stop usano il prezzo realmente quotato. L'effetto sui rendimenti è trascurabile (Europa in-sample da +9,40% a +9,44%).
+- **Soglie del crash guard scelte guardando tutta la storia (misurato).** Il crash guard (calo del benchmark del 12% in 10 sedute, esposizione 20%) è stato scelto anche guardando i crolli del 2008 e del 2020. Per misurare quanto conta questa scelta, `calibra` accetta `--crash-calo` e `--crash-esposizione`. Walk-forward completo con 5 varianti, media di 2 semi, su asus-rog:
+
+| Crash guard | Europa | USA bilanciato |
+|---|---|---|
+| **Standard: calo 12%, esposizione 20%** | **11,0%** | 8,6% |
+| Spento | 6,7% | 7,5% |
+| Calo 8% | 9,2% | 8,7% |
+| Calo 18% | 7,4% | 8,6% |
+| Esposizione 0% | 9,7% | 7,9% |
+| Esposizione 50% | 9,6% | 9,0% |
+| *Benchmark netto* | *7,1%* | *12,2%* |
+
+**Lettura.** Il crash guard è essenziale: spento, l'Europa perde 4 punti l'anno. La soglia standard però è la migliore del suo intorno, quindi circa 1–2 punti del risultato europeo vengono dall'averla scelta conoscendo i crolli passati. Una **stima prudente per l'Europa è circa +9% l'anno**, cioè la media delle varianti attive: resta sopra il benchmark netto (+7,1%) in 4 varianti su 5. Sugli USA bilanciati la scelta non cambia la conclusione. Anche la colonna "Param. default" dei report è in-sample.
 
 ## Verifiche automatiche (`aegis verifica`, `cargo test`)
 

@@ -76,18 +76,20 @@ pub fn status(path: &Path, pn: &Panel, st: &Settings) -> Result<(), String> {
     }
     println!("Liquidita': {:.2}", r.final_cash);
     println!("\n{:<8} {:>8} {:>10} {:>10} {:>10} {:>9} {:>10}", "Titolo", "Azioni", "Pr.medio", "Ultimo", "Valore", "P&L", "Stop");
+    // prezzi e azioni come li mostra il broker (quotati, non rettificati per i dividendi)
     for (s, q) in &r.final_positions {
+        let f = pn.adj(*s, t);
         let last = pn.last[*s][t];
         let avg = q.cost / q.qty;
         println!(
             "{:<8} {:>8.2} {:>10.2} {:>10.2} {:>10.2} {:>9} {:>10}",
             pn.syms[*s],
-            q.qty,
-            avg,
-            last,
+            q.qty * f,
+            avg / f,
+            last / f,
             q.qty * last,
             pct(last / avg - 1.0),
-            if q.stop > 0.0 { format!("{:.2}", q.stop) } else { "-".into() }
+            if q.stop > 0.0 { format!("{:.2}", q.stop / f) } else { "-".into() }
         );
     }
     let today: Vec<_> = r.trades.iter().filter(|x| x.t == t).collect();
@@ -98,8 +100,8 @@ pub fn status(path: &Path, pn: &Panel, st: &Settings) -> Result<(), String> {
                 "  {} {} {:.2} @ {:.2} ({}){}",
                 if x.buy { "ACQUISTO" } else { "VENDITA " },
                 pn.syms[x.s],
-                x.qty,
-                x.price,
+                x.qty * pn.adj(x.s, x.t),
+                pn.quoted(x.s, x.t, x.price),
                 x.reason.name(),
                 if x.buy { String::new() } else { format!(" P&L {:.2}", x.pnl) }
             );
@@ -111,8 +113,10 @@ pub fn status(path: &Path, pn: &Panel, st: &Settings) -> Result<(), String> {
         println!("\nORDINI PER LA PROSSIMA APERTURA:");
         for o in &r.pending {
             let s = o.s;
-            let last = pn.last[s][t];
-            let cur = r.final_positions.iter().find(|x| x.0 == s).map(|x| x.1.qty).unwrap_or(0.0);
+            // azioni reali al prezzo quotato (non rettificato)
+            let f = pn.adj(s, t);
+            let last = pn.last[s][t] / f;
+            let cur = r.final_positions.iter().find(|x| x.0 == s).map(|x| x.1.qty * f).unwrap_or(0.0);
             let target_q = if o.target_value <= 0.0 { 0.0 } else { (o.target_value / last).floor() };
             let d = target_q - cur;
             if d.abs() < 1e-9 {

@@ -733,6 +733,12 @@ impl<'a> Sim<'a> {
         if self.costs.whole_shares { q.floor() } else { (q * 1e6).floor() / 1e6 }
     }
 
+    /// Arrotonda una quantita' in unita' rettificate al numero di azioni REALI (prezzo quotato =
+    /// rettificato / f): con azioni intere q_reali = floor(q * f), poi riportate in unita' rettificate.
+    fn round_units(&self, q: f64, f: f64) -> f64 {
+        if self.costs.whole_shares { (q * f + 1e-9).floor() / f } else { (q * 1e6).floor() / 1e6 }
+    }
+
     /// Esegue la simulazione su [t0, t1). Con `emit_final` genera anche gli ordini per il giorno dopo t1-1.
     pub fn run(&self, t0: usize, t1: usize, capital: f64) -> BtResult {
         let pn = self.pn;
@@ -861,7 +867,7 @@ impl<'a> Sim<'a> {
                         let q = if o.target_value <= 0.0 {
                             ps.qty
                         } else {
-                            self.round_qty(((ps.qty * open - o.target_value) / open).max(0.0)).min(ps.qty)
+                            self.round_units(((ps.qty * open - o.target_value) / open).max(0.0), pn.adj(s, t)).min(ps.qty)
                         };
                         if q > 0.0 {
                             let px = self.exec_price(open, false);
@@ -879,9 +885,11 @@ impl<'a> Sim<'a> {
                     if want <= 0.0 {
                         continue;
                     }
-                    let mut q = self.round_qty(want / (px * (1.0 + self.costs.commission_pct)));
+                    let fa = pn.adj(s, t);
+                    let mut q = self.round_units(want / (px * (1.0 + self.costs.commission_pct)), fa);
                     while q > 0.0 && q * px + self.costs.fee(q * px) > cash {
-                        q = if self.costs.whole_shares { q - 1.0 } else { self.round_qty(q * 0.995) };
+                        // un'azione reale in meno = 1/f unita' rettificate
+                        q = if self.costs.whole_shares { self.round_units(q - 1.0 / fa, fa) } else { self.round_qty(q * 0.995) };
                     }
                     if q <= 0.0 {
                         continue;

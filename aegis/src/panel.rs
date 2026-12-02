@@ -84,6 +84,8 @@ pub struct Panel {
     pub close: Vec<Vec<f64>>,
     /// Ultima chiusura nota (per la valorizzazione).
     pub last: Vec<Vec<f64>>,
+    /// Fattore di rettifica per seduta (riportato in avanti): prezzo quotato = rettificato / factor.
+    pub factor: Vec<Vec<f64>>,
     pub atr: Vec<Vec<f64>>,
     pub sma200: Vec<Vec<f64>>,
     /// Massimo dei massimi delle 20 / 55 sedute precedenti (esclusa oggi): livelli di breakout.
@@ -106,6 +108,15 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// Fattore di rettifica alla seduta t (1 se ignoto).
+    pub fn adj(&self, s: usize, t: usize) -> f64 {
+        self.factor.get(s).and_then(|v| v.get(t)).copied().filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.0)
+    }
+    /// Prezzo realmente quotato alla seduta t, dato un prezzo rettificato.
+    pub fn quoted(&self, s: usize, t: usize, px: f64) -> f64 {
+        px / self.adj(s, t)
+    }
+
     pub fn n_sym(&self) -> usize {
         self.syms.len()
     }
@@ -221,6 +232,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         low: vec![],
         close: vec![],
         last: vec![],
+        factor: vec![],
         atr: vec![],
         sma200: vec![],
         hi20: vec![],
@@ -258,6 +270,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         let mut a = vec![f64::NAN; tn];
         let mut sm = vec![f64::NAN; tn];
         let mut fe = vec![[f64::NAN; f::N]; tn];
+        let mut fa = vec![f64::NAN; tn];
         let mut carry_div = 0.0f64;
         for (i, cd) in se.candles.iter().enumerate() {
             if cd.div > 0.0 {
@@ -275,12 +288,17 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
                 dv[t] = carry_div;
                 carry_div = 0.0;
                 fe[t] = rf[i];
+                fa[t] = cd.adj;
             }
         }
         let mut last = cc.clone();
         let mut lv = f64::NAN;
         for v in last.iter_mut() {
             if v.is_finite() { lv = *v } else { *v = lv }
+        }
+        let mut lf = 1.0;
+        for v in fa.iter_mut() {
+            if v.is_finite() && *v > 0.0 { lf = *v } else { *v = lf }
         }
         p.syms.push(se.symbol.clone());
         p.tradable.push(has(&u.symbols, &se.symbol));
@@ -291,6 +309,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         p.low.push(l);
         p.close.push(cc);
         p.last.push(last);
+        p.factor.push(fa);
         p.atr.push(a);
         p.sma200.push(sm);
         p.hi20.push(h20);

@@ -17,7 +17,7 @@ mod prob;
 mod stress;
 
 use analysis::{pct, pctu};
-use config::Settings;
+use config::{Params, Settings};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,7 @@ COMANDI
                            Simulazione storica con costi e tasse italiane
   calibra [--prove N] [--dd 0.40] [--consistenza 0] [--anni-training 6] [--anni-test 2] [--ensemble 10] [--seme 1]
                            Calibra i parametri in walk-forward e li salva in aegis.toml
+                           (--crash-calo 0.12 --crash-esposizione 0.2: crash guard; calo 0 = spento)
   modello                  Qualita' out-of-sample del modello probabilistico
   montecarlo [--anni N] [--percorsi N]
                            Distribuzione dei risultati futuri (block bootstrap)
@@ -419,6 +420,10 @@ fn cmd_calibra(pn: &panel::Panel, st: &mut Settings, a: &Args, cfg: &Path) -> Re
     }
     if let Some(b) = a.usize("bagging") {
         obj.bags = b.min(20);
+    }
+    if a.opt.contains_key("crash-calo") || a.opt.contains_key("crash-esposizione") {
+        let d = Params::default();
+        obj.crash = Some((a.f64("crash-calo").unwrap_or(d.crash_drop).abs(), a.f64("crash-esposizione").unwrap_or(d.crash_expo).clamp(0.0, 1.0)));
     }
     let test_years = a.usize("anni-test").unwrap_or(2).max(1);
     let start = pn.day_index(data::date_to_day(&st.backtest_start).ok_or("backtest_start non valida")?);
