@@ -35,7 +35,8 @@ export async function mount(root, { signal } = {}) {
     const budget = textInput({ value: d.budget ? String(d.budget) : '', placeholder: 'tutto il conto', inputmode: 'decimal' });
     const keyIn = textInput({ type: 'password', placeholder: 'API key', autocomplete: 'off' });
     const secIn = textInput({ type: 'password', placeholder: 'API secret', autocomplete: 'off' });
-    conn.body.append(
+    // Element.append scriverebbe "null" per i blocchi assenti: si passano solo quelli presenti
+    conn.body.append(...[
       h('div', { class: 'form-grid' }, field('Conto', brokerSel), field(`Budget massimo per il bot (${cur})`, budget, 'Il bot non userà mai più di questo importo sul conto.')),
       h('div', { class: 'form-actions' }, btn('Salva impostazioni', async () => {
         const v = budget.value.trim() ? Number(budget.value.trim().replace(/\./g, '').replace(',', '.')) : 0;
@@ -59,16 +60,16 @@ export async function mount(root, { signal } = {}) {
         b.haChiavi ? btn('Elimina le chiavi', async () => {
           if (!(await confirmModal({ title: 'Eliminare le chiavi?', text: 'AEGIS non potrà più leggere il conto né inviare ordini finché non le reinserisci.', confirmLabel: 'Elimina', danger: true }))) return;
           try { await post('/api/reale/chiavi/elimina', { broker: b.id }); load(); } catch { /* errore mostrato */ }
-        }, 'btn-ghost') : null));
+        }, 'btn-ghost') : null)].filter(Boolean));
 
     function ibkrSteps() {
       return h('div', null,
         h('h4', { class: 'sub-title', text: 'Collegamento a Interactive Brokers (senza chiavi API)' }),
         h('ol', { class: 'plain-list' },
           h('li', null, 'Scarica il ', h('a', { attrs: { href: LINKS.ibkr, target: '_blank', rel: 'noopener' }, text: 'Client Portal Gateway' }), " di Interactive Brokers (serve Java) e scompattalo."),
-          h('li', { text: 'Avvialo: nella sua cartella esegui  bin\run.bat root\conf.yaml' }),
+          h('li', { text: 'Avvialo: nella sua cartella esegui  bin\\run.bat root\\conf.yaml' }),
           h('li', { text: "Apri https://localhost:5000 nel browser ed esegui l'accesso: con il nome utente del conto PAPER provi senza soldi veri, con quello reale usi il conto vero." }),
-          h('li', { text: 'Torna qui e premi "Prova il collegamento". Il Gateway deve restare aperto mentre AEGIS lavora; se la sessione scade, ripeti l'accesso.' })),
+          h('li', { text: "Torna qui e premi «Prova il collegamento». Il Gateway deve restare aperto mentre AEGIS lavora; se la sessione scade, ripeti l'accesso." })),
         h('p', { class: 'hint', text: "Sulle azioni europee gli ordini sono in azioni intere e partono solo sopra i 100 € (le commissioni minime di IBKR renderebbero sconvenienti gli ordini più piccoli). I prezzi in franchi o sterline sono convertiti in euro." }));
     }
     out.push(conn.el);
