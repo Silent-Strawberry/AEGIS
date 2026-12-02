@@ -12,6 +12,7 @@ toml = "0.8"
 rand = "0.8"
 rayon = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tiny_http = "0.12"
 
 [build-dependencies]
 # icona e informazioni di versione nell'eseguibile Windows (aegis.rc)

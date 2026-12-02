@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AEGIS</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="aegis.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" id="rail"><img class="rail-logo" src="logo.svg" alt="AEGIS"><nav id="nav" aria-label="Viste"></nav></aside>
+  <header class="topbar" id="topbar"></header>
+  <div class="banners" id="banners"></div>
+  <main class="view" id="view" tabindex="-1"></main>
+</div>
+<section class="log-panel" id="log-panel" hidden aria-label="Attività"></section>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<dialog class="modal" id="modal"></dialog>
+</body>
+</html>

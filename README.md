@@ -11,7 +11,17 @@ AEGIS è un bot quantitativo per azioni ed ETF scritto in **Rust**. Nasce dalla 
 
 ## Avvio rapido
 
-**Con il menu.** Fai doppio clic su `aegis.exe` o sul collegamento **AEGIS** sul desktop. Si apre una finestra con un menu numerato:
+**Con l'interfaccia grafica (consigliato).** Il collegamento **AEGIS** sul desktop apre `app\AEGIS.Desktop.exe`: una finestra con la stessa grafica di BotMercati (tema scuro, barra laterale, schede, grafici) che avvia da sola il motore di AEGIS e lo chiude quando la chiudi.
+- **Paper trading**: valore, rendimento contro l'indice, grafico, posizioni, ordini per la prossima apertura e operazioni; pulsante per avviarne uno nuovo.
+- **Segnali**: portafoglio del modello riscalato sul tuo capitale, ordini, gruppi correlati e protezioni attive.
+- **Analizza un titolo**, **Simulazioni** (backtest con grafico, Monte Carlo, qualità del modello, verifiche) e **Strumenti** (aggiornamento dati, calibrazione, guida).
+- In alto: cambio mercato **USA / EUROPA**, data degli ultimi dati, regime di mercato e **Aggiorna dati**; il pannello **Attività** elenca i comandi in corso.
+
+I comandi lunghi girano in background come processi separati: puoi cambiare vista mentre finiscono e fermarli con **Interrompi**. Il motore ascolta solo su `127.0.0.1` (porta 8791), quindi non è raggiungibile da altri computer. Senza il Runtime WebView2 (già presente in Windows 10/11 aggiornati) l'interfaccia si apre nel browser predefinito. In alternativa: `aegis server --apri`.
+
+Per ricompilare la finestra serve il .NET 8 SDK: `dotnet publish desktop -c Release -o app`.
+
+**Con il menu testuale.** Fai doppio clic su `aegis.exe`. Si apre una finestra con un menu numerato (con `I` apri anche l'interfaccia grafica):
 - `1` segnali, `2` paper trading, `3` analisi di un titolo;
 - `4` backtest, `5` Monte Carlo, `6` qualità del modello, `7` verifica automatica;
 - `8` aggiorna i dati, `9` nuovo paper trading, `10` calibrazione.
@@ -466,6 +476,9 @@ Se usi `--offline` senza aver mai scaricato i cambi necessari, AEGIS si ferma co
 | `paper.rs` | Paper trading deterministico |
 | `stress.rs` | Mercati sintetici e verifiche |
 | `metrics.rs` | CAGR, Sharpe, Sortino, drawdown, Calmar, statistiche delle operazioni |
+| `server.rs` | Comando `server`: interfaccia grafica locale (pagina incorporata da `gui/`), API JSON e comandi in background |
+
+Fuori da `src/`: `gui/` contiene la pagina web (stile, componenti, grafici e formattazione presi da BotMercati, viste di AEGIS) e `desktop/` la finestra Windows (WinForms + WebView2, sul modello di BotMercati.Desktop).
 
 ### Icona dell'eseguibile
 

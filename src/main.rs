@@ -14,6 +14,7 @@ mod optimize;
 mod panel;
 mod paper;
 mod prob;
+mod server;
 mod stress;
 
 use analysis::{pct, pctu};
@@ -46,6 +47,8 @@ COMANDI
   paper avvia [--capitale X] [--da AAAA-MM-GG]
   paper stato              Paper trading: posizioni, P&L e ordini per domani
   verifica                 Test automatici su mercati sintetici (look-ahead, rumore, ecc.)
+  server [--porta 8791] [--apri]
+                           Interfaccia grafica nel browser (la usa anche AEGIS.Desktop)
   aiuto                    Questo messaggio
 
 OPZIONI GLOBALI
@@ -535,8 +538,34 @@ fn cmd_verifica(st: &Settings) -> bool {
     all
 }
 
+/// Se la cartella corrente non contiene aegis.toml, si sposta in quella dell'eseguibile o in una
+/// cartella superiore che lo contiene (es. avvio da target/release o da un collegamento).
+fn goto_home() {
+    if Path::new("aegis.toml").exists() {
+        return;
+    }
+    let mut dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    for _ in 0..4 {
+        let Some(d) = dir else { return };
+        if d.join("aegis.toml").exists() {
+            let _ = std::env::set_current_dir(&d);
+            return;
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+}
+
+/// File del paper trading di una configurazione (uno per mercato).
+fn paper_path(cfg: &Path) -> PathBuf {
+    let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis").to_string();
+    PathBuf::from(if stem == "aegis" { "paper.json".to_string() } else { format!("paper_{stem}.json") })
+}
+
 fn real_main() -> Result<(), String> {
     let a = parse_args();
+    if matches!(a.cmd.as_str(), "server" | "gui" | "interfaccia") {
+        goto_home(); // prima di cercare/creare aegis.toml nella cartella corrente
+    }
     let cfg: PathBuf = a.opt.get("config").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("aegis.toml"));
     if !cfg.exists() {
         Settings::default().save(&cfg)?;
@@ -587,10 +616,8 @@ fn real_main() -> Result<(), String> {
         }
         "paper" => {
             let sub = a.pos.first().map(|s| s.to_lowercase()).unwrap_or_else(|| "stato".into());
-            // un file di paper trading per ogni configurazione
-            let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis").to_string();
-            let pfile = if stem == "aegis" { "paper.json".to_string() } else { format!("paper_{stem}.json") };
-            let path = Path::new(&pfile);
+            let pfile = paper_path(&cfg);
+            let path = pfile.as_path();
             // per lo stato si usano le impostazioni congelate all'avvio del paper trading
             if sub == "stato" {
                 if let Some(fs) = paper::frozen_settings(path) {
@@ -603,6 +630,10 @@ fn real_main() -> Result<(), String> {
                 "stato" => paper::status(path, &pn, &st)?,
                 _ => return Err("uso: aegis paper avvia|stato".into()),
             }
+        }
+        "server" | "gui" | "interfaccia" => {
+            let port = a.usize("porta").unwrap_or(8791).clamp(1024, 65535) as u16;
+            server::run(port, a.flags.iter().any(|f| f == "apri"))?;
         }
         "verifica" => {
             if !cmd_verifica(&st) {
@@ -720,14 +751,7 @@ fn clear_screen() {
 /// Menu interattivo (avvio senza argomenti, es. doppio clic o collegamento sul desktop).
 /// Ogni comando gira come processo separato, cosi' un errore non chiude la finestra.
 fn interactive() {
-    // se avviato da un'altra cartella, lavora in quella dell'eseguibile (dove stanno config e dati)
-    if !Path::new("aegis.toml").exists() {
-        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-            if dir.join("aegis.toml").exists() {
-                let _ = std::env::set_current_dir(&dir);
-            }
-        }
-    }
+    goto_home();
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -768,6 +792,7 @@ fn interactive() {
         if mkts.len() > 1 {
             println!("       M   Cambia mercato ({})", mkts.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" / "));
         }
+        println!("       I   Apri l'interfaccia grafica");
         println!("       C   Comando libero (es. backtest --da 2015-01-01)");
         println!("       G   Guida completa dei comandi");
         println!("       0   Esci");
@@ -827,6 +852,19 @@ fn interactive() {
                     continue;
                 }
                 vec!["calibra".into()]
+            }
+            "i" => {
+                let app = Path::new("app").join("AEGIS.Desktop.exe");
+                let r = if app.exists() {
+                    std::process::Command::new(&app).spawn().map(|_| ())
+                } else {
+                    std::process::Command::new(&exe).args(["server", "--apri"]).spawn().map(|_| ())
+                };
+                if let Err(e) = r {
+                    println!("   Interfaccia grafica non avviata: {e}");
+                    let _ = ask("   Premi Invio per tornare al menu...");
+                }
+                continue;
             }
             "m" if mkts.len() > 1 => {
                 m = (m + 1) % mkts.len();

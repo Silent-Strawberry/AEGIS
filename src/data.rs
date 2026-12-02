@@ -134,7 +134,20 @@ fn valid(c: &Candle) -> bool {
         && c.high >= c.low
 }
 
+/// Scrittura atomica: prima un file temporaneo, poi la rinomina. Chi legge nello stesso momento
+/// (un altro comando o l'interfaccia grafica) vede il file vecchio o quello nuovo, mai uno a meta'.
 pub fn write_csv(p: &Path, s: &Series) -> Result<(), String> {
+    let tmp = p.with_extension(format!("csv.{}.tmp", std::process::id()));
+    write_csv_to(&tmp, s).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    fs::rename(&tmp, p).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+fn write_csv_to(p: &Path, s: &Series) -> Result<(), String> {
     let mut f = fs::File::create(p).map_err(|e| e.to_string())?;
     let mut head = String::from("date,open,high,low,close,volume,div,adj");
     if !s.currency.is_empty() {
