@@ -200,7 +200,7 @@ Walk-forward 2013–2026, 7 finestre di 2 anni (versione v14, dopo l'ultima revi
 | Sharpe | 0,72 / 0,69 | 0,57 |
 | Max drawdown | **-31% / -26%** | -36% |
 
-Il dettaglio per finestra è in `RISULTATI_europa.md`. Circa 1–2 punti dipendono dalla soglia del crash guard, scelta conoscendo i crolli passati: la **stima prudente è circa +9% l'anno** (vedi "Due limiti segnalati dalla revisione").
+Il dettaglio per finestra è in `RISULTATI_europa.md`. Circa 1–2 punti dipendono dalla soglia del crash guard, scelta conoscendo i crolli passati: la **stima prudente è circa +9% l'anno** (+8,7% con il crash guard scelto anch'esso fuori campione) (vedi "Due limiti segnalati dalla revisione").
 
 **Controllo anti-survivorship.** Ho tolto i 6 titoli con il rendimento totale più alto 2009–2026, scelti in modo oggettivo dai dati: ASML +6.807%, Rheinmetall +3.284%, Recordati, Airbus, Hermès, Allianz. AEGIS fa ancora **+8,4% / +9,3%** contro +7,1% netto del benchmark, con drawdown -27% / -25% contro -36%.
 
@@ -247,7 +247,7 @@ Sugli ETF settoriali da soli la rotazione rende ancora meno.
 
 | Criterio misurabile | Europa | USA bilanciato |
 |---|---|---|
-| Rendimento fuori campione sopra il benchmark netto, su entrambi i semi | ✅ +11,2/+10,7% vs +7,1% | ❌ +8,9/+8,3% vs +12,2% |
+| Rendimento fuori campione sopra il benchmark netto, su entrambi i semi | ✅ +11,2/+10,7% vs +7,1% (+8,8/+8,7% anche col crash guard fuori campione) | ❌ +8,9/+8,3% vs +12,2% |
 | Vale anche senza i titoli più fortunati (controllo survivorship) | ✅ +8,4/+9,3% vs +7,1% | ❌ (vedi riga sopra) |
 | Calo massimo inferiore al benchmark | ✅ -31/-26% vs -36% | ✅ -25/-27% vs -34% |
 | Code di rischio migliori del mercato (Monte Carlo) | ✅ calo oltre 35%: 0,9% vs 3,6% | — |
@@ -380,6 +380,17 @@ Le funzioni nuove sono state tenute solo dove la calibrazione fuori campione le 
 | *Benchmark netto* | *7,1%* | *12,2%* |
 
 **Lettura.** Il crash guard è essenziale: spento, l'Europa perde 4 punti l'anno. La soglia standard però è la migliore del suo intorno, quindi circa 1–2 punti del risultato europeo vengono dall'averla scelta conoscendo i crolli passati. Una **stima prudente per l'Europa è circa +9% l'anno**, cioè la media delle varianti attive: resta sopra il benchmark netto (+7,1%) in 4 varianti su 5. Sugli USA bilanciati la scelta non cambia la conclusione. Anche la colonna "Param. default" dei report è in-sample.
+
+**Prova del tutto fuori campione (`calibra --crash-calibrato`).** Qui anche il crash guard (acceso o spento, soglia, esposizione) viene scelto in ogni finestra usando solo i dati precedenti:
+
+| | AEGIS (seme 1 / seme 2) | Benchmark netto |
+|---|---|---|
+| Europa | **+8,8% / +8,7%**, calo -30% / -34% | +7,1%, calo -36% |
+| Europa senza i 6 titoli migliori | +7,6% / +8,4%, calo -38% | +7,1% |
+| USA (con survivorship) | +18,1% / +19,0% | +12,2% |
+| USA bilanciato | +8,6% / +8,0% | +12,2% |
+
+È la stima più onesta disponibile: in Europa AEGIS batte l'indice di circa **1,5 punti l'anno**, non di 4. Le configurazioni salvate tengono comunque il crash guard standard, che nelle crisi vere ha ridotto il calo più delle soglie trovate dai training brevi.
 
 ## Verifiche automatiche (`aegis verifica`, `cargo test`)
 

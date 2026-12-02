@@ -36,7 +36,8 @@ COMANDI
                            Simulazione storica con costi e tasse italiane
   calibra [--prove N] [--dd 0.40] [--consistenza 0] [--anni-training 6] [--anni-test 2] [--ensemble 10] [--seme 1]
                            Calibra i parametri in walk-forward e li salva in aegis.toml
-                           (--crash-calo 0.12 --crash-esposizione 0.2: crash guard; calo 0 = spento)
+                           (--crash-calo 0.12 --crash-esposizione 0.2: crash guard; calo 0 = spento;
+                            --crash-calibrato: soglie scelte dalla calibrazione in ogni finestra)
   modello                  Qualita' out-of-sample del modello probabilistico
   montecarlo [--anni N] [--percorsi N]
                            Distribuzione dei risultati futuri (block bootstrap)
@@ -85,7 +86,8 @@ fn parse_args() -> Args {
     while i < raw.len() {
         let x = &raw[i];
         if let Some(k) = x.strip_prefix("--") {
-            if k == "offline" {
+            // un'opzione seguita da un'altra "--opzione" e' un flag (es. --crash-calibrato --config x)
+            if k == "offline" || raw.get(i + 1).is_some_and(|n| n.starts_with("--")) {
                 a.flags.push(k.to_string());
             } else if i + 1 < raw.len() {
                 a.opt.insert(k.to_string(), raw[i + 1].clone());
@@ -420,6 +422,9 @@ fn cmd_calibra(pn: &panel::Panel, st: &mut Settings, a: &Args, cfg: &Path) -> Re
     }
     if let Some(b) = a.usize("bagging") {
         obj.bags = b.min(20);
+    }
+    if a.flags.iter().any(|f| f == "crash-calibrato") || a.opt.contains_key("crash-calibrato") {
+        obj.crash_search = true;
     }
     if a.opt.contains_key("crash-calo") || a.opt.contains_key("crash-esposizione") {
         let d = Params::default();
