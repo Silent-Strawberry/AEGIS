@@ -10,6 +10,11 @@ pub fn pct(x: f64) -> String {
     if x.is_finite() { format!("{:+.2}%", x * 100.0) } else { "n/d".into() }
 }
 
+/// Quantita' leggibile: senza decimali se intera, altrimenti fino a 6 decimali.
+pub fn fmt_qty(q: f64) -> String {
+    if (q - q.round()).abs() < 1e-9 { format!("{:.0}", q) } else { format!("{:.6}", q).trim_end_matches('0').to_string() }
+}
+
 pub fn pctu(x: f64) -> String {
     if x.is_finite() { format!("{:.1}%", x * 100.0) } else { "n/d".into() }
 }
@@ -244,11 +249,11 @@ pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
         let ss = sym_stats(pn, st, *s, t);
         invested += v;
         println!(
-            "{:<9} {:>5.1}% {:>10.2} {:>8.0} {:>10.2} {:>10} {:>8} {:>7} {:>7} {:>4}/{}",
+            "{:<9} {:>5.1}% {:>10.2} {:>8} {:>10.2} {:>10} {:>8} {:>7} {:>7} {:>4}/{}",
             pn.syms[*s],
             v / eq * 100.0,
             v * k,
-            (q.qty * fa * k).floor(),
+            fmt_qty(st.costs.shown_qty(q.qty * fa * k)),
             px / fa,
             if q.stop > 0.0 { format!("{:.2}", q.stop / fa) } else { "-".into() },
             pct(px / (q.cost / q.qty) - 1.0),
@@ -276,10 +281,10 @@ pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
                 continue;
             }
             println!(
-                "  {} {:<9} ~{:>6.0} azioni (~{:>10.2}) -> peso obiettivo {:>5.1}%  [{}]{}",
+                "  {} {:<9} ~{:>6} azioni (~{:>10.2}) -> peso obiettivo {:>5.1}%  [{}]{}",
                 if delta > 0.0 { "COMPRA" } else { "VENDI " },
                 pn.syms[s],
-                (delta.abs() / (px / pn.adj(s, t))).floor(),
+                fmt_qty(st.costs.shown_qty(delta.abs() / (px / pn.adj(s, t)))),
                 delta.abs(),
                 o.target_value / eq * 100.0,
                 o.reason.name(),

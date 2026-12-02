@@ -5,7 +5,7 @@ import { jobConsole } from '../console.js';
 
 export const title = 'Analizza un titolo';
 
-const EXAMPLES = { 'aegis.toml': ['AAPL', 'MSFT', 'NVDA', 'SPY'], 'aegis_europa.toml': ['ENI.MI', 'ASML.AS', 'SAP.DE', 'MC.PA'] };
+const EXAMPLES = { 'aegis.toml': ['AAPL', 'MSFT', 'NVDA', 'SPY'], 'aegis_europa.toml': ['ENI.MI', 'ASML.AS', 'SAP.DE', 'MC.PA'], 'aegis_crypto.toml': ['BTC-USD', 'ETH-USD', 'SOL-USD', 'XRP-USD'] };
 
 export async function mount(root, { signal } = {}) {
   const input = textInput({ placeholder: 'es. AAPL, ENI.MI, ASML.AS' });

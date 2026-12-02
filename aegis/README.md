@@ -12,21 +12,31 @@ AEGIS è un bot quantitativo per azioni ed ETF scritto in **Rust**. Nasce dalla 
 ## Avvio rapido
 
 **Con l'interfaccia grafica (consigliato).** Il collegamento **AEGIS** sul desktop apre `app\AEGIS.Desktop.exe`: una finestra con la stessa grafica di BotMercati (tema scuro, barra laterale, schede, grafici) che avvia da sola il motore di AEGIS e lo chiude quando la chiudi.
-- **Paper trading**: valore, rendimento contro l'indice, grafico, posizioni, ordini per la prossima apertura e operazioni; pulsante per avviarne uno nuovo.
-- **Segnali**: portafoglio del modello riscalato sul tuo capitale, ordini, gruppi correlati e protezioni attive.
-- **Analizza un titolo**, **Simulazioni** (backtest con grafico, Monte Carlo, qualità del modello, verifiche) e **Strumenti** (aggiornamento dati, calibrazione, guida).
-- In alto: cambio mercato **USA / EUROPA**, data degli ultimi dati, regime di mercato e **Aggiorna dati**; il pannello **Attività** elenca i comandi in corso.
+- **Controllo bot** (come la dashboard di aegis-trader): **Avvia bot / Metti in pausa / Aggiorna ora / Kill-Switch**, stato e prossimo ciclo, indicatori (valore con prezzi live, guadagno totale, guadagno di oggi, liquidità, calo massimo, indice), curva del capitale, posizioni con prezzi in diretta e **registro eventi** (acquisti, vendite, nuovi studi, errori). Il bot lavora **solo in simulazione**: non si collega a broker o exchange.
+- **Simulazione che impara**: il bot parte da una data del passato senza conoscere il futuro, ogni periodo ristudia il mercato usando solo i dati già visti, investe con quello che ha imparato e poi studia i propri errori (vedi sotto).
+- **Paper trading** con parametri fissi, **Segnali** per il tuo capitale, **Analizza un titolo**, **Backtest e verifiche** (backtest con grafico, Monte Carlo, qualità del modello, test automatici) e **Strumenti** (aggiornamento dati, calibrazione, guida).
+- In alto: cambio mercato **USA / CRYPTO / EUROPA**, data degli ultimi dati, regime di mercato e **Aggiorna dati**; l'icona ₿ nella barra laterale porta direttamente al bot sulle crypto; il pannello **Attività** elenca i comandi in corso.
 
 I comandi lunghi girano in background come processi separati: puoi cambiare vista mentre finiscono e fermarli con **Interrompi**. Il motore ascolta solo su `127.0.0.1` (porta 8791), quindi non è raggiungibile da altri computer. Senza il Runtime WebView2 (già presente in Windows 10/11 aggiornati) l'interfaccia si apre nel browser predefinito. In alternativa: `aegis server --apri`.
 
 Per ricompilare la finestra serve il .NET 8 SDK: `dotnet publish desktop -c Release -o app`.
+
+### Il bot che impara (simulazione)
+
+`aegis simula [--da AAAA-MM-GG] [--capitale X] [--mesi 24] [--prove 2000]` crea un conto simulato che avanza nel tempo:
+1. alla prima data studia il mercato usando solo il passato (la stessa ricerca dei parametri di `calibra`, con l'ensemble);
+2. investe con quello che ha imparato, giorno per giorno, con costi, tasse e zainetto;
+3. ogni `--mesi` mesi ristudia il mercato, sempre solo sul passato, e cambia strategia se ha imparato qualcosa di meglio, **senza vendere tutto**;
+4. alla fine studia i propri errori: periodi in cui ha reso meno dell'indice, quante previsioni di rialzo del modello si sono avverate, il calo peggiore, le operazioni peggiori e migliori, e cosa ha cambiato a ogni studio.
+
+Lo stato (le date e i parametri imparati) resta in `simulazione_<mercato>.json`: con `aegis simula --continua`, che il bot esegue da solo a ogni ciclo, il conto avanza sui dati nuovi e ristudia il mercato quando un periodo finisce. È una simulazione onesta "in avanti": a nessuna data usa informazioni del futuro.
 
 **Con il menu testuale.** Fai doppio clic su `aegis.exe`. Si apre una finestra con un menu numerato (con `I` apri anche l'interfaccia grafica):
 - `1` segnali, `2` paper trading, `3` analisi di un titolo;
 - `4` backtest, `5` Monte Carlo, `6` qualità del modello, `7` verifica automatica;
 - `8` aggiorna i dati, `9` nuovo paper trading, `10` calibrazione.
 
-Con `M` passi da un mercato all'altro (USA / Europa, cioè `aegis.toml` / `aegis_europa.toml`). Con `C` scrivi un comando libero. Un errore non chiude la finestra.
+Con `M` passi da un mercato all'altro (USA / Crypto / Europa, cioè `aegis.toml` / `aegis_crypto.toml` / `aegis_europa.toml`). Con `C` scrivi un comando libero. Un errore non chiude la finestra.
 
 **Da PowerShell, dentro la cartella AEGIS:**
 
@@ -246,6 +256,32 @@ Griglia di impostazioni della calibrazione provata su asus-rog. Regola: una modi
 | Ensemble 5 + 5000 prove | 10,3% | 8,9% |
 
 Solo l'ensemble di 5 migliora entrambi, con meno variabilità tra semi: il peggiore dei 5 semi passa da 8,9% a 10,1%. Le altre varianti migliorano un universo e peggiorano l'altro, quindi non sono state adottate. Ora `aegis_europa.toml` contiene `training_years = 4` e `ensemble_size = 5`, e `calibra` (anche dal menu) usa questi valori in automatico.
+
+### Aggiornamento del 02/12/2026: dati nuovi, azioni intere reali, simulazione che impara
+
+Con i dati scaricati il 02/12/2026 (fattori di rettifica per seduta, quindi azioni intere calcolate sul prezzo davvero quotato) il walk-forward europeo con **10.000 €** fa **+8,9% / +9,5% / +10,1%** (3 semi, media 9,5%) contro +8,3% lordo e **+7,2% netto** dell'indice; senza i 6 titoli migliori 8,2% / 9,6% / 8,2%. Con **100.000 €** il seme 1 sale da 8,9% a **+10,4%**. La differenza è un costo reale dei conti piccoli: azioni intere di titoli cari (Hermès supera i 2.000 € ad azione) e commissioni minime impediscono di dare a ogni titolo il peso giusto. Con un conto piccolo conviene un broker con commissione fissa bassa o con azioni frazionate.
+
+**Simulazione che impara** (dati al 02/12/2026, 2000 prove, studio ogni 24 mesi, 10.000 €):
+
+| Mercato | Bot che impara | Indice (lordo) | Calo massimo bot / indice |
+|---|---|---|---|
+| Europa (dal 06/2013, 3 semi) | **+8,5% / +11,4% / +11,0%** (media 10,3%) | +8,3% (+7,2% netto) | -31% / -36% |
+| Europa senza i 6 titoli migliori (3 semi) | +12,8% / +12,1% / +11,8% | +6,9% (periodo più breve) | -26% / -36% |
+| USA (dal 01/2009, universo con survivorship) | +19,3% l'anno | +13,8% (SPY) | -25% / -34% |
+| Crypto (dal 11/2019, studio ogni 12 mesi) | +21,8% l'anno | +35,4% (Bitcoin; +29,0% netto tasse 33%) | -46% / -74% |
+
+**Ogni quanti mesi ristudiare** (Europa, media di 3 semi; tra parentesi il controllo senza i 6 titoli migliori): ogni 6 mesi 9,2% (8,1%), ogni 12 mesi 9,8% (9,8%) ma molto variabile da un seme all'altro (6,6–13,7%), **ogni 24 mesi 10,3% (12,2%)**. Ristudiare troppo spesso insegue il rumore: con pochi dati nuovi i parametri cambiano molto da uno studio all'altro (per esempio da 12 a 4 titoli e ritorno) e il bot paga commissioni e tasse per cambiare idea. Per questo il valore predefinito è 24 mesi; per le crypto, con uno storico breve, 12 mesi.
+
+### Crypto (`aegis_crypto.toml`)
+
+30 cripto in euro, comprese alcune un tempo tra le prime e poi crollate (EOS, NEO, DASH, WAVES, IOTA, BAT…) per non premiare solo i sopravvissuti. Il bot opera dal lunedì al venerdì: le barre del weekend confluiscono nel lunedì (rendimento, massimo e minimo), così le statistiche annuali restano su 252 sedute e gli stop sono valutati in modo prudente. Tassazione italiana delle cripto-attività al **33%** (dal 2026), commissione da exchange 0,15% senza minimo, quote frazionarie. **Solo simulazione**: AEGIS non si collega a nessun exchange.
+
+| Crypto, walk-forward 2019–2026 | AEGIS | Bitcoin compra e tieni |
+|---|---|---|
+| Rendimento annuo | +12,5% (simulazione che impara con studio annuale: +21,8%) | +35,4% lordo / **+29,0% netto tasse** |
+| Calo massimo | **-51%** | -74% |
+
+**Lettura onesta.** Sulle crypto AEGIS dimezza quasi i crolli ma **non batte il Bitcoin**: in questo periodo il Bitcoin ha battuto quasi tutte le altre monete, e una strategia che le ruota paga commissioni e tasse a ogni cambio. Serve come strumento di studio e di controllo del rischio, non come promessa di battere il Bitcoin.
 
 ### USA (`aegis.toml`)
 
@@ -476,6 +512,8 @@ Se usi `--offline` senza aver mai scaricato i cambi necessari, AEGIS si ferma co
 | `paper.rs` | Paper trading deterministico |
 | `stress.rs` | Mercati sintetici e verifiche |
 | `metrics.rs` | CAGR, Sharpe, Sortino, drawdown, Calmar, statistiche delle operazioni |
+| `learn.rs` | Simulazione che impara: studi successivi solo sul passato, parametri che cambiano nel tempo, studio degli errori |
+| `bot.rs` | Bot in esecuzione continua (in simulazione): cicli, registro eventi, prezzi live |
 | `server.rs` | Comando `server`: interfaccia grafica locale (pagina incorporata da `gui/`), API JSON e comandi in background |
 
 Fuori da `src/`: `gui/` contiene la pagina web (stile, componenti, grafici e formattazione presi da BotMercati, viste di AEGIS) e `desktop/` la finestra Windows (WinForms + WebView2, sul modello di BotMercati.Desktop).

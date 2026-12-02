@@ -167,6 +167,37 @@ fn write_csv_to(p: &Path, s: &Series) -> Result<(), String> {
     Ok(())
 }
 
+/// Giorno della settimana: 0 = lunedi' ... 5 = sabato, 6 = domenica (1970-01-01 era giovedi').
+pub fn weekday(day: i64) -> i64 {
+    (day + 3).rem_euclid(7)
+}
+
+/// Fonde le barre di sabato e domenica nella barra del lunedi' successivo: il rendimento del weekend
+/// finisce nel lunedi', massimo e minimo comprendono il weekend (stop valutati in modo prudente),
+/// l'apertura resta quella del lunedi' (prezzo a cui il bot esegue). Un weekend finale senza lunedi'
+/// viene scartato.
+pub fn fold_weekends(s: &mut Series) {
+    let mut out: Vec<Candle> = Vec::with_capacity(s.candles.len());
+    let mut pend: Option<(f64, f64, f64)> = None; // (massimo, minimo, dividendo)
+    for c in s.candles.iter() {
+        if weekday(c.day) >= 5 {
+            let p = pend.get_or_insert((c.high, c.low, 0.0));
+            p.0 = p.0.max(c.high);
+            p.1 = p.1.min(c.low);
+            p.2 = 1.0 - (1.0 - p.2) * (1.0 - c.div);
+            continue;
+        }
+        let mut c = *c;
+        if let Some((hi, lo, dv)) = pend.take() {
+            c.high = c.high.max(hi);
+            c.low = c.low.min(lo);
+            c.div = 1.0 - (1.0 - c.div) * (1.0 - dv);
+        }
+        out.push(c);
+    }
+    s.candles = out;
+}
+
 /// Giorno di borsa di un timestamp Yahoo. Yahoo marca ogni barra con l'inizio della seduta in
 /// ora locale, ma `gmtoffset` e' quello del momento del download: con l'ora legale l'errore e'
 /// di +-1 ora, e per i cambi (barre a mezzanotte di Londra) spostava la data al giorno prima,
@@ -394,6 +425,26 @@ mod tests {
         assert_eq!(cache_path(d, "COST"), d.join("COST.csv"));
         assert_eq!(cache_path(d, "CONT.MI"), d.join("CONT.MI.csv"));
         assert_eq!(cache_path(d, "COMP"), d.join("COMP.csv"));
+    }
+
+    #[test]
+    fn weekends_fold_into_monday() {
+        // 2026-11-27 venerdi', 28 sabato, 29 domenica, 30 lunedi'
+        let d = |s: &str| date_to_day(s).unwrap();
+        assert_eq!(weekday(d("2026-11-30")), 0);
+        assert_eq!(weekday(d("2026-11-29")), 6);
+        let mk = |day, lo: f64, hi: f64| Candle { day, open: 100.0, high: hi, low: lo, close: 100.0, volume: 1.0, div: 0.0, adj: 1.0 };
+        let mut s = Series {
+            symbol: "BTC-USD".into(),
+            candles: vec![mk(d("2026-11-27"), 99.0, 101.0), mk(d("2026-11-28"), 90.0, 102.0), mk(d("2026-11-29"), 95.0, 110.0), mk(d("2026-11-30"), 98.0, 103.0)],
+            ..Default::default()
+        };
+        fold_weekends(&mut s);
+        assert_eq!(s.candles.len(), 2);
+        assert_eq!(s.candles[1].day, d("2026-11-30"));
+        assert_eq!(s.candles[1].low, 90.0);
+        assert_eq!(s.candles[1].high, 110.0);
+        assert_eq!(s.candles[1].open, 100.0);
     }
 
     #[test]

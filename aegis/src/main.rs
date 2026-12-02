@@ -2,11 +2,13 @@
 //! Fusione e riscrittura in Rust di aegis-trader (Python) e BotMercati (C#).
 
 mod analysis;
+mod bot;
 mod config;
 mod data;
 mod engine;
 mod fx;
 mod indicators;
+mod learn;
 mod metrics;
 mod model;
 mod montecarlo;
@@ -46,6 +48,9 @@ COMANDI
                            Distribuzione dei risultati futuri (block bootstrap)
   paper avvia [--capitale X] [--da AAAA-MM-GG]
   paper stato              Paper trading: posizioni, P&L e ordini per domani
+  simula [--da AAAA-MM-GG] [--capitale X] [--mesi 6] [--prove 1000] [--continua]
+                           Simulazione che impara: ogni N mesi ristudia il mercato (solo sul passato),
+                           ricalibra e continua a investire; poi studia i propri errori
   verifica                 Test automatici su mercati sintetici (look-ahead, rumore, ecc.)
   server [--porta 8791] [--apri]
                            Interfaccia grafica nel browser (la usa anche AEGIS.Desktop)
@@ -137,6 +142,12 @@ impl Args {
 fn load_series(st: &Settings, max_age: u64, offline: bool) -> Vec<data::Series> {
     let dir = Path::new(&st.data_dir);
     let mut series = data::load_many(&st.all_symbols(), dir, max_age, offline);
+    if st.weekdays_only {
+        // crypto: il bot opera dal lunedi' al venerdi'; il weekend confluisce nella barra del lunedi'
+        for s in series.iter_mut().filter(|s| s.symbol != st.universe.vix) {
+            data::fold_weekends(s);
+        }
+    }
     if !st.base_currency.is_empty() {
         eprintln!("Converto i prezzi in {} con i cambi storici giornalieri...", st.base_currency.to_uppercase());
         fx::convert_all(&mut series, &st.base_currency, &st.universe.currencies, &[st.universe.vix.clone()], dir, max_age, offline);
@@ -634,6 +645,27 @@ fn real_main() -> Result<(), String> {
         "server" | "gui" | "interfaccia" => {
             let port = a.usize("porta").unwrap_or(8791).clamp(1024, 65535) as u16;
             server::run(port, a.flags.iter().any(|f| f == "apri"))?;
+        }
+        "simula" => {
+            if let Some(e) = a.usize("ensemble") {
+                st.ensemble_size = e.clamp(1, 20);
+            }
+            if let Some(y) = a.usize("anni-training") {
+                st.training_years = y.max(2);
+            }
+            let pn = prepare(&st, offline)?;
+            let rep = learn::run(
+                &pn,
+                &st,
+                &cfg,
+                a.opt.get("da").cloned(),
+                a.f64("capitale").unwrap_or(st.capital),
+                a.usize("mesi").unwrap_or(6),
+                a.usize("prove").unwrap_or(1000),
+                a.usize("seme").unwrap_or(1) as u64,
+                a.flags.iter().any(|f| f == "continua"),
+            )?;
+            learn::print(&rep);
         }
         "verifica" => {
             if !cmd_verifica(&st) {

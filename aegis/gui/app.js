@@ -7,8 +7,9 @@ import { date, num } from './format.js';
 
 const $ = id => document.getElementById(id);
 const NAV = [
-  ['pannello', 'Paper trading', 'gauge'], ['segnali', 'Segnali', 'compass'], ['analizza', 'Analizza un titolo', 'line-chart'],
-  ['simulazioni', 'Simulazioni', 'flask'], ['strumenti', 'Strumenti', 'settings'],
+  ['controllo', 'Controllo bot', 'gauge'], ['simulazione', 'Simulazione che impara', 'flask'], ['pannello', 'Paper trading', 'book'],
+  ['segnali', 'Segnali', 'compass'], ['analizza', 'Analizza un titolo', 'line-chart'], ['laboratorio', 'Backtest e verifiche', 'terminal'],
+  ['strumenti', 'Strumenti', 'settings'],
 ];
 
 // ---------------- barra laterale e router ----------------
@@ -17,15 +18,21 @@ const titleEl = h('h1', { text: '' });
 for (const [name, title, ic] of NAV) {
   $('nav').append(h('a', { attrs: { href: `#/${name}`, title, 'aria-label': title }, dataset: { view: name } }, icon(ic, 22)));
 }
+// categoria Crypto: passa al mercato crypto e apre il controllo del bot
+const cryptoLink = h('a', { class: 'rail-crypto', attrs: { href: '#/controllo', title: 'Crypto', 'aria-label': 'Crypto' }, on: { click: e => {
+  const c = marketList().find(m => /crypto/i.test(m.file));
+  if (c) { e.preventDefault(); setMarket(c.file); location.hash = '#/controllo'; }
+} } }, icon('bitcoin', 22));
+$('nav').append(h('div', { class: 'rail-sep' }), cryptoLink);
 let viewAbort = null; let navToken = 0;
 async function route() {
   const name = location.hash.replace(/^#\/?/, '').split('/')[0];
-  if (!NAV.some(n => n[0] === name)) { location.replace('#/pannello'); return; }
+  if (!NAV.some(n => n[0] === name)) { location.replace('#/controllo'); return; }
   const mine = ++navToken;
   viewAbort?.abort();
   viewAbort = new AbortController();
   view.replaceChildren();
-  for (const a of $('nav').children) {
+  for (const a of $('nav').querySelectorAll('a[data-view]')) {
     const active = a.dataset.view === name;
     a.classList.toggle('active', active);
     if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
@@ -55,6 +62,7 @@ const logToggle = h('button', { class: 'btn btn-ghost', attrs: { type: 'button' 
 $('topbar').append(titleEl, marketSwitch, regimePill, lastUpdate, updateBtn, logToggle);
 
 function renderMarkets() {
+  cryptoLink.classList.toggle('active', /crypto/i.test(market()));
   marketSwitch.replaceChildren(...marketList().map(m => h('button', {
     class: m.file === market() ? 'active' : '', attrs: { type: 'button', role: 'radio', 'aria-checked': String(m.file === market()), title: m.file }, text: m.nome.toUpperCase(),
     on: { click: () => setMarket(m.file) },
