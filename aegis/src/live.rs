@@ -43,6 +43,12 @@ pub struct LiveState {
     pub attivo: bool,
     /// Massimo capitale che il bot puo' gestire sul conto (0 = tutto il conto).
     pub budget: f64,
+    /// Importo massimo di un singolo ordine (0 = nessun limite oltre al budget).
+    #[serde(default)]
+    pub max_ordine: f64,
+    /// Ordini inviati al massimo in un giorno (0 = nessun limite).
+    #[serde(default)]
+    pub max_ordini_giorno: u32,
     pub proposte: Vec<Proposal>,
     pub storico: Vec<Record>,
 }
@@ -180,8 +186,17 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
         if p.lato != "COMPRA" && p.lato != "VENDI" {
             continue;
         }
-        if s.budget > 0.0 && p.lato == "COMPRA" && p.importo > s.budget {
-            done.push(Record { t: now(), broker: s.broker.clone(), lato: p.lato, titolo: p.titolo, importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: "importo oltre il budget".into() });
+        let refuse = if s.budget > 0.0 && p.lato == "COMPRA" && p.importo > s.budget {
+            Some("importo oltre il budget".to_string())
+        } else if s.max_ordine > 0.0 && p.importo > s.max_ordine {
+            Some(format!("importo oltre il massimo per ordine ({:.2})", s.max_ordine))
+        } else if s.max_ordini_giorno > 0 && sent_today(&s.storico, &done) >= s.max_ordini_giorno as usize {
+            Some(format!("raggiunto il limite di {} ordini al giorno", s.max_ordini_giorno))
+        } else {
+            None
+        };
+        if let Some(why) = refuse {
+            done.push(Record { t: now(), broker: s.broker.clone(), lato: p.lato, titolo: p.titolo, importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: why });
             continue;
         }
         let r = broker::place(&s.broker, &p.titolo, p.lato == "COMPRA", p.importo, p.quantita);
@@ -199,6 +214,13 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
     }
     save(cfg, &s)?;
     Ok(done)
+}
+
+/// Ordini gia' inviati oggi (ora locale), compresi quelli di questo invio.
+fn sent_today(storico: &[Record], done: &[Record]) -> usize {
+    let today = chrono::Local::now().date_naive();
+    let day = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).date_naive());
+    storico.iter().chain(done.iter()).filter(|r| r.esito == "INVIATO" && day(r.t) == Some(today)).count()
 }
 
 pub fn reject(cfg: &Path, ids: &[String]) -> Result<(), String> {
@@ -236,7 +258,8 @@ pub fn status(cfg: &Path) -> Value {
         Value::Null
     };
     json!({
-        "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "budget": s.budget, "conto": account, "azioniIntere": broker::whole_shares(&s.broker),
+        "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
+        "modoGenerale": crate::gui_api::mode(), "conto": account, "azioniIntere": broker::whole_shares(&s.broker),
         "soldiVeri": broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false),
         "proposte": s.proposte, "storico": s.storico.iter().rev().take(100).cloned().collect::<Vec<_>>(),
         "simulazione": crate::bot::read_report(cfg).is_some(),

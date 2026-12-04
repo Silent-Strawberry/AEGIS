@@ -1,0 +1,228 @@
+// Panoramica (ex Controllo bot, come la dashboard di aegis-trader): stato e comandi del bot, avvisi, notizie
+// in tempo reale, valori live, curva, posizioni e diario del mercato con tutte le azioni del bot.
+import { get, post, withMarket, market, marketName, isReal, nameOf, marketList } from '../api.js';
+import { h, card, table, btn, openModal, confirmModal, toast } from '../ui.js';
+import { lineChart, autoRedraw } from '../charts.js';
+import { pct, pctSigned, num, date, dateTime, tone, qty } from '../format.js';
+import { icon } from '../icons.js';
+import { money } from '../console.js';
+import { desc, css, journal, botEntries, BOT_KINDS } from '../widgets.js';
+
+export const title = 'Panoramica';
+
+function kpiBox(label) {
+  const value = h('div', { class: 'kpi-value', text: '—' });
+  const sub = h('div', { class: 'kpi-sub' });
+  return { value, sub, el: h('div', { class: 'kpi' }, h('div', { class: 'kpi-label', text: label }), value, sub) };
+}
+
+export async function mount(root, { signal } = {}) {
+  const real = isReal();
+  root.append(desc(`Panoramica · ${marketName()}`, [
+    real
+      ? "Sei in modalità REALE: il bot continua a studiare il mercato in simulazione e, per i conti reali che hai attivato in Impostazioni conti, prepara gli ordini da approvare. Nessun ordine parte senza la tua conferma."
+      : "Sei in modalità SIMULAZIONE: il bot investe soldi finti seguendo il mercato vero, impara dai suoi errori e non tocca nessun conto reale.",
+    'Qui trovi in un colpo d\'occhio lo stato del bot, gli avvisi importanti, le notizie di mercato in tempo reale e il diario con tutto quello che il bot ha fatto.',
+  ]));
+
+  // ---- barra di controllo ----
+  const statusPill = h('span', { class: 'pill', text: 'IN PAUSA' });
+  const nextPill = h('span', { class: 'pill', text: '' });
+  const marketsPill = h('span', { class: 'pill', text: '' });
+  const startBtn = btn('Avvia bot', onStart, 'btn-primary');
+  const pauseBtn = btn('Metti in pausa', onPause, 'btn-ghost');
+  const cycleBtn = btn('Aggiorna ora', onCycle, 'btn-ghost');
+  const killBtn = btn('Kill-Switch', onKill, 'btn-danger');
+  const control = h('section', { class: 'card control-bar' },
+    h('div', { class: 'control-row' },
+      h('span', { class: `pill ${real ? 'pill-live' : 'pill-paper'}`, text: real ? 'REALE' : 'SIMULAZIONE' }), statusPill, nextPill, marketsPill,
+      h('div', { class: 'control-actions' }, startBtn, pauseBtn, cycleBtn, killBtn)),
+    h('div', { class: 'hint', text: "Ad ogni ciclo il bot aggiorna i dati, fa avanzare la simulazione che impara (ristudia il mercato quando un periodo finisce) e registra le operazioni nel diario qui sotto. In REALE prepara anche gli ordini per i conti attivi: partono solo quando li approvi." }));
+
+  // ---- avvisi e notizie ----
+  const alertsCard = card('Avvisi', { actions: [icon('bell', 16)] });
+  const alertsBox = h('div');
+  alertsCard.body.append(alertsBox);
+  const newsCard = card(`Notizie in tempo reale · ${marketName()}`, { actions: [btn('Aggiorna', () => loadNews(), 'btn-ghost')] });
+  const newsBox = h('div');
+  newsCard.body.append(newsBox);
+
+  // ---- indicatori, curva, posizioni ----
+  const k = { val: kpiBox('Valore (prezzi live)'), tot: kpiBox('Guadagno totale'), today: kpiBox('Oggi'), cash: kpiBox('Liquidità'), dd: kpiBox('Calo massimo'), idx: kpiBox('Indice') };
+  const kpis = h('div', { class: 'grid-kpi' }, Object.values(k).map(x => x.el));
+  const chartCard = card('Curva del capitale: bot contro indice');
+  const canvas = h('canvas', { class: 'chart' });
+  chartCard.body.append(h('div', { class: 'chart-wrap' }, canvas), h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'Bot AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), 'Indice compra e tieni')));
+  const posCard = card('Posizioni attuali (prezzi in diretta)');
+  const empty = h('div');
+  const realBox = h('div');
+  const diary = journal('Diario del mercato: tutte le azioni del bot', [], { kinds: BOT_KINDS.map(x => [x[0], x[1]]), filename: 'diario-bot-aegis.csv', emptyText: 'Nessuna azione registrata: avvia il bot.' });
+  root.append(control, realBox, h('div', { class: 'two-col' }, alertsCard.el, newsCard.el), empty, kpis, chartCard.el, posCard.el, diary.el);
+
+  let rep = null; let bot = null; let liveData = null; let mkt = null; let realState = null;
+
+  function paintBot() {
+    if (!bot) return;
+    const running = bot.inEsecuzione;
+    statusPill.textContent = bot.inCiclo ? 'CICLO IN CORSO' : running ? 'IN ESECUZIONE' : 'IN PAUSA';
+    statusPill.className = `pill ${bot.inCiclo ? 'pill-paper' : running ? 'pill-run' : ''}`;
+    nextPill.hidden = !running;
+    if (running) nextPill.textContent = bot.prossimoCicloTraSecondi === null || bot.prossimoCicloTraSecondi === undefined ? 'prossimo ciclo: ora' : `prossimo ciclo tra ${Math.ceil(bot.prossimoCicloTraSecondi / 60)} min`;
+    const managed = (bot.tuttiMercati ?? []).filter(m => m.gestito).map(m => m.nome);
+    marketsPill.textContent = managed.length ? `Mercati: ${managed.join(', ')}` : 'Nessun mercato gestito';
+    startBtn.hidden = running; pauseBtn.hidden = !running;
+    diary.update(botEntries(bot.eventi, nameOf));
+  }
+
+  // ---- avvisi: calcolati da stato del mercato, bot, posizioni e conti ----
+  function paintAlerts() {
+    const list = [];
+    const add = (cls, ic, text, when) => list.push({ cls, ic, text, when });
+    if (mkt?.crashGuard) add('loss', 'alert-triangle', 'CRASH GUARD ATTIVO: il mercato è crollato rapidamente, il bot ha ridotto l\'esposizione.');
+    if (/CRISI|RISK-OFF/.test(mkt?.regime ?? '')) add('warn', 'alert-triangle', `Regime di mercato ${mkt.regime}: il bot investe meno del solito per proteggere il capitale.`);
+    if (mkt?.datiAl && (Date.now() - Date.parse(mkt.datiAl)) / 86400000 > 4) add('warn', 'refresh', `I dati di ${marketName()} sono fermi al ${date(mkt.datiAl)}: premi "Aggiorna dati".`);
+    if (bot && !bot.inEsecuzione) add('info', 'info', 'Il bot è in pausa: premi "Avvia bot" per farlo lavorare in automatico.');
+    const dayAgo = Date.now() / 1000 - 86400;
+    for (const e of (bot?.eventi ?? []).filter(x => x.t > dayAgo && (x.tipo === 'errore' || x.tipo === 'kill')).slice(0, 4)) add('loss', 'alert-triangle', `${e.mercato ? nameOf(e.mercato) + ': ' : ''}${e.testo}`, e.t * 1000);
+    for (const e of (bot?.eventi ?? []).filter(x => x.t > dayAgo && x.tipo === 'studio').slice(0, 2)) add('info', 'flask', e.testo, e.t * 1000);
+    for (const p of liveData?.posizioni ?? []) {
+      if (typeof p.variazioneOggi === 'number' && Math.abs(p.variazioneOggi) >= 0.04) add(p.variazioneOggi > 0 ? 'gain' : 'warn', 'line-chart', `${p.titolo} ${pctSigned(p.variazioneOggi, 1)} oggi.`);
+      if (typeof p.pnl === 'number' && p.pnl <= -0.15) add('loss', 'alert-triangle', `${p.titolo} perde il ${pct(-p.pnl, 0)} dal prezzo di carico: vicino agli stop di protezione.`);
+    }
+    if (rep?.curva?.length) {
+      const vals = rep.curva.map(x => x.aegis);
+      const dd = vals[vals.length - 1] / Math.max(...vals) - 1;
+      if (dd <= -0.1) add('warn', 'alert-triangle', `Il conto simulato è ${pct(-dd, 1)} sotto il suo massimo.`);
+    }
+    if (realState?.proposte?.length) add('warn', 'wallet', `${realState.proposte.length} ordini del conto reale aspettano la tua approvazione in Impostazioni conti.`);
+    if (real && realState && !realState.attivo) add('info', 'wallet', `Modalità REALE, ma il conto reale di ${marketName()} non è attivo: nessun ordine verrà preparato.`);
+    const order = { loss: 0, warn: 1, gain: 2, info: 3 };
+    list.sort((a, b) => order[a.cls] - order[b.cls]);
+    alertsBox.replaceChildren(...(list.length ? list.map(a => h('div', { class: `alert-row ${a.cls}` }, icon(a.ic, 16),
+      h('div', null, h('div', { class: 'alert-text', text: a.text }), a.when ? h('div', { class: 'alert-time', text: dateTime(a.when) }) : null)))
+      : [h('div', { class: 'empty', text: 'Nessun avviso: tutto tranquillo.' })]));
+  }
+
+  async function loadNews() {
+    newsBox.replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Caricamento…'));
+    try {
+      const d = await get(withMarket('/api/news'), { quiet: true, signal, timeoutMs: 30000 });
+      const items = (d.notizie ?? []).map(n => ({ ...n, ts: Date.parse(n.data ?? '') || 0 })).sort((a, b) => b.ts - a.ts).slice(0, 25);
+      newsBox.replaceChildren(items.length ? h('ul', { class: 'news-list' }, items.map(n => h('li', { class: 'news-item' },
+        h('a', { attrs: { href: n.link, target: '_blank', rel: 'noopener noreferrer' }, text: n.titolo }),
+        h('div', { class: 'news-meta', text: `${n.fonte || 'fonte sconosciuta'}${n.ts ? ' · ' + dateTime(n.ts) : ''}` }))))
+        : h('div', { class: 'empty', text: 'Nessuna notizia recente.' }),
+      h('div', { class: 'hint', text: `Fonte: Google News, ricerca "${d.ricerca}". Aggiornate ogni 5 minuti.` }));
+    } catch (e) {
+      if (e?.code === 'aborted') return;
+      newsBox.replaceChildren(h('div', { class: 'empty', text: `Notizie non disponibili: ${e.message}` }));
+    }
+  }
+
+  async function loadBot() {
+    try { bot = await get('/api/bot', { quiet: true, signal }); paintBot(); paintAlerts(); } catch { /* offline */ }
+  }
+  async function loadMkt() {
+    try { mkt = await get(withMarket('/api/mercato'), { quiet: true, signal }); paintAlerts(); } catch { /* mostrato nella barra in alto */ }
+  }
+  async function loadReal() {
+    if (!real) { realBox.replaceChildren(); return; }
+    // in REALE: stato del conto reale di ogni mercato con le chiavi inserite
+    const rows = await Promise.all(marketList().map(async m => {
+      try { return { m, d: await get(`/api/reale?m=${encodeURIComponent(m.file)}`, { quiet: true, signal, timeoutMs: 60000 }) }; } catch { return { m, d: null }; }
+    }));
+    realState = rows.find(r => r.m.file === market())?.d ?? null;
+    const c = card('Conti reali');
+    c.body.append(table([
+      { label: 'Mercato', value: r => r.m.nome },
+      { label: 'Conto', value: r => r.d?.brokers?.find(b => b.id === r.d.broker)?.nome ?? '—' },
+      { label: 'Stato', value: r => (!r.d ? '—' : h('span', { class: r.d.attivo ? (r.d.soldiVeri ? 'loss' : 'warn') : 'muted', text: r.d.attivo ? (r.d.soldiVeri ? 'ATTIVO (soldi veri)' : 'ATTIVO (conto di prova)') : 'non attivo' })) },
+      { label: 'Valore', num: true, value: r => (r.d?.conto?.ok ? money(r.d.conto.valore, r.d.conto.valuta) : r.d?.conto?.errore ? 'errore' : '—') },
+      { label: 'Ordini da approvare', num: true, value: r => (r.d ? String(r.d.proposte?.length ?? 0) : '—') },
+    ], rows));
+    c.body.append(h('div', { class: 'form-actions' }, h('a', { class: 'btn btn-primary', attrs: { href: '#/conti' }, text: 'Vai a Impostazioni conti' })));
+    realBox.replaceChildren(c.el);
+    paintAlerts();
+  }
+
+  async function loadRep() {
+    try { rep = await get(withMarket('/api/simulazione'), { quiet: true, signal }); } catch { rep = null; }
+    const has = rep && rep.attiva !== false && rep.curva;
+    empty.replaceChildren(has ? '' : h('section', { class: 'card big-empty' },
+      h('h2', { text: `Il bot non ha ancora una simulazione per ${marketName()}` }),
+      h('p', { text: real ? 'Torna in SIMULAZIONE con l\'interruttore in alto e avviala in Impostazioni simulazioni: il bot parte senza sapere niente, studia il mercato solo sul passato e impara periodo dopo periodo.' : 'Avviala in Impostazioni simulazioni: il bot parte senza sapere niente, studia il mercato solo sul passato e impara periodo dopo periodo. Poi qui lo controlli in diretta.' }),
+      real ? null : h('a', { class: 'btn btn-primary', attrs: { href: '#/simulazioni' }, text: 'Vai a Impostazioni simulazioni' })));
+    kpis.hidden = !has; chartCard.el.hidden = !has; posCard.el.hidden = !has;
+    paintAlerts();
+    if (!has) return;
+    const cur = rep.valuta;
+    k.dd.value.textContent = pct(rep.maxDrawdown, 1); k.dd.value.className = 'kpi-value loss'; k.dd.sub.textContent = `peggior calo ${date(rep.peggiorCalo?.da)} → ${date(rep.peggiorCalo?.a)}`;
+    k.idx.value.textContent = pctSigned(rep.indiceRendimento, 1); k.idx.value.className = `kpi-value ${tone(rep.indiceRendimento)}`; k.idx.sub.textContent = `${rep.benchmark} dal ${date(rep.inizio)}`;
+    autoRedraw(canvas, () => lineChart(canvas, {
+      times: rep.curva.map(p => p.data),
+      series: [{ label: 'Bot', values: rep.curva.map(p => p.aegis), color: css('--accent') }, { label: rep.benchmark, values: rep.curva.map(p => p.benchmark), color: css('--text-3'), dashed: true }],
+      yFormat: v => money(v, cur, 0),
+    }), signal);
+    paintValues(null);
+  }
+
+  function paintValues(live) {
+    if (!rep?.curva) return;
+    const cur = rep.valuta;
+    const v = live?.valoreLive ?? rep.valore;
+    k.val.value.textContent = money(v, cur);
+    k.val.sub.textContent = live?.prezziLive ? `prezzi live su ${live.prezziLive} titoli · chiusura ${money(live.valoreChiusura, cur)}` : `alla chiusura del ${date(rep.fine)}`;
+    const tot = v - rep.capitale;
+    k.tot.value.textContent = money(tot, cur); k.tot.value.className = `kpi-value ${tone(tot)}`; k.tot.sub.textContent = `${pctSigned(tot / rep.capitale, 2)} da ${money(rep.capitale, cur, 0)}`;
+    const today = live?.pnlOggi;
+    k.today.value.textContent = today === undefined || today === null ? '—' : money(today, cur); k.today.value.className = `kpi-value ${tone(today)}`; k.today.sub.textContent = 'variazione delle posizioni rispetto a ieri';
+    k.cash.value.textContent = money(rep.liquidita, cur); k.cash.sub.textContent = `${pct(rep.liquidita / v, 1)} del capitale`;
+    const rows = live?.posizioni ?? rep.posizioni.map(p => ({ ...p, chiusura: p.ultimo, live: p.ultimo, variazioneOggi: null, inDiretta: false }));
+    posCard.body.replaceChildren(table([
+      { label: 'Titolo', value: p => p.titolo },
+      { label: 'Quantità', num: true, value: p => qty(p.azioni) },
+      { label: 'Prezzo medio', num: true, value: p => money(p.prezzoMedio, cur) },
+      { label: 'Live', num: true, value: p => h('span', { class: p.inDiretta ? '' : 'muted', text: money(p.live, cur) }) },
+      { label: 'Oggi', num: true, value: p => (p.variazioneOggi === null || p.variazioneOggi === undefined ? '—' : h('span', { class: tone(p.variazioneOggi), text: pctSigned(p.variazioneOggi, 2) })) },
+      { label: 'Valore', num: true, value: p => money(p.valore, cur) },
+      { label: 'Guadagno', num: true, value: p => h('span', { class: tone(p.pnl), text: pctSigned(p.pnl, 1) }) },
+    ], rows, { emptyText: 'Nessuna posizione: il bot è tutto in liquidità.' }));
+  }
+
+  async function loadLive() {
+    if (!rep?.curva || document.hidden) return;
+    try { liveData = await get(withMarket('/api/live'), { quiet: true, signal, timeoutMs: 60000 }); paintValues(liveData); paintAlerts(); } catch { /* prezzi live non disponibili */ }
+  }
+
+  async function onStart() {
+    const all = bot?.tuttiMercati ?? [];
+    const withSim = all.filter(m => m.simulazione);
+    if (!withSim.length) { toast('Avvia prima una simulazione in Impostazioni simulazioni.', 'warn'); if (!real) location.hash = '#/simulazioni'; return; }
+    const r = await openModal({
+      title: real ? 'Avviare il bot?' : 'Avviare il bot (in simulazione)?',
+      text: `Il bot gestirà: ${withSim.map(m => m.nome).join(', ')}. Ad ogni ciclo aggiorna i dati e fa avanzare la simulazione.${real ? ' Per i conti reali attivi prepara gli ordini, che partono solo se li approvi.' : ' Nessun ordine reale.'}`,
+      fields: [{ name: 'intervallo', label: 'Un ciclo ogni (minuti)', value: String(bot?.intervalloMinuti ?? 30) }],
+      validate: v => (!(Number(v.intervallo) >= 5) ? 'Almeno 5 minuti.' : null),
+      actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Avvia', kind: 'primary' }],
+    });
+    if (!r) return;
+    try { await post('/api/bot/avvia', { mercati: withSim.map(m => m.file), intervallo: Number(r.values.intervallo) }); toast('Bot avviato.', 'success'); loadBot(); } catch { /* errore mostrato */ }
+  }
+  async function onPause() { try { await post('/api/bot/pausa'); loadBot(); } catch { /* errore mostrato */ } }
+  async function onCycle() { try { await post('/api/bot/ciclo'); toast('Ciclo avviato: dati e simulazione in aggiornamento.', 'info'); loadBot(); } catch { /* errore mostrato */ } }
+  async function onKill() {
+    if (!(await confirmModal({ title: 'KILL-SWITCH', text: 'Ferma subito il bot e interrompe i comandi in corso. Le posizioni simulate restano come sono; per i conti reali attivi annulla anche gli ordini aperti.', confirmLabel: 'Ferma tutto', danger: true }))) return;
+    try { await post('/api/bot/kill'); toast('Bot fermato.', 'warn'); loadBot(); } catch { /* errore mostrato */ }
+  }
+
+  await Promise.all([loadBot(), loadRep(), loadMkt()]);
+  loadLive(); loadNews(); loadReal();
+  let lastCycle = bot?.ultimoCiclo;
+  const t1 = setInterval(async () => {
+    await loadBot();
+    if (bot?.ultimoCiclo !== lastCycle) { lastCycle = bot?.ultimoCiclo; await loadRep(); loadLive(); }
+  }, 5000);
+  const t2 = setInterval(loadLive, 60000);
+  const t3 = setInterval(() => { if (!document.hidden) loadNews(); }, 300000);
+  signal?.addEventListener('abort', () => { clearInterval(t1); clearInterval(t2); clearInterval(t3); }, { once: true });
+}

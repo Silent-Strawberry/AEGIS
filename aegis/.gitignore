@@ -27,3 +27,7 @@ aegis_vecchio*.exe
 app/
 desktop/bin/
 desktop/obj/
+
+# modalita SIMULAZIONE/REALE scelta nella pagina e backup locali
+aegis_modo.json
+/backup

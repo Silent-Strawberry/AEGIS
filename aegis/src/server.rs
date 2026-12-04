@@ -32,15 +32,18 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/charts.js", include_str!("../gui/charts.js"), "text/javascript; charset=utf-8"),
     ("/icons.js", include_str!("../gui/icons.js"), "text/javascript; charset=utf-8"),
     ("/console.js", include_str!("../gui/console.js"), "text/javascript; charset=utf-8"),
+    ("/widgets.js", include_str!("../gui/widgets.js"), "text/javascript; charset=utf-8"),
     ("/logo.svg", include_str!("../gui/logo.svg"), "image/svg+xml"),
+    ("/views/panoramica.js", include_str!("../gui/views/panoramica.js"), "text/javascript; charset=utf-8"),
+    ("/views/azioni.js", include_str!("../gui/views/azioni.js"), "text/javascript; charset=utf-8"),
+    ("/views/crypto.js", include_str!("../gui/views/crypto.js"), "text/javascript; charset=utf-8"),
+    ("/views/simulazioni.js", include_str!("../gui/views/simulazioni.js"), "text/javascript; charset=utf-8"),
+    ("/views/conti.js", include_str!("../gui/views/conti.js"), "text/javascript; charset=utf-8"),
     ("/views/pannello.js", include_str!("../gui/views/pannello.js"), "text/javascript; charset=utf-8"),
     ("/views/segnali.js", include_str!("../gui/views/segnali.js"), "text/javascript; charset=utf-8"),
     ("/views/analizza.js", include_str!("../gui/views/analizza.js"), "text/javascript; charset=utf-8"),
     ("/views/laboratorio.js", include_str!("../gui/views/laboratorio.js"), "text/javascript; charset=utf-8"),
-    ("/views/controllo.js", include_str!("../gui/views/controllo.js"), "text/javascript; charset=utf-8"),
-    ("/views/reale.js", include_str!("../gui/views/reale.js"), "text/javascript; charset=utf-8"),
-    ("/views/simulazione.js", include_str!("../gui/views/simulazione.js"), "text/javascript; charset=utf-8"),
-    ("/views/strumenti.js", include_str!("../gui/views/strumenti.js"), "text/javascript; charset=utf-8"),
+    ("/views/impostazioni.js", include_str!("../gui/views/impostazioni.js"), "text/javascript; charset=utf-8"),
 ];
 
 // ---------------------------------------------------------------- lavori in background
@@ -260,7 +263,9 @@ fn bot_cycle(state: &Shared) {
             Err(e) => state.lock().unwrap().bot.log("errore", &m, format!("simulazione: {e}")),
         }
         // conto reale: prepara gli ordini, che partono solo dopo l'approvazione dell'utente
-        if crate::live::load(&cfg).attivo {
+        if crate::live::load(&cfg).attivo && !crate::gui_api::is_real() {
+            state.lock().unwrap().bot.log("info", &m, "conto reale attivo ma AEGIS e' in SIMULAZIONE: nessun ordine preparato");
+        } else if crate::live::load(&cfg).attivo {
             match crate::live::propose(&cfg) {
                 Ok(s) if !s.proposte.is_empty() => state.lock().unwrap().bot.log("reale", &m, format!("{} ordini da approvare nella vista Conto reale", s.proposte.len())),
                 Ok(_) => state.lock().unwrap().bot.log("reale", &m, "conto reale gia' allineato al bot: nessun ordine"),
@@ -457,7 +462,7 @@ fn paper_json(state: &Shared, file: &str) -> Result<Value, String> {
         .trades
         .iter()
         .rev()
-        .take(200)
+        .take(2000)
         .map(|x| {
             json!({
                 "data": day_to_date(pn.days[x.t]), "lato": if x.buy { "ACQUISTO" } else { "VENDITA" }, "titolo": pn.syms[x.s],
@@ -677,7 +682,51 @@ fn handle(mut req: Request, state: Shared) {
         (Method::Get, "/api/mercato") => market_file(&q).and_then(|m| panel_for(&state, &m, false).map(|(pn, st)| market_json(&pn, &st))),
         (Method::Get, "/api/paper") => market_file(&q).and_then(|m| paper_json(&state, &m)),
         (Method::Get, "/api/segnali") => market_file(&q).and_then(|m| signals_json(&state, &m, q.get("capitale").and_then(|c| crate::parse_num(c)))),
-        (Method::Get, "/api/backtest") => backtest_json(),
+        (Method::Get, "/api/backtest") => crate::gui_api::backtest_open(None).or_else(|_| backtest_json()),
+        (Method::Get, "/api/backtest/storico") => Ok(crate::gui_api::backtest_history()),
+        (Method::Get, "/api/backtest/apri") => crate::gui_api::backtest_open(Some(q.get("id").map(|x| x.as_str()).unwrap_or(""))),
+        (Method::Get, "/api/modo") => Ok(json!({ "modo": crate::gui_api::mode() })),
+        (Method::Post, "/api/modo") => {
+            let v = read_body(&mut req);
+            let m = v["modo"].as_str().unwrap_or("").to_string();
+            crate::gui_api::set_mode(&m).map(|_| {
+                state.lock().unwrap().bot.log("modo", "", if m == "reale" { "Passato a REALE: gli ordini dei conti attivi possono essere approvati e inviati" } else { "Passato a SIMULAZIONE: nessun ordine reale" });
+                json!({ "ok": true, "modo": m })
+            })
+        }
+        (Method::Get, "/api/stime") => market_file(&q).and_then(|m| {
+            let mut syms: Vec<String> = q.get("simboli").map(|x| x.split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).take(30).collect()).unwrap_or_default();
+            if syms.is_empty() {
+                if let Some(r) = crate::bot::read_report(Path::new(&m)) {
+                    syms.extend(r["posizioni"].as_array().into_iter().flatten().filter_map(|p| p["titolo"].as_str().map(String::from)));
+                }
+                if let Ok(sg) = signals_json(&state, &m, None) {
+                    syms.extend(sg["posizioni"].as_array().into_iter().flatten().filter_map(|p| p["titolo"].as_str().map(String::from)));
+                }
+                let mut seen = std::collections::HashSet::new();
+                syms.retain(|s| seen.insert(s.clone()));
+                syms.truncate(24);
+            }
+            let (pn, st) = panel_for(&state, &m, false)?;
+            let mut v = crate::gui_api::estimates(&pn, &st, &syms);
+            v["mercato"] = market_json(&pn, &st);
+            Ok(v)
+        }),
+        (Method::Get, "/api/mercatolive") => Ok(crate::gui_api::market_live()),
+        (Method::Get, "/api/quotazioni") => market_file(&q).and_then(|m| Settings::load(Path::new(&m)).map(|st| crate::gui_api::quotes_json(&st.universe.symbols))),
+        (Method::Get, "/api/news") => market_file(&q).and_then(|m| crate::gui_api::news(&m)),
+        (Method::Get, "/api/impostazioni") => market_file(&q).and_then(|m| crate::gui_api::settings_json(Path::new(&m))),
+        (Method::Post, "/api/impostazioni") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                crate::gui_api::save_settings(Path::new(&m), &v)?;
+                state.lock().unwrap().bot.log("config", &m, format!("impostazioni salvate: {}", v["sezione"].as_str().unwrap_or("")));
+                Ok(json!({ "ok": true }))
+            })
+        }
+        (Method::Post, "/api/backup") => crate::gui_api::backup(),
+        (Method::Get, "/api/info") => Ok(crate::gui_api::info(*PORT.get().unwrap_or(&0))),
         (Method::Get, "/api/bot") => Ok(bot_status(&state)),
         (Method::Get, "/api/simulazione") => market_file(&q).map(|m| {
             crate::bot::read_report(Path::new(&m)).unwrap_or_else(|| {
@@ -754,6 +803,9 @@ fn handle(mut req: Request, state: Shared) {
             let ids: Vec<String> = v["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             market_file(&mq).and_then(|m| {
                 if approve {
+                    if !crate::gui_api::is_real() {
+                        return Err("AEGIS e' in SIMULAZIONE: passa a REALE con l'interruttore in alto per inviare ordini".to_string());
+                    }
                     let done = crate::live::approve(Path::new(&m), &ids)?;
                     let mut st = state.lock().unwrap();
                     for r in &done {
@@ -797,7 +849,7 @@ fn handle(mut req: Request, state: Shared) {
                 }
                 b.running = true;
                 b.run_now = true;
-                let msg = format!("Bot avviato in SIMULAZIONE su {} (un ciclo ogni {} minuti)", b.markets.join(", "), b.interval_min);
+                let msg = format!("Bot avviato in {} su {} (un ciclo ogni {} minuti)", if crate::gui_api::is_real() { "REALE" } else { "SIMULAZIONE" }, b.markets.join(", "), b.interval_min);
                 b.log("avvio", "", msg);
                 Ok(json!({ "ok": true }))
             }
@@ -881,7 +933,10 @@ fn handle(mut req: Request, state: Shared) {
 }
 
 /// Avvia l'interfaccia grafica su http://127.0.0.1:<port>/ (solo dal PC stesso).
+static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
 pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
+    let _ = PORT.set(port);
     let addr = format!("127.0.0.1:{port}");
     let server = Server::http(&addr).map_err(|e| format!("impossibile aprire {addr}: {e} (AEGIS e' gia' aperto?)"))?;
     let url = format!("http://{addr}/");

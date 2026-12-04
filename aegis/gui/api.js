@@ -84,3 +84,20 @@ export async function watchJob(id, onUpdate, signal) {
   }
 }
 export const stopJob = id => post(`/api/lavoro/stop?id=${id}`);
+
+// ---- modalita' generale SIMULAZIONE / REALE (salvata dal server: vale anche per il bot) ----
+let mode = 'simulazione';
+export const currentMode = () => mode;
+export const isReal = () => mode === 'reale';
+export async function loadMode() {
+  try { const r = await get('/api/modo', { quiet: true }); mode = r?.modo === 'reale' ? 'reale' : 'simulazione'; } catch { /* resta in simulazione */ }
+  return mode;
+}
+export async function changeMode(m) {
+  const r = await post('/api/modo', { modo: m });
+  mode = r?.modo === 'reale' ? 'reale' : 'simulazione';
+  emit('mode', mode);
+  return mode;
+}
+/** Nome leggibile di un file di mercato (es. aegis_europa.toml -> Europa). */
+export const nameOf = file => markets.find(m => m.file === file)?.nome ?? file;

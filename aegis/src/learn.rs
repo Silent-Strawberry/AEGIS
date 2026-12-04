@@ -231,7 +231,7 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
         .iter()
         .rev()
         .take(150)
-        .map(|x| json!({ "data": day_to_date(pn.days[x.t]), "lato": if x.buy { "ACQUISTO" } else { "VENDITA" }, "titolo": pn.syms[x.s], "azioni": x.qty * pn.adj(x.s, x.t), "prezzo": pn.quoted(x.s, x.t, x.price), "pnl": if x.buy { None } else { Some(x.pnl) }, "motivo": x.reason.name() }))
+        .map(|x| json!({ "data": day_to_date(pn.days[x.t]), "lato": if x.buy { "ACQUISTO" } else { "VENDITA" }, "titolo": pn.syms[x.s], "azioni": x.qty * pn.adj(x.s, x.t), "prezzo": pn.quoted(x.s, x.t, x.price), "pnl": if x.buy { None } else { Some(x.pnl) }, "commissione": x.fee, "tasse": x.tax, "motivo": x.reason.name() }))
         .collect();
     let next_study = sch.last().map(|x| x.0 + state.mesi_per_periodo * 21);
     // portafoglio obiettivo per la prossima apertura (posizioni attuali corrette dagli ordini in attesa):
@@ -249,7 +249,7 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
         "inizio": state.inizio, "fine": day_to_date(pn.days[t_last]), "capitale": state.capitale, "valore": eq,
         "rendimento": eq / state.capitale - 1.0, "cagr": m.cagr, "maxDrawdown": m.max_dd, "sharpe": m.sharpe,
         "indiceRendimento": r.bench.last().map(|b| b / state.capitale - 1.0), "indiceCagr": mb.cagr, "indiceMaxDrawdown": mb.max_dd,
-        "commissioni": r.fees, "tasse": r.taxes, "liquidita": r.final_cash, "studi": state.lezioni.len(), "mesiPerPeriodo": state.mesi_per_periodo,
+        "commissioni": r.fees, "tasse": r.taxes, "zainetto": r.loss_carry.max(0.0), "liquidita": r.final_cash, "studi": state.lezioni.len(), "mesiPerPeriodo": state.mesi_per_periodo,
         "prossimoStudioTraSedute": next_study.map(|x| x.saturating_sub(t_last)),
         "periodi": periods, "periodiSottoIndice": lost, "peggiori": worst, "migliori": best,
         "peggiorCalo": { "valore": dd, "da": day_to_date(pn.days[t0 + dd_a]), "a": day_to_date(pn.days[t0 + dd_b]) },

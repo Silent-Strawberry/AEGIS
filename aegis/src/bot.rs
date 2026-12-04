@@ -80,7 +80,7 @@ impl Bot {
         json!({
             "inEsecuzione": self.running, "inCiclo": self.in_cycle, "intervalloMinuti": self.interval_min, "mercati": self.markets,
             "ultimoCiclo": self.last_cycle, "prossimoCicloTraSecondi": if self.running { next } else { None },
-            "eventi": self.events.iter().rev().take(150).map(|e| json!({ "t": e.time, "tipo": e.kind, "mercato": e.market, "testo": e.msg })).collect::<Vec<_>>(),
+            "eventi": self.events.iter().rev().take(300).map(|e| json!({ "t": e.time, "tipo": e.kind, "mercato": e.market, "testo": e.msg })).collect::<Vec<_>>(),
         })
     }
 }
@@ -139,7 +139,13 @@ pub fn quote(sym: &str) -> Option<Value> {
     let v: Value = agent.get(&url).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)").call().ok()?.into_json().ok()?;
     let m = &v["chart"]["result"][0]["meta"];
     let px = m["regularMarketPrice"].as_f64()?;
-    let q = json!({ "prezzo": px, "chiusuraPrecedente": m["chartPreviousClose"].as_f64(), "ora": m["regularMarketTime"].as_i64(), "valuta": m["currency"].as_str() });
+    // mercato aperto: ora attuale dentro la seduta regolare indicata da Yahoo
+    let reg = &m["currentTradingPeriod"]["regular"];
+    let open = match (reg["start"].as_i64(), reg["end"].as_i64()) {
+        (Some(a), Some(b)) => Some((a..b).contains(&now_ts())),
+        _ => None,
+    };
+    let q = json!({ "prezzo": px, "chiusuraPrecedente": m["chartPreviousClose"].as_f64(), "ora": m["regularMarketTime"].as_i64(), "valuta": m["currency"].as_str(), "aperto": open });
     QUOTES.lock().unwrap().get_or_insert_with(HashMap::new).insert(sym.to_string(), (Instant::now(), q.clone()));
     Some(q)
 }

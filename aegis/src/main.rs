@@ -8,6 +8,7 @@ mod config;
 mod data;
 mod engine;
 mod fx;
+mod gui_api;
 mod indicators;
 mod learn;
 mod live;
@@ -213,7 +214,7 @@ fn after_tax_cagr(eq: &[f64], days: &[i64], st: &Settings, basis: Option<f64>) -
     (net / c).powf(1.0 / years.max(1e-3)) - 1.0
 }
 
-fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args) -> Result<(), String> {
+fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Result<(), String> {
     let from = a.opt.get("da").cloned().unwrap_or(st.backtest_start.clone());
     let t0 = pn.day_index(data::date_to_day(&from).ok_or("data --da non valida")?);
     let t1 = match a.opt.get("a") {
@@ -334,6 +335,29 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args) -> Result<(), String
         let _ = writeln!(tcsv, "{},{},{},{:.4},{:.4},{:.2},{:.2},{:.2},{}", data::day_to_date(pn.days[t.t]), pn.syms[t.s], if t.buy { "ACQUISTO" } else { "VENDITA" }, t.qty, t.price, t.fee, t.pnl, t.tax, t.reason.name());
     }
     std::fs::write("risultati/backtest_operazioni.csv", tcsv).ok();
+    // risultato completo per l'interfaccia grafica (ultimo + storico)
+    let mj = |m: &metrics::Metrics, fin: f64| {
+        serde_json::json!({ "cagr": m.cagr, "maxDrawdown": m.max_dd, "sharpe": m.sharpe, "sortino": m.sortino, "volatilita": m.vol, "vincenti": m.win_rate,
+            "operazioni": m.n_trades, "esposizione": m.exposure, "profitFactor": m.profit_factor, "rendimento": m.total_return, "finale": fin })
+    };
+    let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis").to_string();
+    let by_b: HashMap<i32, f64> = mb.yearly.iter().cloned().collect();
+    let full = serde_json::json!({
+        "id": format!("{}_{}", chrono::Local::now().format("%Y%m%d_%H%M%S"), stem), "creato": chrono::Local::now().timestamp(),
+        "mercato": cfg.to_string_lossy(), "da": data::day_to_date(pn.days[t0]), "a": data::day_to_date(pn.days[t1 - 1]), "capitale": st2.capital,
+        "benchmark": st.universe.benchmark, "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() },
+        "aegis": mj(&m, *r.equity.last().unwrap()), "indice": mj(&mb, *r.bench.last().unwrap_or(&f64::NAN)),
+        "indiceNettoCagr": after_tax_cagr(&r.bench, &pn.days[t0..t0 + r.bench.len()], &st2, r.bench_basis.last().copied()),
+        "commissioni": r.fees, "tasse": r.taxes, "ribilanciamenti": r.rebalances,
+        "annuali": m.yearly.iter().map(|(y, v)| serde_json::json!({ "anno": y, "aegis": v, "indice": by_b.get(y) })).collect::<Vec<_>>(),
+        "curva": (0..r.equity.len()).step_by(if r.equity.len() > 2500 { 2 } else { 1 })
+            .map(|i| serde_json::json!({ "data": data::day_to_date(pn.days[t0 + i]), "aegis": r.equity[i], "benchmark": r.bench.get(i) })).collect::<Vec<_>>(),
+        "operazioni": r.trades.iter().rev().take(2000).map(|t| serde_json::json!({
+            "data": data::day_to_date(pn.days[t.t]), "titolo": pn.syms[t.s], "lato": if t.buy { "ACQUISTO" } else { "VENDITA" },
+            "quantita": t.qty * pn.adj(t.s, t.t), "prezzo": pn.quoted(t.s, t.t, t.price), "commissione": t.fee,
+            "pnl": if t.buy { None } else { Some(t.pnl) }, "tasse": t.tax, "motivo": t.reason.name() })).collect::<Vec<_>>(),
+    });
+    gui_api::save_backtest(&full);
     println!("\nDettagli salvati in risultati/backtest_equity.csv e risultati/backtest_operazioni.csv");
     Ok(())
 }
@@ -613,7 +637,7 @@ fn real_main() -> Result<(), String> {
         }
         "backtest" => {
             let pn = prepare(&st, offline)?;
-            cmd_backtest(&pn, &st, &a)?;
+            cmd_backtest(&pn, &st, &a, &cfg)?;
         }
         "calibra" => {
             let pn = prepare(&st, offline)?;

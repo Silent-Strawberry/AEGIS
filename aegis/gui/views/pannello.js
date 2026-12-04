@@ -2,8 +2,9 @@
 import { get, withMarket, marketName } from '../api.js';
 import { h, card, loadInto, table, btn, openModal, toast } from '../ui.js';
 import { lineChart, autoRedraw } from '../charts.js';
-import { pct, pctSigned, num, date, tone } from '../format.js';
+import { pct, pctSigned, num, qty, date, tone } from '../format.js';
 import { money, jobConsole } from '../console.js';
+import { desc, journal, css as cssVar } from '../widgets.js';
 
 export const title = 'Paper trading';
 
@@ -15,7 +16,10 @@ export async function mount(root, { signal } = {}) {
   const box = h('div');
   const runner = jobConsole('Avvio del paper trading');
   runner.el.hidden = true;
-  root.append(box, runner.el);
+  root.append(desc(`Paper trading · ${marketName()}`, [
+    "Il paper trading segue il bot giorno per giorno con soldi finti, dalla data che scegli in poi, con lo stesso motore e gli stessi parametri del backtest (congelati all'avvio). Serve a vedere come si comporterebbe il bot da oggi, senza rischiare denaro.",
+    'Le Voci in fondo sono il diario di tutte le operazioni: filtrale per tipo, date o titolo, apri i Dettagli di ogni voce o esportale in CSV.',
+  ]), box, runner.el);
   const load = () => loadInto(box, () => get(withMarket('/api/paper'), { signal }), d => render(d), { signal });
 
   async function startPaper(defCapital) {
@@ -66,7 +70,7 @@ export async function mount(root, { signal } = {}) {
     chart.body.append(h('div', { class: 'chart-wrap' }, canvas),
       h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), `${d.mercato?.benchmark ?? 'Indice'} compra e tieni`)));
     out.push(chart.el);
-    const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+    const css = cssVar;
     queueMicrotask(() => autoRedraw(canvas, () => lineChart(canvas, {
       times: d.curva.map(p => p.data),
       series: [
@@ -81,7 +85,7 @@ export async function mount(root, { signal } = {}) {
     orders.body.append(table([
       { label: 'Azione', value: o => h('span', { class: o.lato === 'COMPRA' ? 'gain' : 'loss', text: o.lato }) },
       { label: 'Titolo', value: o => o.titolo },
-      { label: 'Azioni', num: true, value: o => `~${num(o.azioni, 0)}` },
+      { label: 'Azioni', num: true, value: o => `~${qty(o.azioni)}` },
       { label: 'Obiettivo', num: true, value: o => num(o.obiettivo, 0) },
       { label: 'Valore', num: true, value: o => money(o.valore, cur) },
       { label: 'Peso', num: true, value: o => pct(o.peso, 1) },
@@ -92,7 +96,7 @@ export async function mount(root, { signal } = {}) {
     const pos = card(`Posizioni (${d.posizioni.length})`);
     pos.body.append(table([
       { label: 'Titolo', value: p => p.titolo },
-      { label: 'Azioni', num: true, value: p => num(p.azioni, 2) },
+      { label: 'Azioni', num: true, value: p => qty(p.azioni) },
       { label: 'Prezzo medio', num: true, value: p => money(p.prezzoMedio, cur) },
       { label: 'Ultimo', num: true, value: p => money(p.ultimo, cur) },
       { label: 'Valore', num: true, value: p => money(p.valore, cur) },
@@ -102,19 +106,19 @@ export async function mount(root, { signal } = {}) {
     ], d.posizioni, { emptyText: 'Nessuna posizione aperta.' }));
     out.push(orders.el, pos.el);
 
-    // operazioni
-    const ops = card(`Operazioni (${d.operazioni.length}${d.vendite ? `, vendite in profitto ${d.venditeInProfitto} su ${d.vendite}` : ''})`);
-    ops.body.append(table([
-      { label: 'Data', value: o => date(o.data) },
-      { label: 'Operazione', value: o => h('span', { class: o.lato === 'ACQUISTO' ? 'gain' : 'loss', text: o.lato }) },
-      { label: 'Titolo', value: o => o.titolo },
-      { label: 'Azioni', num: true, value: o => num(o.azioni, 2) },
-      { label: 'Prezzo', num: true, value: o => money(o.prezzo, cur) },
-      { label: 'Commissione', num: true, value: o => money(o.commissione, cur) },
-      { label: 'Guadagno', num: true, value: o => (o.pnl === null || o.pnl === undefined ? '—' : h('span', { class: tone(o.pnl), text: money(o.pnl, cur) })) },
-      { label: 'Motivo', value: o => o.motivo },
-    ], d.operazioni, { emptyText: 'Nessuna operazione.', rowClass: o => (o.oggi ? 'warn' : '') }));
-    out.push(ops.el);
+    // voci: diario delle operazioni e degli ordini in attesa (come il Diario di BotMercati)
+    const entries = [
+      ...d.ordini.map((o, i) => ({ id: `o${i}`, time: d.fine, kind: 'ordine', kindLabel: 'ORDINE', cls: 'warn', symbol: o.titolo,
+        message: `${o.lato} ~${qty(o.azioni)} ${o.titolo} alla prossima apertura (${money(o.valore, cur)})`,
+        details: { 'Peso obiettivo': pct(o.peso, 1), 'Azioni obiettivo': qty(o.obiettivo), Motivo: o.motivo, Rinviato: o.rinviato ? 'sì, manca la quotazione' : 'no' } })),
+      ...d.operazioni.map((o, i) => ({ id: `t${i}`, time: o.data, kind: o.lato === 'ACQUISTO' ? 'acquisto' : 'vendita', kindLabel: o.lato, cls: o.lato === 'ACQUISTO' ? 'gain' : 'loss', symbol: o.titolo,
+        message: `${o.lato} ${qty(o.azioni)} ${o.titolo} a ${money(o.prezzo, cur)}${o.pnl === null || o.pnl === undefined ? '' : `, risultato ${money(o.pnl, cur)}`}`,
+        details: { Quantità: qty(o.azioni), Prezzo: money(o.prezzo, cur), Commissione: money(o.commissione, cur), Tasse: o.tasse ? money(o.tasse, cur) : null,
+          Guadagno: o.pnl === null || o.pnl === undefined ? null : money(o.pnl, cur), Motivo: o.motivo } })),
+    ];
+    const voci = journal(`Voci (${d.operazioni.length} operazioni${d.vendite ? `, vendite in profitto ${d.venditeInProfitto} su ${d.vendite}` : ''})`, entries,
+      { kinds: [['acquisto', 'Acquisto'], ['vendita', 'Vendita'], ['ordine', 'Ordine in attesa']], filename: `paper-trading-${marketName().toLowerCase()}.csv`, showMarket: false, emptyText: 'Nessuna voce per questi filtri.' });
+    out.push(voci.el);
     out.push(h('div', { class: 'hint' }, "Prezzi e azioni come li mostra il broker. Il paper trading rigioca ogni volta la simulazione dal giorno d'inizio con lo stesso motore del backtest e i parametri congelati all'avvio."),
       h('div', { class: 'form-actions' }, btn('Nuovo paper trading', () => startPaper(d.capitale), 'btn-ghost')));
     return out;
