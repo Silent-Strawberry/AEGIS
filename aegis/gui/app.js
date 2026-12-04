@@ -52,6 +52,7 @@ async function route() {
   view.replaceChildren();
   view.scrollTop = 0;
   markActive();
+  renderMarkets();
   const navTitle = NAV.find(n => n[0] === name)[1];
   titleEl.textContent = navTitle;
   document.title = `${navTitle} · AEGIS ${marketName()}`;
@@ -103,8 +104,18 @@ const logToggle = h('button', { class: 'btn btn-ghost', attrs: { type: 'button' 
 const liveBtn = h('button', { class: 'btn btn-market', attrs: { type: 'button', 'aria-controls': 'live', title: 'Apri o chiudi la colonna del mercato live' }, on: { click: () => toggleLive() } }, icon('panel-right', 16), 'MERCATO');
 $('topbar').append(titleEl, modeSwitch, marketSwitch, regimePill, lastUpdate, h('span', { class: 'spacer' }), updateBtn, logToggle, liveBtn);
 
+// Crypto mostra solo il mercato crypto, Azioni solo USA ed Europa: le altre pagine li mostrano tutti.
+function marketsForView() {
+  const all = marketList(); const crypto = m => /crypto/i.test(m.file);
+  const v = current();
+  if (v === 'crypto') return all.filter(crypto);
+  if (v === 'azioni') return all.filter(m => !crypto(m));
+  return all;
+}
 function renderMarkets() {
-  marketSwitch.replaceChildren(...marketList().map(m => h('button', {
+  const list = marketsForView();
+  marketSwitch.hidden = list.length < 1;
+  marketSwitch.replaceChildren(...list.map(m => h('button', {
     class: m.file === market() ? 'active' : '', attrs: { type: 'button', role: 'radio', 'aria-checked': String(m.file === market()), title: m.file }, text: m.nome.toUpperCase(),
     on: { click: () => setMarket(m.file) },
   })));

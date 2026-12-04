@@ -683,6 +683,11 @@ fn handle(mut req: Request, state: Shared) {
         (Method::Get, "/api/paper") => market_file(&q).and_then(|m| paper_json(&state, &m)),
         (Method::Get, "/api/segnali") => market_file(&q).and_then(|m| signals_json(&state, &m, q.get("capitale").and_then(|c| crate::parse_num(c)))),
         (Method::Get, "/api/backtest") => crate::gui_api::backtest_open(None).or_else(|_| backtest_json()),
+        (Method::Get, "/api/backtest/impostazioni") => market_file(&q).and_then(|m| {
+            let st = Settings::load(Path::new(&m))?;
+            Ok(json!({ "params": st.params, "costi": st.costs, "tasse": st.tax, "ensemble": st.ensemble.len(), "capitale": st.capital,
+                "inizio": st.backtest_start, "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() } }))
+        }),
         (Method::Get, "/api/backtest/storico") => Ok(crate::gui_api::backtest_history()),
         (Method::Get, "/api/backtest/apri") => crate::gui_api::backtest_open(Some(q.get("id").map(|x| x.as_str()).unwrap_or(""))),
         (Method::Get, "/api/modo") => Ok(json!({ "modo": crate::gui_api::mode() })),
@@ -714,6 +719,12 @@ fn handle(mut req: Request, state: Shared) {
         }),
         (Method::Get, "/api/mercatolive") => Ok(crate::gui_api::market_live()),
         (Method::Get, "/api/quotazioni") => market_file(&q).and_then(|m| Settings::load(Path::new(&m)).map(|st| crate::gui_api::quotes_json(&st.universe.symbols))),
+        (Method::Get, "/api/intraday") => market_file(&q).and_then(|m| {
+            let st = Settings::load(Path::new(&m))?;
+            let pos = crate::gui_api::parse_weights(q.get("pesi").map(String::as_str).unwrap_or(""))?;
+            let cash = q.get("cassa").and_then(|c| c.parse::<f64>().ok()).filter(|c| (0.0..=1.0).contains(c)).unwrap_or(0.0);
+            Ok(crate::gui_api::intraday(&pos, cash, &st.universe.benchmark))
+        }),
         (Method::Get, "/api/news") => market_file(&q).and_then(|m| crate::gui_api::news(&m)),
         (Method::Get, "/api/impostazioni") => market_file(&q).and_then(|m| crate::gui_api::settings_json(Path::new(&m))),
         (Method::Post, "/api/impostazioni") => {

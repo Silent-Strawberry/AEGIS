@@ -1,8 +1,9 @@
 // Componenti condivisi dalle viste di AEGIS: riquadro descrittivo, indicatori, stime per titolo (come le
 // "Stime" di BotMercati) e diario con filtri, dettagli ed esportazione CSV (come il "Diario" di BotMercati).
 import { h, card, field, select, textInput, btn } from './ui.js';
-import { rangeBar, autoRedraw } from './charts.js';
-import { num, pct, pctSigned, tone, date, dateTime, ESTIMATES_BANNER } from './format.js';
+import { rangeBar, autoRedraw, lineChart } from './charts.js';
+import { get } from './api.js';
+import { num, pct, pctSigned, tone, date, dateTime, time, ESTIMATES_BANNER } from './format.js';
 import { money } from './console.js';
 
 /** Riquadro descrittivo in cima a una pagina: titolo, paragrafi e un elenco puntato facoltativo. */
@@ -152,4 +153,139 @@ export function botEntries(events, nameOf) {
     const sym = /(ACQUISTO|VENDITA) (\S+)/.exec(e.testo)?.[2] ?? '';
     return { id: `${e.t}-${i}`, time: e.t * 1000, kind: e.tipo, kindLabel: k?.[1] ?? e.tipo.toUpperCase(), cls: k?.[2] ?? 'muted', market: e.mercato ? nameOf(e.mercato) : '', symbol: sym, message: e.testo };
   });
+}
+
+// ---------------------------------------------------------------- grafici con periodo LIVE / D / W / M / Y
+
+export const PERIODS = [
+  ['live', 'LIVE', "In diretta: l'ultima seduta a barre di 5 minuti, aggiornata ogni minuto"],
+  ['d', 'D', 'Giorno: un punto per ogni seduta'],
+  ['w', 'W', 'Settimana: un punto per settimana (chiusura del venerdì)'],
+  ['m', 'M', 'Mese: un punto per mese (chiusura di fine mese)'],
+  ['y', 'Y', 'Anno: un punto per anno (chiusura di fine anno)'],
+];
+
+function bucketOf(day, period) {
+  if (period === 'm') return day.slice(0, 7);
+  if (period === 'y') return day.slice(0, 4);
+  const t = Date.parse(`${day}T00:00:00Z`);
+  return new Date(t - ((new Date(t).getUTCDay() + 6) % 7) * 86400000).toISOString().slice(0, 10); // lunedì della settimana
+}
+
+/** Riduce una serie giornaliera [{data: 'AAAA-MM-GG', ...}] a un punto per settimana, mese o anno (l'ultimo del periodo). */
+export function resample(points, period) {
+  if (period === 'd' || points.length < 2) return points;
+  const out = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const last = i === points.length - 1;
+    if (last || bucketOf(points[i].data, period) !== bucketOf(points[i + 1].data, period)) out.push(points[i]);
+  }
+  return out;
+}
+
+const X_FORMAT = {
+  live: v => time(v).slice(0, 5),
+  d: date,
+  w: v => `sett. ${date(v)}`,
+  m: v => (typeof v === 'string' ? `${v.slice(5, 7)}/${v.slice(0, 4)}` : date(v)),
+  y: v => (typeof v === 'string' ? v.slice(0, 4) : date(v)),
+};
+
+/**
+ * Grafico della curva del capitale con i pulsanti LIVE / D / W / M / Y.
+ * points: [{ data, aegis, benchmark }] giornalieri; live: (signal) => Promise<{ punti: [{t, aegis, benchmark}], nota }> oppure null.
+ * Il periodo scelto resta memorizzato per ogni grafico (id).
+ */
+export function periodChart({ id, points = [], cur = 'EUR', botLabel = 'Bot', benchLabel = 'Indice', live = null, signal, ariaLabel }) {
+  const key = `aegis.periodo.${id}`;
+  let period = 'd';
+  try { period = localStorage.getItem(key) ?? 'd'; } catch { /* storage non disponibile */ }
+  if (!PERIODS.some(p => p[0] === period)) period = 'd';
+  let liveData = null; let liveErr = ''; let timer = null; let liveCtl = null;
+  const canvas = h('canvas', { class: 'chart', attrs: { role: 'img', 'aria-label': ariaLabel ?? `Curva del capitale: ${botLabel} e ${benchLabel}` } });
+  const note = h('div', { class: 'hint chart-note' });
+  const bar = h('div', { class: 'period-switch', attrs: { role: 'radiogroup', 'aria-label': 'Periodo del grafico' } });
+  const paintBar = () => {
+    bar.replaceChildren(...PERIODS.map(([p, label, help]) => h('button', {
+      class: `${p === period ? 'active' : ''} ${p === 'live' ? 'p-live' : ''}`.trim(),
+      attrs: { type: 'button', role: 'radio', 'aria-checked': String(p === period), title: help }, text: label,
+      on: { click: () => setPeriod(p) },
+    })));
+  };
+  const draw = () => {
+    const c = name => css(name);
+    if (period === 'live') {
+      if (!live) { note.textContent = 'Dati in diretta non disponibili per questo grafico.'; lineChart(canvas, { times: [], series: [] }); return; }
+      if (!liveData) { note.textContent = liveErr || 'Carico i prezzi in diretta…'; lineChart(canvas, { times: [], series: [] }); return; }
+      const pts = liveData.punti ?? [];
+      note.textContent = pts.length ? liveData.nota ?? '' : 'Nessun prezzo in diretta disponibile in questo momento.';
+      lineChart(canvas, {
+        times: pts.map(p => p.t * 1000), xFormat: X_FORMAT.live, yFormat: v => money(v, cur, 0),
+        series: [{ label: botLabel, values: pts.map(p => p.aegis), color: c('--accent') }, { label: benchLabel, values: pts.map(p => p.benchmark), color: c('--text-3'), dashed: true }],
+      });
+      return;
+    }
+    const pts = resample(points, period);
+    note.textContent = PERIODS.find(p => p[0] === period)[2] + (pts.length ? ` · ${num(pts.length, 0)} punti` : '');
+    lineChart(canvas, {
+      times: pts.map(p => p.data), xFormat: X_FORMAT[period], yFormat: v => money(v, cur, 0),
+      series: [{ label: botLabel, values: pts.map(p => p.aegis), color: c('--accent') }, { label: benchLabel, values: pts.map(p => p.benchmark), color: c('--text-3'), dashed: true }],
+    });
+  };
+  async function loadLive() {
+    if (!live || signal?.aborted) return;
+    liveCtl?.abort(); liveCtl = new AbortController();
+    const onAbort = () => liveCtl?.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try { liveData = await live(liveCtl.signal); liveErr = ''; } catch (e) { if (liveCtl.signal.aborted) return; liveErr = `Prezzi in diretta non disponibili: ${e.message ?? e}`; }
+    finally { signal?.removeEventListener('abort', onAbort); }
+    if (period === 'live') draw();
+  }
+  function setPeriod(p) {
+    period = p;
+    try { localStorage.setItem(key, p); } catch { /* storage non disponibile */ }
+    paintBar();
+    clearInterval(timer); timer = null;
+    if (p === 'live') { loadLive(); timer = setInterval(loadLive, 60000); }
+    draw();
+  }
+  signal?.addEventListener('abort', () => { clearInterval(timer); liveCtl?.abort(); }, { once: true });
+  paintBar();
+  const el = h('div', { class: 'period-chart' }, h('div', { class: 'period-head' }, bar, note), h('div', { class: 'chart-wrap' }, canvas));
+  queueMicrotask(() => { autoRedraw(canvas, draw, signal); setPeriod(period); });
+  return {
+    el,
+    update(next, o = {}) {
+      points = next ?? [];
+      if (o.cur) cur = o.cur;
+      if (o.botLabel) botLabel = o.botLabel;
+      if (o.benchLabel) benchLabel = o.benchLabel;
+      if (period !== 'live') draw(); else loadLive();
+    },
+  };
+}
+
+/**
+ * Sorgente LIVE per un portafoglio: posizioni [{titolo, valore}] e liquidità nella valuta del conto, valore alla chiusura
+ * precedente = base. Restituisce la funzione da passare a periodChart({ live }).
+ */
+export function portfolioLive(file, getPortfolio) {
+  return async signal => {
+    const pf = await getPortfolio(signal);
+    if (!pf || !(pf.base > 0)) throw new Error('nessun portafoglio da seguire');
+    const pesi = pf.posizioni.filter(p => p.valore > 0).map(p => `${p.titolo}:${(p.valore / pf.base).toFixed(6)}`).join(',');
+    const cassa = Math.max(0, Math.min(1, (pf.liquidita ?? 0) / pf.base));
+    const d = await get(`/api/intraday?m=${encodeURIComponent(file)}&pesi=${encodeURIComponent(pesi)}&cassa=${cassa.toFixed(6)}`, { quiet: true, signal, timeoutMs: 60000 });
+    const punti = (d.punti ?? []).map(p => ({ t: p.t, aegis: p.valore * pf.base, benchmark: typeof p.indice === 'number' ? p.indice * pf.base : null }));
+    const last = d.punti?.length ? d.punti[d.punti.length - 1].t * 1000 : null;
+    const parts = [d.aperto ? 'Mercato aperto: aggiornamento ogni minuto' : 'Mercato chiuso: ultima seduta', last ? `ultimo prezzo ${dateTime(last)}` : '',
+      pf.nota ?? 'entrambe le linee partono dal valore alla chiusura precedente', d.mancanti?.length ? `senza prezzi live: ${d.mancanti.join(', ')}` : ''];
+    return { punti, nota: parts.filter(Boolean).join(' · ') };
+  };
+}
+
+/** Portafoglio del bot che impara (rapporto di /api/simulazione) per la sorgente LIVE. */
+export function simPortfolio(rep) {
+  if (!rep?.posizioni) return null;
+  return { posizioni: rep.posizioni.map(p => ({ titolo: p.titolo, valore: p.valore ?? p.azioni * p.ultimo })), liquidita: rep.liquidita, base: rep.valore };
 }

@@ -129,7 +129,12 @@ export async function mount(root, { signal } = {}) {
       // ---- stato del conto ----
       const acct = card('Il conto vero');
       if (!d.conto) acct.body.append(h('div', { class: 'empty', text: b.id === 'ibkr' ? 'Avvia il Gateway e premi «Prova il collegamento».' : 'Inserisci le chiavi per vedere il conto.' }));
-      else if (!d.conto.ok) acct.body.append(h('div', { class: 'error-box', text: d.conto.errore }));
+      else if (!d.conto.ok && b.id === 'ibkr') {
+        // Gateway spento o senza accesso: non è un errore di AEGIS, è il passo che manca
+        acct.body.append(h('div', { class: 'banner banner-warn' }, h('span', { text: d.conto.errore })),
+          h('p', { class: 'muted', text: 'Il resto della pagina (budget, limiti, attivazione e proposte) funziona anche senza Gateway: il conto vero si legge solo quando il Gateway è acceso e hai fatto l\'accesso. Segui i passi in «Collegamento» qui sopra.' }),
+          h('div', { class: 'form-actions' }, btn('Prova il collegamento', () => load(), 'btn-primary')));
+      } else if (!d.conto.ok) acct.body.append(h('div', { class: 'error-box', text: d.conto.errore }));
       else {
         acct.body.append(h('div', { class: 'grid-kpi' },
           h('div', { class: 'kpi' }, h('div', { class: 'kpi-label', text: 'Valore del conto' }), h('div', { class: 'kpi-value', text: money(d.conto.valore, d.conto.valuta) }), h('div', { class: 'kpi-sub', text: d.conto.stato })),

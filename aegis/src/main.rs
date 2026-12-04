@@ -233,6 +233,27 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
     if let Some(c) = a.f64("capitale") {
         st2.capital = c;
     }
+    // impostazioni modificate solo per questo test (dalla pagina Backtest): --p.campo strategia, --c.campo costi, --t.campo tasse
+    let mut changed = serde_json::Map::new();
+    st2.params = override_fields(&st2.params, "p.", &a.opt, &mut changed)?;
+    for e in st2.ensemble.iter_mut() {
+        *e = override_fields(e, "p.", &a.opt, &mut serde_json::Map::new())?;
+        e.sanitize();
+    }
+    st2.params.sanitize();
+    st2.costs = override_fields(&st2.costs, "c.", &a.opt, &mut changed)?;
+    st2.tax = override_fields(&st2.tax, "t.", &a.opt, &mut changed)?;
+    let use_ens = !matches!(a.opt.get("ensemble").map(String::as_str), Some("no" | "false" | "0"));
+    if !use_ens {
+        st2.ensemble.clear();
+        changed.insert("ensemble".into(), serde_json::json!(false));
+    }
+    if let Some(unknown) = a.opt.keys().find(|k| k.contains('.') && !["p.", "c.", "t."].iter().any(|p| k.starts_with(p))) {
+        return Err(format!("impostazione sconosciuta: --{unknown}"));
+    }
+    if !changed.is_empty() {
+        println!("Impostazioni modificate per questo test: {}", serde_json::Value::Object(changed.clone()));
+    }
     let tm = Instant::now();
     let r = optimize::run_ens(pn, &st2, &st2.params, &st2.ensemble, t0, t1);
     let m = metrics::of_result(&r, &pn.days);
@@ -348,7 +369,7 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
         "benchmark": st.universe.benchmark, "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() },
         "aegis": mj(&m, *r.equity.last().unwrap()), "indice": mj(&mb, *r.bench.last().unwrap_or(&f64::NAN)),
         "indiceNettoCagr": after_tax_cagr(&r.bench, &pn.days[t0..t0 + r.bench.len()], &st2, r.bench_basis.last().copied()),
-        "commissioni": r.fees, "tasse": r.taxes, "ribilanciamenti": r.rebalances,
+        "commissioni": r.fees, "tasse": r.taxes, "ribilanciamenti": r.rebalances, "modifiche": changed, "ensemble": use_ens,
         "annuali": m.yearly.iter().map(|(y, v)| serde_json::json!({ "anno": y, "aegis": v, "indice": by_b.get(y) })).collect::<Vec<_>>(),
         "curva": (0..r.equity.len()).step_by(if r.equity.len() > 2500 { 2 } else { 1 })
             .map(|i| serde_json::json!({ "data": data::day_to_date(pn.days[t0 + i]), "aegis": r.equity[i], "benchmark": r.bench.get(i) })).collect::<Vec<_>>(),
@@ -360,6 +381,44 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
     gui_api::save_backtest(&full);
     println!("\nDettagli salvati in risultati/backtest_equity.csv e risultati/backtest_operazioni.csv");
     Ok(())
+}
+
+/// Sostituisce i campi di una struttura di configurazione con le opzioni `--<prefisso><campo> valore`.
+/// Il tipo del valore segue quello del campo (vero/falso, intero, numero); un campo inesistente e' un errore.
+fn override_fields<T: serde::Serialize + serde::de::DeserializeOwned>(
+    x: &T,
+    prefix: &str,
+    opt: &HashMap<String, String>,
+    changed: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<T, String> {
+    let mut v = serde_json::to_value(x).map_err(|e| e.to_string())?;
+    let obj = v.as_object_mut().ok_or("configurazione non valida")?;
+    let mut keys: Vec<&String> = opt.keys().filter(|k| k.starts_with(prefix)).collect();
+    keys.sort();
+    for k in keys {
+        let field = &k[prefix.len()..];
+        let raw = opt[k].trim();
+        let old = obj.get(field).ok_or_else(|| format!("impostazione sconosciuta: --{k}"))?;
+        let new = match old {
+            serde_json::Value::Bool(_) => serde_json::Value::Bool(match raw {
+                "true" | "si" | "1" => true,
+                "false" | "no" | "0" => false,
+                _ => return Err(format!("--{k}: scrivi si oppure no")),
+            }),
+            serde_json::Value::Number(n) if n.is_u64() => {
+                serde_json::json!(raw.parse::<u64>().map_err(|_| format!("--{k}: serve un numero intero"))?)
+            }
+            serde_json::Value::Number(_) => {
+                // formato macchina (punto decimale): "2.125" e' 2,125 e non duemila
+                let f = raw.replace(',', ".").parse::<f64>().ok().filter(|f| f.is_finite()).ok_or_else(|| format!("--{k}: numero non valido"))?;
+                serde_json::json!(f)
+            }
+            _ => return Err(format!("--{k}: impostazione non modificabile")),
+        };
+        changed.insert(k.clone(), new.clone());
+        obj.insert(field.to_string(), new);
+    }
+    serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
 fn cmd_model(pn: &mut panel::Panel, st: &Settings) {
