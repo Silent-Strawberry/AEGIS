@@ -1,10 +1,9 @@
 // Paper trading: valore, confronto con l'indice, posizioni, ordini per la prossima apertura e operazioni.
-import { get, withMarket, marketName } from '../api.js';
+import { get, withMarket, marketName, market } from '../api.js';
 import { h, card, loadInto, table, btn, openModal, toast } from '../ui.js';
-import { lineChart, autoRedraw } from '../charts.js';
 import { pct, pctSigned, num, qty, date, tone } from '../format.js';
 import { money, jobConsole } from '../console.js';
-import { desc, journal, css as cssVar } from '../widgets.js';
+import { desc, journal, periodChart, portfolioLive } from '../widgets.js';
 
 export const title = 'Paper trading';
 
@@ -66,19 +65,11 @@ export async function mount(root, { signal } = {}) {
 
     // grafico
     const chart = card('Andamento: AEGIS contro l\'indice');
-    const canvas = h('canvas', { class: 'chart' });
-    chart.body.append(h('div', { class: 'chart-wrap' }, canvas),
+    const pc = periodChart({ id: 'paper', points: d.curva, cur, botLabel: 'AEGIS', benchLabel: d.mercato?.benchmark ?? 'Indice', signal,
+      live: portfolioLive(market(), async () => ({ posizioni: d.posizioni.map(p => ({ titolo: p.titolo, valore: p.valore })), liquidita: d.liquidita, base: d.valore })) });
+    chart.body.append(pc.el,
       h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), `${d.mercato?.benchmark ?? 'Indice'} compra e tieni`)));
     out.push(chart.el);
-    const css = cssVar;
-    queueMicrotask(() => autoRedraw(canvas, () => lineChart(canvas, {
-      times: d.curva.map(p => p.data),
-      series: [
-        { label: 'AEGIS', values: d.curva.map(p => p.aegis), color: css('--accent') },
-        { label: d.mercato?.benchmark ?? 'Indice', values: d.curva.map(p => p.benchmark), color: css('--text-3'), dashed: true },
-      ],
-      yFormat: v => money(v, cur, 0),
-    }), signal));
 
     // ordini per domani
     const orders = card('Ordini per la prossima apertura');

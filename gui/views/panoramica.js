@@ -2,11 +2,10 @@
 // in tempo reale, valori live, curva, posizioni e diario del mercato con tutte le azioni del bot.
 import { get, post, withMarket, market, marketName, isReal, nameOf, marketList } from '../api.js';
 import { h, card, table, btn, openModal, confirmModal, toast } from '../ui.js';
-import { lineChart, autoRedraw } from '../charts.js';
 import { pct, pctSigned, num, date, dateTime, tone, qty } from '../format.js';
 import { icon } from '../icons.js';
 import { money } from '../console.js';
-import { desc, css, journal, botEntries, BOT_KINDS } from '../widgets.js';
+import { desc, css, journal, botEntries, BOT_KINDS, periodChart, portfolioLive, simPortfolio } from '../widgets.js';
 
 export const title = 'Panoramica';
 
@@ -51,8 +50,9 @@ export async function mount(root, { signal } = {}) {
   const k = { val: kpiBox('Valore (prezzi live)'), tot: kpiBox('Guadagno totale'), today: kpiBox('Oggi'), cash: kpiBox('Liquidità'), dd: kpiBox('Calo massimo'), idx: kpiBox('Indice') };
   const kpis = h('div', { class: 'grid-kpi' }, Object.values(k).map(x => x.el));
   const chartCard = card('Curva del capitale: bot contro indice');
-  const canvas = h('canvas', { class: 'chart' });
-  chartCard.body.append(h('div', { class: 'chart-wrap' }, canvas), h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'Bot AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), 'Indice compra e tieni')));
+  const chart = periodChart({ id: 'panoramica', botLabel: 'Bot', signal,
+    live: portfolioLive(market(), async s => simPortfolio(rep ?? await get(withMarket('/api/simulazione'), { quiet: true, signal: s }))) });
+  chartCard.body.append(chart.el, h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'Bot AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), 'Indice compra e tieni')));
   const posCard = card('Posizioni attuali (prezzi in diretta)');
   const empty = h('div');
   const realBox = h('div');
@@ -158,11 +158,7 @@ export async function mount(root, { signal } = {}) {
     const cur = rep.valuta;
     k.dd.value.textContent = pct(rep.maxDrawdown, 1); k.dd.value.className = 'kpi-value loss'; k.dd.sub.textContent = `peggior calo ${date(rep.peggiorCalo?.da)} → ${date(rep.peggiorCalo?.a)}`;
     k.idx.value.textContent = pctSigned(rep.indiceRendimento, 1); k.idx.value.className = `kpi-value ${tone(rep.indiceRendimento)}`; k.idx.sub.textContent = `${rep.benchmark} dal ${date(rep.inizio)}`;
-    autoRedraw(canvas, () => lineChart(canvas, {
-      times: rep.curva.map(p => p.data),
-      series: [{ label: 'Bot', values: rep.curva.map(p => p.aegis), color: css('--accent') }, { label: rep.benchmark, values: rep.curva.map(p => p.benchmark), color: css('--text-3'), dashed: true }],
-      yFormat: v => money(v, cur, 0),
-    }), signal);
+    chart.update(rep.curva, { cur, benchLabel: rep.benchmark });
     paintValues(null);
   }
 

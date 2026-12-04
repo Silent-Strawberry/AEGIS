@@ -145,7 +145,17 @@ pub fn quote(sym: &str) -> Option<Value> {
         (Some(a), Some(b)) => Some((a..b).contains(&now_ts())),
         _ => None,
     };
-    let q = json!({ "prezzo": px, "chiusuraPrecedente": m["chartPreviousClose"].as_f64(), "ora": m["regularMarketTime"].as_i64(), "valuta": m["currency"].as_str(), "aperto": open });
+    // barre a 5 minuti dell'ultima seduta (per i grafici LIVE): [ora, chiusura], senza i buchi
+    let r0 = &v["chart"]["result"][0];
+    let closes = r0["indicators"]["quote"][0]["close"].as_array();
+    let serie: Vec<Value> = r0["timestamp"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(i, t)| Some(json!([t.as_i64()?, closes?.get(i)?.as_f64().filter(|c| *c > 0.0)?])))
+        .collect();
+    let q = json!({ "prezzo": px, "chiusuraPrecedente": m["chartPreviousClose"].as_f64(), "ora": m["regularMarketTime"].as_i64(), "valuta": m["currency"].as_str(), "aperto": open, "serie": serie });
     QUOTES.lock().unwrap().get_or_insert_with(HashMap::new).insert(sym.to_string(), (Instant::now(), q.clone()));
     Some(q)
 }

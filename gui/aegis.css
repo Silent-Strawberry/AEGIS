@@ -113,3 +113,23 @@ html.mode-live { --accent:#8b5cf6; --accent-light:#a78bfa; --accent-soft:rgb(139
 .topbar .mode-switch, .topbar .market-switch, .topbar .pill { flex: none; }
 @media (max-width: 1700px) { body.live-open .topbar .last-update { display: none; } }
 @media (max-width: 1400px) { .topbar .last-update { display: none; } body.live-open .topbar h1 { max-width: 150px; } }
+
+/* ---- grafici: pulsanti LIVE / D / W / M / Y ---- */
+.period-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.period-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.period-switch button { background: transparent; border: 0; color: var(--text-2); font: inherit; font-size: 12px; font-weight: 600; padding: 5px 11px; cursor: pointer; letter-spacing: .04em; }
+.period-switch button + button { border-left: 1px solid var(--border); }
+.period-switch button:hover { color: var(--text); background: var(--surface-2, rgba(255,255,255,.04)); }
+.period-switch button.active { background: var(--accent); color: #fff; }
+.period-switch button.p-live::before { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--loss, #e5484d); margin-right: 6px; vertical-align: 1px; }
+.period-switch button.p-live.active::before { background: #fff; animation: live-pulse 1.6s ease-in-out infinite; }
+@keyframes live-pulse { 50% { opacity: .3; } }
+.chart-note { margin: 0; }
+
+/* ---- backtest: impostazioni del test ---- */
+.test-settings { margin: 12px 0; border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+.test-settings > summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.test-settings[open] > summary { margin-bottom: 8px; }
+.settings-group { border-top: 1px solid var(--border); padding: 8px 0; }
+.settings-group > summary { cursor: pointer; font-weight: 600; }
+.settings-group .muted { margin: 4px 0 8px; }

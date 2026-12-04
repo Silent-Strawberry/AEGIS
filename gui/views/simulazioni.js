@@ -2,10 +2,9 @@
 // imparano per ogni mercato, impostazioni del bot automatico, cosa ha imparato, i suoi errori e le posizioni attuali.
 import { get, post, withMarket, marketName, marketList, market, setMarket } from '../api.js';
 import { h, card, loadInto, table, field, textInput, select, btn, confirmModal, toast, checkbox } from '../ui.js';
-import { lineChart, autoRedraw } from '../charts.js';
 import { pct, pctSigned, num, date, tone, qty } from '../format.js';
 import { money, jobConsole } from '../console.js';
-import { desc, kpi, css } from '../widgets.js';
+import { desc, kpi, css, periodChart, portfolioLive, simPortfolio } from '../widgets.js';
 
 export const title = 'Impostazioni simulazioni';
 
@@ -107,13 +106,8 @@ export async function mount(root, { signal } = {}) {
       kpi('Costi e tasse', money(d.commissioni + d.tasse, cur), `commissioni ${money(d.commissioni, cur)} · tasse ${money(d.tasse, cur)}`))];
 
     const chart = card(`Curva del conto dal ${date(d.inizio)} al ${date(d.fine)}`, { actions: [btn('Continua sui dati nuovi', () => run(['--continua'], 'Simulazione aggiornata.'), 'btn-primary')] });
-    const canvas = h('canvas', { class: 'chart' });
-    chart.body.append(h('div', { class: 'chart-wrap' }, canvas), h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'Bot che impara (netto)'), h('span', null, h('i', { class: 'l-bench' }), `${d.benchmark} compra e tieni (lordo)`)));
-    queueMicrotask(() => autoRedraw(canvas, () => lineChart(canvas, {
-      times: d.curva.map(p => p.data),
-      series: [{ label: 'Bot', values: d.curva.map(p => p.aegis), color: css('--accent') }, { label: d.benchmark, values: d.curva.map(p => p.benchmark), color: css('--text-3'), dashed: true }],
-      yFormat: v => money(v, cur, 0),
-    }), signal));
+    const pc = periodChart({ id: 'simulazioni', points: d.curva, cur, botLabel: 'Bot', benchLabel: d.benchmark, signal, live: portfolioLive(market(), async () => simPortfolio(d)) });
+    chart.body.append(pc.el, h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'Bot che impara (netto)'), h('span', null, h('i', { class: 'l-bench' }), `${d.benchmark} compra e tieni (lordo)`)));
 
     const learned = card('Cosa ha imparato, periodo per periodo');
     learned.body.append(table([

@@ -591,3 +591,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------- grafici LIVE
+
+/// Andamento di oggi (barre a 5 minuti dell'ultima seduta) di un portafoglio dato per pesi, normalizzato
+/// a 1 alla chiusura precedente: valore(t) = liquidità + somma peso_i * prezzo_i(t) / chiusura_precedente_i.
+/// I rapporti di prezzo non dipendono dalla valuta, quindi non serve convertire. `bench` segue lo stesso schema.
+pub fn intraday(pos: &[(String, f64)], cash: f64, bench: &str) -> Value {
+    let mut syms: Vec<String> = pos.iter().map(|p| p.0.clone()).collect();
+    if !bench.is_empty() && !syms.iter().any(|s| s == bench) {
+        syms.push(bench.to_string());
+    }
+    let q = quotes_parallel(&syms);
+    // serie di un simbolo: (ora, prezzo / chiusura precedente)
+    let ratio = |s: &str| -> Option<Vec<(i64, f64)>> {
+        let v = q.get(s)?;
+        let prev = v["chiusuraPrecedente"].as_f64().filter(|p| *p > 0.0)?;
+        let pts: Vec<(i64, f64)> = v["serie"].as_array()?.iter().filter_map(|p| Some((p[0].as_i64()?, p[1].as_f64()? / prev))).collect();
+        (!pts.is_empty()).then_some(pts)
+    };
+    let series: Vec<(f64, Vec<(i64, f64)>)> = pos.iter().filter_map(|(s, w)| Some((*w, ratio(s)?))).collect();
+    let missing: Vec<&str> = pos.iter().filter(|(s, _)| ratio(s).is_none()).map(|p| p.0.as_str()).collect();
+    let bser = if bench.is_empty() { None } else { ratio(bench) };
+    let mut times: Vec<i64> = series.iter().flat_map(|s| s.1.iter().map(|p| p.0)).chain(bser.iter().flatten().map(|p| p.0)).collect();
+    times.sort_unstable();
+    times.dedup();
+    // valore a un'ora: ultimo prezzo noto (prima della prima barra il titolo vale la chiusura precedente)
+    let at = |s: &[(i64, f64)], t: i64| -> f64 {
+        match s.partition_point(|p| p.0 <= t) {
+            0 => 1.0,
+            k => s[k - 1].1,
+        }
+    };
+    // le posizioni senza prezzi live restano ferme alla chiusura (contano 1)
+    let still: f64 = pos.iter().filter(|(s, _)| missing.contains(&s.as_str())).map(|p| p.1).sum();
+    let pts: Vec<Value> = times
+        .iter()
+        .map(|&t| {
+            let v = cash + still + series.iter().map(|(w, s)| w * at(s, t)).sum::<f64>();
+            json!({ "t": t, "valore": v, "indice": bser.as_ref().map(|b| at(b, t)) })
+        })
+        .collect();
+    let open = q.values().any(|v| v["aperto"].as_bool() == Some(true));
+    json!({ "punti": pts, "mancanti": missing, "aperto": open, "ora": crate::bot::now_ts() })
+}
+
+/// Legge "SIMBOLO:peso,SIMBOLO:peso" (massimo 60 titoli, pesi tra 0 e 2).
+pub fn parse_weights(s: &str) -> Result<Vec<(String, f64)>, String> {
+    let mut out = Vec::new();
+    for it in s.split(',').filter(|x| !x.is_empty()).take(60) {
+        let (sym, w) = it.rsplit_once(':').ok_or("formato dei pesi non valido")?;
+        let ok = !sym.is_empty() && sym.len() <= 20 && sym.chars().all(|c| c.is_ascii_alphanumeric() || "-.^=".contains(c));
+        let w: f64 = w.parse().map_err(|_| "peso non valido")?;
+        if !ok || !(0.0..=2.0).contains(&w) {
+            return Err(format!("titolo o peso non valido: {it}"));
+        }
+        out.push((sym.to_uppercase(), w));
+    }
+    Ok(out)
+}

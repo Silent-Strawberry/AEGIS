@@ -140,7 +140,7 @@ export function lineChart(canvas, opts) {
     });
   }
   st.opts = opts;
-  const { times, series, yFormat = v => num(v), splitIndex } = opts;
+  const { times, series, yFormat = v => num(v), splitIndex, xFormat = date } = opts;
   const { ctx, width, height } = setupCanvas(canvas);
   const e = extent(series.map(s => s.values));
   st.layout = null;
@@ -159,8 +159,8 @@ export function lineChart(canvas, opts) {
     ctx.fillStyle = css('--text-3'); ctx.fillText(yFormat(v), left - 6, py);
   }
   ctx.textBaseline = 'alphabetic'; ctx.fillStyle = css('--text-3');
-  ctx.textAlign = 'left'; ctx.fillText(date(times[0]), left, height - 5);
-  ctx.textAlign = 'right'; if (n > 1) ctx.fillText(date(times[n - 1]), right, height - 5);
+  ctx.textAlign = 'left'; ctx.fillText(xFormat(times[0]), left, height - 5);
+  ctx.textAlign = 'right'; if (n > 1) ctx.fillText(xFormat(times[n - 1]), right, height - 5);
   if (Number.isInteger(splitIndex) && splitIndex >= 0 && splitIndex < n) {
     const sx = Math.round(x(splitIndex)) + 0.5;
     ctx.strokeStyle = css('--warn'); ctx.setLineDash([4, 4]);
@@ -179,7 +179,7 @@ export function lineChart(canvas, opts) {
     const hx = Math.round(x(st.hover)) + 0.5;
     ctx.strokeStyle = css('--border-strong'); ctx.beginPath(); ctx.moveTo(hx, top); ctx.lineTo(hx, bottom); ctx.stroke();
     st.tip.replaceChildren(
-      Object.assign(document.createElement('div'), { textContent: date(times[st.hover]) }),
+      Object.assign(document.createElement('div'), { textContent: xFormat(times[st.hover]) }),
       ...series.map(s => Object.assign(document.createElement('div'), { textContent: `${s.label}: ${fin(s.values[st.hover]) ? yFormat(s.values[st.hover]) : '—'}` })));
     st.tip.hidden = false;
     st.tip.style.left = `${Math.min(st.tipPos.x + 12, Math.max(0, width - 170))}px`;

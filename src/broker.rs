@@ -282,14 +282,29 @@ fn ib_agent() -> &'static ureq::Agent {
     })
 }
 
+/// Il Gateway ascolta sulla porta 5000 di questo PC? Controllo rapido (meno di un secondo) prima delle
+/// chiamate: su Windows una connessione a una porta chiusa di localhost impiega alcuni secondi a fallire.
+fn gateway_up() -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    ["127.0.0.1:5000", "[::1]:5000"]
+        .iter()
+        .filter_map(|a| a.parse::<SocketAddr>().ok())
+        .any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(400)).is_ok())
+}
+
+pub const IB_OFF: &str = "Client Portal Gateway non avviato: AEGIS non trova il Gateway di Interactive Brokers su https://localhost:5000. Avvialo, esegui l'accesso e premi «Prova il collegamento».";
+
 fn ib(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    if !gateway_up() {
+        return Err(IB_OFF.to_string());
+    }
     let req = ib_agent().request(method, &format!("{IB}{path}")).set("User-Agent", "AEGIS").set("Accept", "application/json");
     let resp = match body {
         Some(b) => req.send_json(b.clone()),
         None => req.call(),
     }
     .map_err(|e| match e {
-        ureq::Error::Transport(_) => "Client Portal Gateway non raggiungibile su https://localhost:5000: avvialo ed esegui l'accesso".to_string(),
+        ureq::Error::Transport(_) => IB_OFF.to_string(),
         ureq::Error::Status(401, _) => "Gateway non autenticato: apri https://localhost:5000 ed esegui l'accesso a Interactive Brokers".to_string(),
         other => api_error(other),
     })?;

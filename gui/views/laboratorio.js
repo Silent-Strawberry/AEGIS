@@ -2,11 +2,10 @@
 // statistiche contro l'indice, rendimenti per anno e operazioni, storico dei backtest; poi Monte Carlo,
 // qualita' del modello e verifiche automatiche.
 import { get, marketName, market } from '../api.js';
-import { h, card, tabs, field, textInput, btn, table, loadInto, toast } from '../ui.js';
-import { lineChart, autoRedraw } from '../charts.js';
+import { h, card, tabs, field, textInput, btn, table, loadInto, toast, checkbox } from '../ui.js';
 import { jobConsole, money } from '../console.js';
 import { num, pct, pctSigned, date, dateTime, tone } from '../format.js';
-import { desc, kpi, css, downloadCsv } from '../widgets.js';
+import { desc, kpi, downloadCsv, periodChart, portfolioLive } from '../widgets.js';
 
 export const title = 'Backtest e verifiche';
 
@@ -55,7 +54,14 @@ export async function mount(root, { signal } = {}) {
         const sig = AbortSignal.any([signal, chartAbort.signal].filter(Boolean));
         const cur = r.valuta ?? 'EUR';
         const s = r.aegis ?? {}; const b = r.indice ?? {};
-        const canvas = h('canvas', { class: 'chart', attrs: { role: 'img', 'aria-label': 'Curva del capitale: AEGIS e indice' } });
+        const pc = periodChart({ id: 'backtest', points: r.curva ?? [], cur, botLabel: 'AEGIS', benchLabel: r.benchmark, signal: sig, ariaLabel: 'Curva del capitale: AEGIS e indice',
+          live: portfolioLive(r.mercato, async ls => {
+            // LIVE: il portafoglio che il modello tiene oggi, scalato al capitale finale del test
+            const g = await get(`/api/segnali?m=${encodeURIComponent(r.mercato)}`, { quiet: true, signal: ls, timeoutMs: 120000 });
+            const base = s.finale;
+            return { posizioni: (g.posizioni ?? []).map(p => ({ titolo: p.titolo, valore: p.peso * base })), liquidita: (g.liquidita ?? 0) * base, base,
+              nota: 'portafoglio attuale del modello scalato al capitale finale del test' };
+          }) });
         const rows = [
           ['Rendimento annuo (CAGR)', x => pctSigned(x.cagr, 1)], ['Rendimento totale', x => pctSigned(x.rendimento, 1)], ['Massimo drawdown', x => pct(x.maxDrawdown, 1)],
           ['Sharpe', x => num(x.sharpe, 2)], ['Sortino', x => num(x.sortino, 2)], ['Volatilità annua', x => pct(x.volatilita, 1)],
@@ -84,10 +90,11 @@ export async function mount(root, { signal } = {}) {
         paintTrades();
         resultBody.replaceChildren(
           h('div', { class: 'hint', text: `${r.mercato} · dal ${date(r.da)} al ${date(r.a)} · capitale ${money(r.capitale, cur, 0)} · eseguito il ${dateTime(r.creato * 1000)}` }),
+          h('div', { class: 'hint', text: changesText(r) }),
           h('div', { class: 'grid-kpi' }, kpi('Rendimento annuo (CAGR)', pctSigned(s.cagr, 1), `indice ${pctSigned(b.cagr, 1)} lordo, ${pctSigned(r.indiceNettoCagr, 1)} netto`, tone(s.cagr - (r.indiceNettoCagr ?? b.cagr))),
             kpi('Massimo drawdown', pct(s.maxDrawdown, 1), `indice ${pct(b.maxDrawdown, 1)}`, 'loss'), kpi('Sharpe', num(s.sharpe, 2), `indice ${num(b.sharpe, 2)}`),
             kpi('Operazioni vincenti', pct(s.vincenti, 0), `${num(s.operazioni, 0)} operazioni chiuse`), kpi('Capitale finale', money(s.finale, cur, 0), `indice ${money(b.finale, cur, 0)}`)),
-          h('div', { class: 'chart-wrap' }, canvas),
+          pc.el,
           h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), `${r.benchmark} compra e tieni (lordo)`)),
           table([{ label: '', value: x => x[0] }, { label: 'AEGIS', num: true, value: x => x[1](s) }, { label: `Indice ${r.benchmark}`, num: true, value: x => x[1](b) }], rows),
           h('p', null, `Commissioni ${money(r.commissioni, cur)} · tasse pagate ${money(r.tasse, cur)} · ribilanciamenti ${num(r.ribilanciamenti, 0)}`, h('span', { class: 'hint', text: ' Stima, da verificare con un commercialista.' })),
@@ -96,12 +103,6 @@ export async function mount(root, { signal } = {}) {
             { label: 'Indice', num: true, value: y => (typeof y.indice === 'number' ? h('span', { class: tone(y.indice), text: pctSigned(y.indice, 1) }) : '—') },
             { label: 'Differenza', num: true, value: y => (typeof y.indice === 'number' ? h('span', { class: tone(y.aegis - y.indice), text: pctSigned(y.aegis - y.indice, 1) }) : '—') }], [...(r.annuali ?? [])].reverse()),
           h('h4', { class: 'sub-title', text: `Operazioni (${num(trades.length, 0)}, dalle più recenti)` }), tradesBox);
-        const pts = r.curva ?? [];
-        autoRedraw(canvas, () => lineChart(canvas, {
-          times: pts.map(p => p.data),
-          series: [{ label: 'AEGIS', values: pts.map(p => p.aegis), color: css('--accent') }, { label: 'Indice', values: pts.map(p => p.benchmark), color: css('--text-3'), dashed: true }],
-          yFormat: v => money(v, cur, 0),
-        }), sig);
       }
 
       const loadHistory = () => loadInto(historyBody, () => get('/api/backtest/storico', { quiet: true, signal }), d => {
@@ -134,6 +135,9 @@ export async function mount(root, { signal } = {}) {
         if (da.value) args.push('--da', da.value);
         if (a.value) args.push('--a', a.value);
         if (c) args.push('--capitale', c);
+        const ov = settings.args();
+        if (ov.error) { err.textContent = ov.error; settings.el.open = true; return; }
+        args.push(...ov.args);
         runBtn.disabled = true; runBtn.replaceChildren(h('span', { class: 'spinner' }), ' Calcolo in corso…');
         const mine = ++gen;
         try {
@@ -145,11 +149,13 @@ export async function mount(root, { signal } = {}) {
         } finally { runBtn.disabled = false; runBtn.textContent = 'Avvia backtest'; }
       };
       const runBtn = btn('Avvia backtest', go, 'btn-primary');
+      const settings = testSettings(signal);
       const form = card(`Backtest · ${marketName()}`);
       form.body.append(
         h('div', { class: 'form-grid' }, field('Dal', da, 'Vuoto = inizio della configurazione.'), field('Al', a, 'Vuoto = fino all\'ultimo dato.'), field('Capitale iniziale', cap, `Valuta del mercato ${market()}.`)),
+        settings.el,
         err, h('div', { class: 'form-actions' }, runBtn),
-        h('div', { class: 'hint', text: 'Universo, costi e tasse sono quelli del mercato scelto in alto (modificabili in Impostazioni). Usa sempre i parametri calibrati e l\'ensemble.' }));
+        h('div', { class: 'hint', text: 'Le impostazioni del test valgono solo per questo backtest: la configurazione del bot, il paper trading e la simulazione non cambiano. Per cambiarle in modo permanente usa Impostazioni.' }));
       get('/api/backtest', { quiet: true, signal }).then(r => { if (r?.aegis) showResult(r); }).catch(() => {});
       loadHistory();
       return [form.el, resultCard.el, historyCard.el, out];
@@ -174,4 +180,128 @@ export async function mount(root, { signal } = {}) {
     { id: 'backtest', label: 'Backtest' }, { id: 'montecarlo', label: 'Monte Carlo' }, { id: 'modello', label: 'Modello' }, { id: 'verifica', label: 'Verifiche' },
   ], PANES[active] ? active : 'backtest', show), body);
   show(PANES[active] ? active : 'backtest');
+}
+
+// ---------------------------------------------------------------- impostazioni del test
+
+// [prefisso, campo, etichetta, tipo (int | num | pct | bool), spiegazione]
+const TEST_GROUPS = [
+  ['Strategia: quali titoli e quanto', 'La scelta dei titoli e la dimensione delle posizioni.', [
+    ['p.', 'top_n', 'Titoli in portafoglio', 'int', 'Quanti titoli tiene al massimo.'],
+    ['p.', 'rebalance_days', 'Ribilancia ogni (sedute)', 'int', '21 sedute ≈ un mese.'],
+    ['p.', 'hold_buffer', 'Margine di tenuta', 'num', 'Un titolo resta finché è entro titoli × margine in classifica: più alto = meno vendite.'],
+    ['p.', 'max_weight', 'Peso massimo per titolo', 'pct', 'Quota massima del conto su un solo titolo.'],
+    ['p.', 'max_exposure', 'Esposizione massima', 'pct', 'Quota massima investita (il resto resta liquido).'],
+    ['p.', 'target_vol', 'Volatilità obiettivo', 'pct', 'Riduce l\'esposizione quando il mercato oscilla troppo (0 = spento).'],
+    ['p.', 'trend_filter', 'Compra solo sopra la media a 200 sedute', 'bool', 'Evita i titoli in trend ribassista.'],
+    ['p.', 'min_confirm', 'Conferme minime per entrare (su 7)', 'int', 'Segnali indipendenti che devono essere d\'accordo (0 = nessun filtro).'],
+    ['p.', 'core_weight', 'Quota fissa nell\'indice', 'pct', 'Parte del conto sempre nell\'indice (core-satellite).'],
+    ['p.', 'min_trade_frac', 'Variazione minima per operare', 'pct', 'Sotto questa quota del conto non ribilancia (meno commissioni).'],
+  ]],
+  ['Protezioni', 'Come il bot si difende da cali e crolli.', [
+    ['p.', 'use_regime', 'Riduci l\'esposizione con il regime di mercato', 'bool', ''],
+    ['p.', 'exp_neutral', 'Esposizione con regime NEUTRALE', 'pct', ''],
+    ['p.', 'exp_risk_off', 'Esposizione con regime RISK-OFF', 'pct', ''],
+    ['p.', 'exp_crisis', 'Esposizione con regime CRISI', 'pct', ''],
+    ['p.', 'crash_guard', 'Crash guard', 'bool', 'Difesa rapida dai crolli improvvisi.'],
+    ['p.', 'crash_drop', 'Crollo dell\'indice in 10 sedute che fa scattare il crash guard', 'pct', ''],
+    ['p.', 'crash_expo', 'Esposizione durante il crollo', 'pct', ''],
+    ['p.', 'atr_stop_mult', 'Trailing stop (multipli di ATR)', 'num', 'Vende se il prezzo scende di k volte la volatilità dal massimo (0 = spento).'],
+    ['p.', 'cat_stop', 'Stop anti-catastrofe', 'pct', 'Vende se il titolo perde questa quota sotto il prezzo medio (0 = spento).'],
+    ['p.', 'dd_brake', 'Freno sul calo del conto', 'pct', 'Oltre questo calo dal massimo l\'esposizione si dimezza (0 = spento).'],
+    ['p.', 'safe_haven', 'Usa i beni rifugio', 'bool', 'Parcheggia la liquidità nei rifugi con trend positivo.'],
+    ['p.', 'safe_haven_max', 'Quota massima nei rifugi', 'pct', ''],
+  ]],
+  ['Costi', 'Commissioni e slippage applicati a ogni operazione.', [
+    ['c.', 'commission_pct', 'Commissione', 'pct', 'Percentuale sul controvalore.'],
+    ['c.', 'commission_min', 'Commissione minima', 'num', 'Nella valuta del mercato.'],
+    ['c.', 'commission_max', 'Commissione massima', 'num', '0 = nessun tetto.'],
+    ['c.', 'slippage_bps', 'Slippage (punti base)', 'num', '5 = 0,05% di prezzo peggiore a ogni esecuzione.'],
+    ['c.', 'whole_shares', 'Solo azioni intere', 'bool', 'Spento = quote frazionarie (crypto, alcuni broker).'],
+  ]],
+  ['Tasse', 'Fisco italiano con zainetto delle minusvalenze.', [
+    ['t.', 'enabled', 'Applica le tasse', 'bool', ''],
+    ['t.', 'rate', 'Aliquota sulle plusvalenze', 'pct', '26% in Italia, 33% per le crypto.'],
+    ['t.', 'dividend_rate', 'Aliquota sui dividendi', 'pct', ''],
+  ]],
+];
+const SECTION = { 'p.': 'params', 'c.': 'costi', 't.': 'tasse' };
+const LABELS = Object.fromEntries(TEST_GROUPS.flatMap(g => g[2]).map(f => [f[0] + f[1], f[2]]));
+
+const itNum = v => String(Number(v.toFixed(4))).replace('.', ',');
+function readNum(text) {
+  const s = String(text).trim().replace(/\s|%/g, '');
+  if (!s) return null;
+  const n = Number(s.includes(',') ? s.replace(/\./g, '').replace(',', '.') : s);
+  return Number.isFinite(n) ? n : NaN;
+}
+function showValue(type, v) {
+  if (type === 'bool') return v ? 'sì' : 'no';
+  if (type === 'pct') return `${itNum(v * 100)}%`;
+  return itNum(v);
+}
+
+/** Riassunto delle impostazioni modificate in un risultato salvato. */
+function changesText(r) {
+  const m = Object.entries(r.modifiche ?? {}).filter(([k]) => k !== 'ensemble');
+  const parts = m.map(([k, v]) => {
+    const f = TEST_GROUPS.flatMap(g => g[2]).find(x => x[0] + x[1] === k);
+    return `${LABELS[k] ?? k} ${f ? showValue(f[3], v) : v}`;
+  });
+  if (r.ensemble === false) parts.push('senza ensemble');
+  return parts.length ? `Impostazioni modificate: ${parts.join(' · ')}` : 'Impostazioni del bot, senza modifiche.';
+}
+
+function testSettings(signal) {
+  const el = h('details', { class: 'test-settings', attrs: { open: '' } }, h('summary', { text: 'Impostazioni del test (strategia, protezioni, costi, tasse)' }));
+  const body = h('div', null, h('div', { class: 'hint', text: 'Carico le impostazioni del bot…' }));
+  el.append(body);
+  let base = null; const inputs = [];
+  let ens = null;
+  get(`/api/backtest/impostazioni?m=${encodeURIComponent(market())}`, { quiet: true, signal }).then(d => {
+    base = d;
+    const groups = TEST_GROUPS.map(([title, help, fields], gi) => {
+      const grid = h('div', { class: 'form-grid' });
+      for (const [pre, key, label, type, hint] of fields) {
+        const def = d[SECTION[pre]]?.[key];
+        if (def === undefined) continue;
+        let control;
+        if (type === 'bool') { control = checkbox(label, def); grid.append(h('div', { class: 'field' }, control, hint ? h('span', { class: 'hint', text: hint }) : null)); }
+        else {
+          control = textInput({ value: type === 'pct' ? itNum(def * 100) : itNum(def), inputmode: 'decimal' });
+          grid.append(field(type === 'pct' ? `${label} (%)` : label, control, `${hint ? `${hint} ` : ''}Bot: ${showValue(type, def)}.`.trim()));
+        }
+        inputs.push({ pre, key, label, type, def, control, shown: type === 'bool' ? null : readNum(control.value) });
+      }
+      return h('details', { class: 'settings-group', attrs: gi === 0 ? { open: '' } : {} }, h('summary', { text: title }), h('p', { class: 'muted', text: help }), grid);
+    });
+    ens = checkbox(`Usa l'ensemble come il bot (${d.ensemble} set di parametri in più)`, true);
+    body.replaceChildren(
+      h('p', { class: 'muted', text: 'Partono dai valori del bot per questo mercato. Cambia quello che vuoi provare: il test userà i nuovi valori, il bot no. Con l\'ensemble acceso le modifiche alla strategia valgono per tutti i set di parametri.' }),
+      ...groups, h('div', { class: 'field' }, ens, h('span', { class: 'hint', text: 'Spento = solo il set di parametri principale (più veloce, di solito meno stabile).' })),
+      h('div', { class: 'form-actions' }, btn('Ripristina i valori del bot', () => {
+        for (const i of inputs) { if (i.type === 'bool') i.control.input.checked = !!i.def; else i.control.value = i.type === 'pct' ? itNum(i.def * 100) : itNum(i.def); }
+        ens.input.checked = true;
+      }, 'btn-ghost')));
+  }).catch(e => { body.replaceChildren(h('div', { class: 'error-box', text: `Impostazioni non disponibili: ${e.message ?? e}` })); });
+
+  /** Opzioni da passare al comando backtest: solo i valori diversi da quelli del bot. */
+  function args() {
+    if (!base) return { args: [] };
+    const out = [];
+    for (const i of inputs) {
+      if (i.type === 'bool') { const v = i.control.input.checked; if (v !== !!i.def) out.push(`--${i.pre}${i.key}`, v ? 'si' : 'no'); continue; }
+      const n = readNum(i.control.value);
+      if (n === null) return { error: `${i.label}: inserisci un valore.` };
+      if (Number.isNaN(n) || n < 0) return { error: `${i.label}: valore non valido.` };
+      if (i.type === 'int' && !Number.isInteger(n)) return { error: `${i.label}: serve un numero intero.` };
+      if (i.type === 'pct' && n > 100) return { error: `${i.label}: al massimo 100%.` };
+      if (Math.abs(n - i.shown) < 1e-12) continue; // non toccato: resta il valore esatto del bot (anche oltre i 4 decimali mostrati)
+      const v = i.type === 'pct' ? Number((n / 100).toFixed(10)) : n;
+      out.push(`--${i.pre}${i.key}`, String(v));
+    }
+    if (ens && !ens.input.checked) out.push('--ensemble', 'no');
+    return { args: out };
+  }
+  return { el, args };
 }
