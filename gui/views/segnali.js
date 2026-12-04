@@ -1,10 +1,12 @@
-// Segnali: il portafoglio del modello oggi, riscalato sul capitale scelto, e gli ordini per la prossima apertura.
-import { get, withMarket } from '../api.js';
+// Segnali e stime: il portafoglio del modello oggi, riscalato sul capitale scelto, gli ordini per la prossima apertura
+// e le stime statistiche per titolo (fasce di prezzo a 1 settimana e 1 mese, come le "Stime" di BotMercati).
+import { get, withMarket, marketName } from '../api.js';
 import { h, card, loadInto, table, field, textInput, btn } from '../ui.js';
-import { pct, pctSigned, num, tone } from '../format.js';
+import { pct, pctSigned, num, qty, tone } from '../format.js';
 import { money } from '../console.js';
+import { desc, estimatesView } from '../widgets.js';
 
-export const title = 'Segnali';
+export const title = 'Segnali e stime';
 
 export async function mount(root, { signal } = {}) {
   let capital = '';
@@ -18,7 +20,27 @@ export async function mount(root, { signal } = {}) {
     return loadInto(box, () => get(withMarket(q), { signal }), d => render(d), { signal });
   };
   capInput.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
-  root.append(h('div', { class: 'inline-form' }, field('Il tuo capitale', capInput), btn('Calcola', go, 'btn-primary')), box);
+
+  // ---- stime per titolo ----
+  const estCard = card('Stime per titolo');
+  const estBox = h('div');
+  const symIn = textInput({ placeholder: 'vuoto = titoli in portafoglio e del modello', autocomplete: 'off' });
+  symIn.setAttribute('list', 'aegis-simboli');
+  const list = h('datalist', { attrs: { id: 'aegis-simboli' } });
+  const goEst = () => {
+    const syms = symIn.value.split(/[\s,;]+/).map(x => x.trim().toUpperCase()).filter(Boolean).join(',');
+    return loadInto(estBox, () => get(withMarket(`/api/stime${syms ? `?simboli=${encodeURIComponent(syms)}` : ''}`), { signal, timeoutMs: 120000 }), d => {
+      if (!list.childElementCount) list.append(...(d.disponibili ?? []).map(x => h('option', { attrs: { value: x } })));
+      return estimatesView(d, signal);
+    }, { signal });
+  };
+  symIn.addEventListener('keydown', e => { if (e.key === 'Enter') goEst(); });
+  estCard.body.append(h('div', { class: 'inline-form' }, field('Titoli (separati da virgola)', symIn), list, btn('Calcola le stime', goEst, 'btn-primary')), estBox);
+
+  root.append(desc(`Segnali e stime · ${marketName()}`, [
+    "Segnali: il portafoglio che il modello terrebbe oggi, riscalato sul tuo capitale, e gli ordini che il backtest eseguirebbe alla prossima apertura. Per ogni titolo vedi la probabilità di rialzo stimata, quante conferme indipendenti ha e gli stop di protezione.",
+    'Stime: per ogni titolo trend, momentum a 1, 3, 6 e 12 mesi, RSI, volatilità, distanza dai massimi e la fascia in cui il prezzo è finito di solito dopo 1 settimana e dopo 1 mese. Sono statistiche sul passato, non previsioni.',
+  ]), h('div', { class: 'inline-form' }, field('Il tuo capitale', capInput), btn('Calcola', go, 'btn-primary')), box, estCard.el);
 
   function render(d) {
     const cur = d.mercato?.valuta ?? 'EUR';
@@ -36,7 +58,7 @@ export async function mount(root, { signal } = {}) {
     orders.body.append(d.ordini.length ? table([
       { label: 'Azione', value: o => h('span', { class: o.lato === 'COMPRA' ? 'gain' : 'loss', text: o.lato }) },
       { label: 'Titolo', value: o => o.titolo },
-      { label: 'Azioni', num: true, value: o => `~${num(o.azioni, 0)}` },
+      { label: 'Azioni', num: true, value: o => `~${qty(o.azioni)}` },
       { label: 'Importo', num: true, value: o => money(o.valore, cur) },
       { label: 'Peso obiettivo', num: true, value: o => pct(o.pesoObiettivo, 1) },
       { label: 'Motivo', value: o => o.motivo + (o.rinviato ? ' (rinviato)' : '') },
@@ -47,7 +69,7 @@ export async function mount(root, { signal } = {}) {
       { label: 'Titolo', value: p => p.titolo },
       { label: 'Peso', num: true, value: p => pct(p.peso, 1) },
       { label: 'Valore', num: true, value: p => money(p.valore, cur) },
-      { label: 'Azioni', num: true, value: p => num(p.azioni, 0) },
+      { label: 'Azioni', num: true, value: p => qty(p.azioni) },
       { label: 'Prezzo', num: true, value: p => money(p.prezzo, cur) },
       { label: 'Stop', num: true, value: p => (p.stop ? money(p.stop, cur) : '—') },
       { label: 'Guadagno', num: true, value: p => h('span', { class: tone(p.guadagno), text: pctSigned(p.guadagno, 1) }) },
@@ -73,4 +95,5 @@ export async function mount(root, { signal } = {}) {
   }
 
   await go();
+  goEst();
 }
