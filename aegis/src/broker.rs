@@ -476,30 +476,73 @@ pub fn yahoo_suffix(exchange: &str) -> Option<&'static str> {
     })
 }
 
+static CONID_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn conid_cache_path() -> PathBuf {
     PathBuf::from("ibkr_conid.json")
 }
 
-/// Identificativo IBKR del contratto (conid) di un titolo, cercato una volta e poi ricordato.
-fn ib_conid(sym: &str) -> Result<i64, String> {
-    let mut cache: Value = std::fs::read_to_string(conid_cache_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-    if let Some(c) = cache[sym].as_i64() {
-        return Ok(c);
+/// Legge una voce della cache `ibkr_conid.json`: supporta sia il formato legacy intero (`12345`)
+/// sia il nuovo formato `{ "conid": 12345, "currency": "GBX" }`.
+pub fn parse_conid_entry(v: &Value) -> Option<(i64, Option<String>)> {
+    if let Some(c) = v.as_i64() {
+        return Some((c, None));
     }
-    let (base, ex, _) = ib_exchange(sym);
-    let r = ib("GET", &format!("/iserver/secdef/search?symbol={}&secType=STK", base.replace(' ', "%20")), None)?;
-    let num = |v: &Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
-    let list = r.as_array().cloned().unwrap_or_default();
-    let pick = list
-        .iter()
-        .find(|x| x["description"].as_str() == Some(ex))
-        .or_else(|| list.iter().find(|x| x["sections"].as_array().into_iter().flatten().any(|s| s["secType"] == "STK" && s["exchange"].as_str().unwrap_or("").split(';').any(|e| e == ex))))
-        .or_else(|| if ex == "SMART" { list.first() } else { None })
-        .ok_or_else(|| format!("{sym}: contratto non trovato su {ex} presso Interactive Brokers"))?;
-    let c = num(&pick["conid"]).ok_or("conid non valido")?;
-    cache[sym] = json!(c);
-    let _ = atomic_write(&conid_cache_path(), serde_json::to_string_pretty(&cache).unwrap().as_bytes());
-    Ok(c)
+    let c = v.get("conid").and_then(|x| x.as_i64())?;
+    let cur = v.get("currency").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Some((c, cur))
+}
+
+/// Riconverte un prezzo limite in EUR nella valuta nativa del contratto IBKR dato `fx_to_eur`.
+pub fn ib_eur_to_native_limit(lp_eur: f64, fx_to_eur: f64) -> Result<f64, String> {
+    if !lp_eur.is_finite() || lp_eur <= 0.0 || !fx_to_eur.is_finite() || fx_to_eur <= 0.0 {
+        return Err("prezzo limite o cambio non valido".into());
+    }
+    let lp_native = lp_eur / fx_to_eur;
+    if !lp_native.is_finite() || lp_native <= 0.0 {
+        return Err("prezzo limite non valido nella valuta del contratto".into());
+    }
+    Ok(lp_native)
+}
+
+/// Identificativo IBKR del contratto (conid) e valuta nativa reale (es. `GBX` vs `GBP` su LSE).
+fn ib_contract(sym: &str) -> Result<(i64, String), String> {
+    let cached = {
+        let _g = CONID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cache: Value = std::fs::read_to_string(conid_cache_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+        parse_conid_entry(&cache[sym])
+    };
+    if let Some((c, Some(cur))) = cached {
+        return Ok((c, cur));
+    }
+    let (base, ex, fallback_cur) = ib_exchange(sym);
+    let c = match cached {
+        Some((c, _)) => c,
+        None => {
+            let r = ib("GET", &format!("/iserver/secdef/search?symbol={}&secType=STK", base.replace(' ', "%20")), None)?;
+            let num = |v: &Value| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
+            let list = r.as_array().cloned().unwrap_or_default();
+            let pick = list
+                .iter()
+                .find(|x| x["description"].as_str() == Some(ex))
+                .or_else(|| list.iter().find(|x| x["sections"].as_array().into_iter().flatten().any(|s| s["secType"] == "STK" && s["exchange"].as_str().unwrap_or("").split(';').any(|e| e == ex))))
+                .or_else(|| if ex == "SMART" { list.first() } else { None })
+                .ok_or_else(|| format!("{sym}: contratto non trovato su {ex} presso Interactive Brokers"))?;
+            num(&pick["conid"]).ok_or("conid non valido")?
+        }
+    };
+    let cur = ib("GET", &format!("/iserver/contract/{c}/info"), None)
+        .ok()
+        .and_then(|info| info["currency"].as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_cur.to_string());
+    {
+        let _g = CONID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache: Value = std::fs::read_to_string(conid_cache_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+        cache[sym] = json!({ "conid": c, "currency": cur });
+        let _ = atomic_write(&conid_cache_path(), serde_json::to_string_pretty(&cache).unwrap().as_bytes());
+    }
+    Ok((c, cur))
 }
 
 fn ib_fx_to_eur(cur: &str) -> Result<f64, String> {
@@ -521,8 +564,11 @@ fn ib_account() -> Result<Account, String> {
     let f = |v: &Value| v["amount"].as_f64().or(v.as_f64()).unwrap_or(0.0);
     let sum = ib("GET", &format!("/portfolio/{id}/summary"), None)?;
     let pos = ib("GET", &format!("/portfolio/{id}/positions/0"), None)?;
-    let cache: Value = std::fs::read_to_string(conid_cache_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-    let by_conid = |c: i64| cache.as_object().and_then(|o| o.iter().find(|(_, v)| v.as_i64() == Some(c)).map(|(k, _)| k.clone()));
+    let cache: Value = {
+        let _g = CONID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::read_to_string(conid_cache_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}))
+    };
+    let by_conid = |c: i64| cache.as_object().and_then(|o| o.iter().find(|(_, v)| parse_conid_entry(v).map(|x| x.0) == Some(c)).map(|(k, _)| k.clone()));
     let mut holdings = Vec::new();
     for p in pos.as_array().into_iter().flatten() {
         let qty = p["position"].as_f64().unwrap_or(0.0);
@@ -659,21 +705,16 @@ fn ib_place(sym: &str, buy: bool, qty: f64, limit_px: Option<f64>) -> Result<Val
     if q < 1.0 {
         return Err("importo troppo piccolo per comprare o vendere un'azione intera".into());
     }
-    // Se e' un ordine Limit, riconverte `limit_px` da EUR alla valuta nativa del contratto (es. CHF su EBS)
+    let id = ib_account_id()?;
+    let (conid, cur) = ib_contract(sym)?;
+    // Se e' un ordine Limit, riconverte `limit_px` da EUR alla valuta nativa reale del contratto (es. GBX su LSE, CHF su EBS)
     let native_limit = match limit_px {
         Some(lp_eur) => {
-            let (_, _, cur) = ib_exchange(sym);
-            let fx = ib_fx_to_eur(cur)?;
-            let lp_native = lp_eur / fx;
-            if !lp_native.is_finite() || lp_native <= 0.0 {
-                return Err(format!("{sym}: prezzo limite non valido nella valuta del contratto ({cur})"));
-            }
-            Some(lp_native)
+            let fx = ib_fx_to_eur(&cur)?;
+            Some(ib_eur_to_native_limit(lp_eur, fx)?)
         }
         None => None,
     };
-    let id = ib_account_id()?;
-    let conid = ib_conid(sym)?;
     let coid = make_client_order_id(sym, buy);
     let order = build_ibkr_order(conid, sym, buy, q, native_limit, &coid);
     let mut r = ib("POST", &format!("/iserver/account/{id}/orders"), Some(&order))?;
@@ -897,5 +938,20 @@ mod tests {
         assert_eq!(floor_dec(1.23459, 4), "1.2345");
         assert_eq!(floor_dec(f64::NAN, 4), "0");
         assert_eq!(floor_dec(-1.0, 4), "0");
+
+        // Cache conid legacy int + nuovo formato oggetto con currency reale (GBX vs GBP)
+        assert_eq!(parse_conid_entry(&json!(12345)), Some((12345, None)));
+        assert_eq!(parse_conid_entry(&json!({ "conid": 999, "currency": "GBX" })), Some((999, Some("GBX".to_string()))));
+        assert_eq!(parse_conid_entry(&Value::Null), None);
+
+        // Conversione limite EUR -> GBP vs GBX (100x pence) con EUR/GBP = 0.85
+        let fx_gbp = 1.0 / 0.85;
+        let fx_gbx = 0.01 / 0.85;
+        let lp_gbp = ib_eur_to_native_limit(1.176470588, fx_gbp).unwrap();
+        let lp_gbx = ib_eur_to_native_limit(1.176470588, fx_gbx).unwrap();
+        assert!((lp_gbp - 1.0).abs() < 1e-6);
+        assert!((lp_gbx - 100.0).abs() < 1e-4);
+        assert!(ib_eur_to_native_limit(f64::NAN, 1.0).is_err());
+        assert!(ib_eur_to_native_limit(10.0, 0.0).is_err());
     }
 }

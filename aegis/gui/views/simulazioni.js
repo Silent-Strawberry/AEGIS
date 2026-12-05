@@ -2,9 +2,9 @@
 // imparano per ogni mercato, impostazioni del bot automatico, cosa ha imparato, i suoi errori e le posizioni attuali.
 import { get, post, withMarket, marketName, marketList, market, setMarket } from '../api.js';
 import { h, card, loadInto, table, field, textInput, select, btn, confirmModal, toast, checkbox } from '../ui.js';
-import { pct, pctSigned, num, date, tone, qty } from '../format.js';
+import { pct, pctSigned, num, date, tone, qty, inputNumber, parseNumber } from '../format.js';
 import { money, jobConsole } from '../console.js';
-import { desc, kpi, css, periodChart, portfolioLive, simPortfolio } from '../widgets.js';
+import { desc, kpi, downloadCsv, periodChart, portfolioLive, simPortfolio } from '../widgets.js';
 
 export const title = 'Impostazioni simulazioni';
 
@@ -76,13 +76,23 @@ export async function mount(root, { signal } = {}) {
 
   function startForm(d, restart) {
     const da = textInput({ placeholder: 'automatica (dopo gli anni di studio iniziali)' });
-    const cap = textInput({ value: String(d?.capitale ?? d?.capitalePredefinito ?? 10000), inputmode: 'decimal' });
+    const cap = textInput({ value: inputNumber(d?.capitale ?? d?.capitalePredefinito ?? 10000, 2), inputmode: 'decimal' });
     const mesi = select([{ value: '6', label: 'ogni 6 mesi' }, { value: '12', label: 'ogni 12 mesi' }, { value: '24', label: 'ogni 24 mesi (come il walk-forward validato)' }], String(d?.mesiPerPeriodo ?? 24));
     const prove = select([{ value: '300', label: 'rapido (300 prove)' }, { value: '1000', label: 'normale (1000 prove)' }, { value: '2000', label: 'accurato (2000 prove, come la calibrazione)' }], '2000');
     const go = async () => {
+      const capParsed = parseNumber(cap.value.trim());
+      if (capParsed === null || !(capParsed > 0)) {
+        toast('Capitale non valido (inserisci un importo positivo).', 'warn');
+        return;
+      }
+      const daVal = da.value.trim();
+      if (daVal && !/^\d{4}-\d{2}-\d{2}$/.test(daVal)) {
+        toast('Data di inizio non valida (usa AAAA-MM-GG).', 'warn');
+        return;
+      }
       if (restart && !(await confirmModal({ title: 'Cambiare la simulazione?', text: 'La simulazione attuale e tutto ciò che il bot ha imparato su questo mercato verranno sostituiti da una nuova simulazione con queste impostazioni.', confirmLabel: 'Ricomincia', danger: true }))) return;
-      const args = ['--capitale', cap.value.trim().replace(/\s/g, '') || '10000', '--mesi', mesi.value, '--prove', prove.value];
-      if (da.value.trim()) args.push('--da', da.value.trim());
+      const args = ['--capitale', String(capParsed), '--mesi', mesi.value, '--prove', prove.value];
+      if (daVal) args.push('--da', daVal);
       run(args, 'Simulazione pronta.');
     };
     const c = card(restart ? 'Cambia la simulazione (ricomincia con nuove impostazioni)' : `Avvia la simulazione che impara (${marketName()})`);
@@ -140,7 +150,13 @@ export async function mount(root, { signal } = {}) {
         { label: 'Tenuta', num: true, value: t => `${t.giorni} sedute` }, { label: 'Motivo della vendita', value: t => t.motivo },
       ], d.migliori));
 
-    const pos = card(`Posizioni attuali di mercato (${d.posizioni.length})`);
+    const pos = card(`Posizioni attuali di mercato (${d.posizioni.length})`, {
+      actions: d.posizioni.length ? [btn('Esporta posizioni CSV', () => {
+        downloadCsv(`simulazione-posizioni-${marketName().toLowerCase()}.csv`,
+          ['Titolo', 'Quantita', 'PrezzoMedio', 'Ultimo', 'Valore', 'GuadagnoPct'],
+          d.posizioni.map(p => [p.titolo, p.azioni, p.prezzoMedio, p.ultimo, p.valore, (p.pnl ?? 0) * 100]));
+      }, 'btn-ghost')] : undefined,
+    });
     const posBox = h('div');
     pos.body.append(posBox);
     const paintPos = live => {

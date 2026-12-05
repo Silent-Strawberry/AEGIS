@@ -757,7 +757,7 @@ pub fn analyze(pn: &Panel, st: &Settings, sym: &str) -> Result<(), String> {
     }
     println!("\n-- Rischio --");
     println!("  Volatilita' annua (EWMA+60g): {}", pctu(ss.sigma));
-    println!("  ATR14: {:.2} ({} del prezzo)", pn.atr[s][t], pctu(fe[f::ATR_PCT]));
+    println!("  ATR14: {:.2} ({} del prezzo)", pn.quoted(s, t, pn.atr[s][t]), pctu(fe[f::ATR_PCT]));
     let rets: Vec<f64> = (t.saturating_sub(504)..=t)
         .filter(|&k| k > 0 && pn.has_bar(s, k) && pn.last[s][k - 1].is_finite())
         .map(|k| pn.close[s][k] / pn.last[s][k - 1] - 1.0)
@@ -789,7 +789,7 @@ pub fn analyze(pn: &Panel, st: &Settings, sym: &str) -> Result<(), String> {
     for (lab, d) in [("1 settim.", 5.0), ("1 mese", 21.0), ("3 mesi", 63.0), ("1 anno", 252.0)] {
         print!("  {:>10}", lab);
         for q in [0.05, 0.25, 0.5, 0.75, 0.95] {
-            print!(" {:>10.2}", price_quantile(px, ss.nu, ss.sigma, d, q));
+            print!(" {:>10.2}", pn.quoted(s, t, price_quantile(px, ss.nu, ss.sigma, d, q)));
         }
         println!("   P(su) {}", pctu(prob_above(px, px, ss.nu, ss.sigma, d)));
     }
@@ -883,13 +883,18 @@ pub fn analyze(pn: &Panel, st: &Settings, sym: &str) -> Result<(), String> {
 /// tenuta fiscale, pyramiding, freni, stop, cadenza dei ribilanciamenti) che avrebbe il backtest
 /// avviato da `backtest_start`. Gli importi sono riscalati sul capitale indicato.
 pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
+    if pn.n_days() == 0 {
+        println!("Nessun dato disponibile.");
+        return;
+    }
     let t = pn.n_days() - 1;
     let p = &st.params;
     let t0 = pn.day_index(crate::data::date_to_day(&st.backtest_start).unwrap_or(0)).min(t);
     let sim = crate::engine::Sim { pn, p, ens: &st.ensemble, excl: &[], liquidate: false, costs: &st.costs, tax: &st.tax };
     let r = sim.run(t0, pn.n_days(), st.capital);
     let eq = *r.equity.last().unwrap_or(&st.capital);
-    let k = capital / eq.max(1e-9); // riscala posizioni e ordini sul capitale dell'utente
+    let eq_safe = eq.max(1e-9);
+    let k = capital / eq_safe; // riscala posizioni e ordini sul capitale dell'utente
     println!("\n=== AEGIS - portafoglio del modello e ordini per la prossima seduta (dati al {}) ===", day_to_date(pn.days[t]));
     println!(
         "Regime composito: {} (score {:+.2}) | regime lento {} vs SMA200: {} | breadth {} | VIX {:.1}",
@@ -924,24 +929,25 @@ pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
         let q = &r.final_positions.iter().find(|x| x.0 == *s).unwrap().1;
         let fa = pn.adj(*s, t);
         let px = pn.last[*s][t];
+        let avg = q.cost / q.qty.max(1e-12);
         let ss = sym_stats(pn, st, *s, t);
         invested += v;
         println!(
             "{:<9} {:>5.1}% {:>10.2} {:>8} {:>10.2} {:>10} {:>8} {:>7} {:>7} {:>4}/{}",
             pn.syms[*s],
-            v / eq * 100.0,
+            v / eq_safe * 100.0,
             v * k,
             fmt_qty(st.costs.shown_qty(q.qty * fa * k)),
             px / fa,
             if q.stop > 0.0 { format!("{:.2}", q.stop / fa) } else { "-".into() },
-            pct(px / (q.cost / q.qty) - 1.0),
+            if avg > 0.0 { pct(px / avg - 1.0) } else { "-".into() },
             pctu(ss.p_abs),
             pctu(ss.p_rel),
             crate::engine::n_confirm(pn, *s, t),
             crate::engine::N_CONFIRM
         );
     }
-    println!("Liquidita': {:.1}%   Investito: {:.1}%", (1.0 - invested / eq) * 100.0, invested / eq * 100.0);
+    println!("Liquidita': {:.1}%   Investito: {:.1}%", (1.0 - invested / eq_safe) * 100.0, invested / eq_safe * 100.0);
 
     // ordini per l'apertura di domani (eseguiti dal motore alla prossima seduta)
     if r.pending.is_empty() {
@@ -953,18 +959,19 @@ pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
         for o in &r.pending {
             let s = o.s;
             let px = pn.last[s][t];
+            let qpx = px / pn.adj(s, t);
             let cur_v = r.final_positions.iter().find(|x| x.0 == s).map(|x| x.1.qty * px).unwrap_or(0.0);
             let delta = (o.target_value - cur_v) * k;
-            if delta.abs() < 1e-6 {
+            if delta.abs() < 1e-6 || !qpx.is_finite() || qpx <= 0.0 {
                 continue;
             }
             println!(
                 "  {} {:<9} ~{:>6} azioni (~{:>10.2}) -> peso obiettivo {:>5.1}%  [{}]{}",
                 if delta > 0.0 { "COMPRA" } else { "VENDI " },
                 pn.syms[s],
-                fmt_qty(st.costs.shown_qty(delta.abs() / (px / pn.adj(s, t)))),
+                fmt_qty(st.costs.shown_qty(delta.abs() / qpx)),
                 delta.abs(),
-                o.target_value / eq * 100.0,
+                o.target_value / eq_safe * 100.0,
                 o.reason.name(),
                 if o.age > 0 || !pn.has_bar(s, t) { " (rinviato: manca la quotazione)" } else { "" }
             );
@@ -972,7 +979,7 @@ pub fn signals(pn: &Panel, st: &Settings, capital: f64) {
     }
 
     // concentrazione: gruppi/settori del portafoglio risultante
-    let tg: Vec<crate::engine::Target> = rows.iter().map(|(s, v)| crate::engine::Target { s: *s, weight: v / eq, score: ens_score(*s) }).collect();
+    let tg: Vec<crate::engine::Target> = rows.iter().map(|(s, v)| crate::engine::Target { s: *s, weight: v / eq_safe, score: ens_score(*s) }).collect();
     let groups = crate::engine::describe_groups(pn, p, t, &tg);
     if groups.iter().any(|g| g.0.len() > 1) {
         println!("\nGruppi di titoli che si muovono insieme (settore o correlazione a 120 sedute):");

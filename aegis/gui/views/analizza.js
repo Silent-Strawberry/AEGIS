@@ -26,7 +26,7 @@ export async function mount(root, { signal } = {}) {
       h('span', { class: 'hint', text: 'Top Leader Stage 2 di oggi:' }),
       ...top.map(r => h('button', {
         class: 'chip gain',
-        attrs: { type: 'button', title: `Minervini ${r.minervini}/5 · Buffett ${r.buffett}/3 · VCP ${r.vcpRatio.toFixed(2)}` },
+        attrs: { type: 'button', title: `Minervini ${r.minervini}/5 · Buffett ${r.buffett}/3 · VCP ${typeof r.vcpRatio === 'number' ? r.vcpRatio.toFixed(2) : '—'}` },
         text: `${r.titolo}${r.vcpReady ? '*' : ''}`,
         on: { click: () => { input.value = r.titolo; go(); } },
       })),

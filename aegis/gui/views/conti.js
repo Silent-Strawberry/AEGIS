@@ -5,7 +5,7 @@ import { get, post, marketList, market, isReal } from '../api.js';
 import { h, card, loadInto, table, field, textInput, select, btn, openModal, confirmModal, toast, tabs } from '../ui.js';
 import { num, dateTime, pct, parseNumber, inputNumber } from '../format.js';
 import { money } from '../console.js';
-import { desc } from '../widgets.js';
+import { desc, downloadCsv } from '../widgets.js';
 
 export const title = 'Impostazioni conti';
 
@@ -251,16 +251,19 @@ export async function mount(root, { signal } = {}) {
         const rp = d.riepilogoProposte;
         prop.body.append(h('div', { class: 'hint', text: `Riepilogo proposte: vendite ${money(rp.vendite, cur)} · acquisti ${money(rp.acquisti, cur)} · commissioni stimate ${money(rp.commissioniStimate, cur)}.` }));
       }
+      const ttl = d.propostaTtlSec ?? 3600;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const isExpired = o => o.creata > 0 && (nowSec - o.creata) > ttl;
       const checks = new Map();
       prop.body.append(table([
-        { label: '', value: o => { const c = h('input', { attrs: { type: 'checkbox', 'aria-label': `Seleziona ${o.titolo}` } }); c.checked = o.lato === 'COMPRA' || o.lato === 'VENDI'; c.disabled = !(o.lato === 'COMPRA' || o.lato === 'VENDI'); checks.set(o.id, c); return c; } },
-        { label: 'Azione', value: o => h('span', { class: o.lato === 'COMPRA' ? 'gain' : (o.lato === 'VENDI' || o.lato === 'FAT-FINGER' || o.lato === 'CIRCUIT-BREAKER') ? 'loss' : 'warn', text: o.lato }) },
+        { label: '', value: o => { const exp = isExpired(o); const c = h('input', { attrs: { type: 'checkbox', 'aria-label': `Seleziona ${o.titolo}` } }); c.checked = !exp && (o.lato === 'COMPRA' || o.lato === 'VENDI'); c.disabled = exp || !(o.lato === 'COMPRA' || o.lato === 'VENDI'); checks.set(o.id, c); return c; } },
+        { label: 'Azione', value: o => h('span', { class: isExpired(o) ? 'muted' : o.lato === 'COMPRA' ? 'gain' : (o.lato === 'VENDI' || o.lato === 'FAT-FINGER' || o.lato === 'CIRCUIT-BREAKER') ? 'loss' : 'warn', text: o.lato }) },
         { label: 'Titolo', value: o => o.titolo },
         { label: 'Importo', num: true, value: o => money(o.importo, cur) },
         { label: 'Quantità', num: true, value: o => num(o.quantita, o.quantita < 10 ? 6 : 2) },
         { label: 'Prezzo', num: true, value: o => (o.prezzo ? money(o.prezzo, cur) : '—') },
         { label: 'Peso obiettivo', num: true, value: o => pct(o.peso_obiettivo, 1) },
-        { label: 'Motivo', value: o => o.motivo },
+        { label: 'Motivo', value: o => (isExpired(o) ? h('span', { class: 'loss', text: `SCADUTA (> ${Math.round(ttl / 60)} min) — rigenera le proposte` }) : o.motivo) },
       ], d.proposte, { emptyText: 'Nessun ordine in attesa.' }));
       const selected = () => [...checks].filter(([, c]) => c.checked && !c.disabled).map(([id]) => id);
       if (d.proposte.length) {
@@ -283,14 +286,23 @@ export async function mount(root, { signal } = {}) {
       }
       out.push(prop.el);
 
-      const hist = card('Storico degli ordini inviati');
+      const hist = card('Storico degli ordini inviati', {
+        actions: d.storico?.length ? [btn('Esporta CSV', () => {
+          downloadCsv(`ordini-reali-${m.nome.toLowerCase()}.csv`,
+            ['Quando', 'Conto', 'Azione', 'Titolo', 'Importo', 'Quantita', 'Esito', 'Dettaglio'],
+            d.storico.map(r => [new Date(r.t * 1000).toISOString(), r.broker, r.lato, r.titolo, r.importo, r.quantita, r.esito, r.dettaglio]));
+        }, 'btn-ghost')] : undefined,
+      });
       hist.body.append(table([
         { label: 'Quando', value: r => dateTime(r.t * 1000) }, { label: 'Conto', value: r => r.broker },
         { label: 'Azione', value: r => r.lato }, { label: 'Titolo', value: r => r.titolo },
         { label: 'Importo', num: true, value: r => money(r.importo, cur) },
         { label: 'Esito', value: r => h('span', { class: r.esito === 'INVIATO' ? 'gain' : 'loss', text: r.esito }) }, { label: 'Dettaglio', value: r => r.dettaglio },
       ], d.storico, { emptyText: 'Nessun ordine inviato.' }));
-      out.push(hist.el, h('div', { class: 'hint', text: "AEGIS è uno strumento di analisi statistica, non consulenza finanziaria. Gli ordini sono a mercato: il prezzo eseguito può differire da quello mostrato. Inizia con il conto di prova e con un budget piccolo." }));
+      const execHint = d.limitCollarBps > 0
+        ? `Gli ordini sono Limit con collar ±${num(d.limitCollarBps / 100, 2)}% (possono restare ineseguiti se il prezzo corre oltre il limite).`
+        : 'Gli ordini sono a mercato: il prezzo eseguito può differire da quello mostrato.';
+      out.push(hist.el, h('div', { class: 'hint', text: `AEGIS è uno strumento di analisi statistica, non consulenza finanziaria. ${execHint} Inizia con il conto di prova e con un budget piccolo.` }));
       return out;
     }
 
