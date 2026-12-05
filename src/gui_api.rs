@@ -117,7 +117,32 @@ pub fn estimates(pn: &Panel, st: &Settings, syms: &[String]) -> Value {
             ));
         }
         why.push(format!("Volatilità annua {:.0}%: in un mese il prezzo resta di solito (68%) nella fascia indicata.", ss.sigma * 100.0));
+        let mc = crate::analysis::masters_checklist(pn, st, s, t);
+        let ps = crate::analysis::position_sizing_guide(q(px), q(pn.atr[s][t]), st.capital, 0.01);
+        why.push(format!(
+            "Checklist Maestri: Minervini Stage 2 {}/5 · Qualità Buffett/Munger {}/3 · VCP {:.2}{}.",
+            mc.minervini_score,
+            mc.buffett_quality,
+            mc.vcp_ratio,
+            if mc.vcp_ready { " (contrazione pronta)" } else { "" }
+        ));
+        if ps.shares > 0.0 {
+            why.push(format!(
+                "Position Sizing (rischio 1% su {:.0}): ~{:.0} azioni (peso {:.1}%), stop 2×ATR a {:.2} (-{:.1}%).",
+                st.capital,
+                ps.shares,
+                ps.weight * 100.0,
+                ps.stop_price,
+                ps.stop_dist_pct * 100.0
+            ));
+        }
+        for tr in &mc.traps {
+            why.push(format!("Trappola rilevata — {tr}"));
+        }
         out.push(json!({
+            "maestri": { "minervini": mc.minervini_score, "buffett": mc.buffett_quality, "tudorSma200": mc.tudor_above_sma200, "vcpRatio": mc.vcp_ratio, "vcpReady": mc.vcp_ready },
+            "sizing": { "azioni": ps.shares, "controvalore": ps.notional, "peso": ps.weight, "stop": ps.stop_price, "distanzaStopPct": ps.stop_dist_pct },
+            "trappole": mc.traps,
             "simbolo": pn.syms[s], "data": day_to_date(pn.days[t]), "ultimo": q(px), "sopraMedia200": above, "pendenzaMedia200": slope,
             "mom1m": m1, "mom3m": m3, "mom6m": m6, "mom12m": m12, "rsi14": rsi, "atrPct": fe[f::ATR_PCT], "volAnnua": ss.sigma,
             "dalMassimo": dd, "min52": if lo52 < f64::MAX { Some(lo52) } else { None }, "max52": if hi52 > f64::MIN { Some(hi52) } else { None },
@@ -397,7 +422,7 @@ pub fn settings_json(cfg: &Path) -> Result<Value, String> {
         "costi": { "commissionePct": st.costs.commission_pct, "commissioneMin": st.costs.commission_min, "commissioneMax": st.costs.commission_max, "slippageBps": st.costs.slippage_bps, "azioniIntere": st.costs.whole_shares },
         "tasse": { "attive": st.tax.enabled, "aliquota": st.tax.rate, "aliquotaDividendi": st.tax.dividend_rate, "anniZainetto": st.tax.loss_carry_years },
         "protezioni": protections(&st),
-        "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno, "limitCollarBps": live.limit_collar_bps, "duplicateWindowSec": live.duplicate_window_sec },
+        "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno, "limitCollarBps": live.limit_collar_bps, "duplicateWindowSec": live.duplicate_window_sec, "maxPriceDevPct": live.max_price_dev_pct, "maxDataAgeDays": live.max_data_age_days },
         "fisco": rep.map(|r| json!({ "tasse": r["tasse"], "commissioni": r["commissioni"], "zainetto": r["zainetto"], "inizio": r["inizio"], "fine": r["fine"], "valuta": r["valuta"] })),
     }))
 }
@@ -446,6 +471,12 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             }
             if v.get("duplicateWindowSec").is_some() {
                 s.duplicate_window_sec = num_in(v, "duplicateWindowSec", 0.0, 86400.0, "Anti-duplicato (secondi)")? as i64;
+            }
+            if v.get("maxPriceDevPct").is_some() {
+                s.max_price_dev_pct = num_in(v, "maxPriceDevPct", 0.0, 0.5, "Guardia Fat-Finger (%)")?;
+            }
+            if v.get("maxDataAgeDays").is_some() {
+                s.max_data_age_days = num_in(v, "maxDataAgeDays", 0.0, 365.0, "Eta' massima dati (giorni)")? as i64;
             }
             crate::live::save(cfg, &s)
         }

@@ -30,11 +30,13 @@ pub struct Objective {
     pub crash_search: bool,
     /// Cerca anche la soglia della vendita fiscale delle perdite.
     pub harvest_search: bool,
+    /// Cerca anche le nuove opzioni (HRP, cooldown post-stop, StoplossGuard) con RNG separato.
+    pub extra_search: bool,
 }
 
 impl Default for Objective {
     fn default() -> Self {
-        Objective { dd_limit: 0.40, dd_penalty: 2.0, consistency: 0.0, bags: 3, bag_keep: 0.7, crash: None, crash_search: false, harvest_search: false }
+        Objective { dd_limit: 0.40, dd_penalty: 2.0, consistency: 0.0, bags: 3, bag_keep: 0.7, crash: None, crash_search: false, harvest_search: false, extra_search: false }
     }
 }
 
@@ -105,6 +107,9 @@ pub fn sample(rng: &mut StdRng) -> Params {
         rel_core: rng.gen_range(0.2..1.0),
         stop_cooldown_days: 0,
         hrp_blend: 0.0,
+        stoploss_guard_n: 0,
+        min_dollar_vol: 0.0,
+        max_ext_sma200: 0.0,
     };
     monotone(&mut p);
     p
@@ -275,6 +280,14 @@ pub fn search(pn: &Panel, st: &Settings, t0: usize, t1: usize, n: usize, seed: u
         let mut rh = StdRng::seed_from_u64(seed ^ 0x4A2F_77);
         for c in cands.iter_mut() {
             c.harvest_loss = if rh.gen_bool(0.3) { 0.0 } else { rh.gen_range(0.04..0.30) };
+        }
+    }
+    if obj.extra_search {
+        let mut re = StdRng::seed_from_u64(seed ^ 0x4852_5031);
+        for c in cands.iter_mut() {
+            c.hrp_blend = [0.0, 0.0, 0.35, 0.70, 1.0][re.gen_range(0..5)];
+            c.stop_cooldown_days = [0, 0, 5, 10, 20][re.gen_range(0..5)];
+            c.stoploss_guard_n = [0, 0, 0, 2, 3][re.gen_range(0..5)];
         }
     }
     if obj.crash_search {

@@ -523,20 +523,26 @@ Se usi `--offline` senza aver mai scaricato i cambi necessari, AEGIS si ferma co
 | `indicators.rs` | SMA, EMA, RSI, ATR, ADX, MACD, efficiency ratio, R² del trend, Donchian, volatilità, z-score |
 | `panel.rs` | Allineamento dei titoli, feature, regime, z-score cross-sezionali |
 | `model.rs` | Logistica online P(rel), stimatore bayesiano P(su), diagnostica out-of-sample |
-| `engine.rs` | Motore di simulazione: ordini, stop, tasse e zainetto, ensemble, core e rifugi |
-| `optimize.rs` | Ricerca dei parametri, robustezza sui vicini, walk-forward |
+| `engine.rs` | Motore di simulazione: ordini, stop, tasse e zainetto, ensemble, core, rifugi + opt-in HRP (`hrp_blend`), cooldown post-stop, StoplossGuard, filtro liquidità e anti-estensione |
+| `optimize.rs` | Ricerca dei parametri, robustezza sui vicini, walk-forward (`--esplora-nuove` opzionale) |
 | `prob.rs` | Normale e inversa, lognormale, probabilità di barriera, volatilità EWMA |
 | `montecarlo.rs` | Block bootstrap stazionario |
-| `analysis.rs` | Comandi `analizza` e `segnali` |
+| `analysis.rs` | Comandi `analizza`, `segnali` e `stato`: Checklist dei Maestri (Minervini Stage 2, Buffett/Munger, VCP, Red Flags), Position Sizer 1%, Market Internals, Portfolio Health (Beta/HHI/Stress Test), Screener e Audit Qualità Dati |
 | `paper.rs` | Paper trading deterministico |
-| `stress.rs` | Mercati sintetici e verifiche |
-| `metrics.rs` | CAGR, Sharpe, Sortino, drawdown, Calmar, statistiche delle operazioni |
+| `stress.rs` | Mercati sintetici e verifiche anti-lookahead |
+| `metrics.rs` | Tearsheet istituzionale: CAGR, Sharpe, Sortino, Calmar, Ulcer Index, Martin Ratio, Omega, Tail Ratio, VaR/CVaR 95%, Recovery Factor, Expectancy, Payoff, serie consecutive, heatmap mensile, drawdown medio/underwater e `vs_benchmark` (Alpha/Beta/IR/Capture) |
 | `learn.rs` | Simulazione che impara: studi successivi solo sul passato, parametri che cambiano nel tempo, studio degli errori |
-| `broker.rs` | Connettori Alpaca, Interactive Brokers (Client Portal Gateway) e Bitvavo; chiavi API cifrate con DPAPI |
-| `live.rs` | Conto reale: ordini proposti, approvazione, budget, kill-switch |
+| `broker.rs` | Connettori Alpaca, Interactive Brokers (Client Portal Gateway) e Bitvavo (ordini Market e Limit con collar di slippage); chiavi API cifrate con DPAPI |
+| `live.rs` | Conto reale: ordini proposti, approvazione, budget, anti-duplicato 300s, Fat-Finger Guard (±8%), Stale Data Guard (5g), calendario festività, riconciliazione portafoglio, pre-flight self-test, kill-switch |
+| `notify.rs` | Notifiche esterne opt-in (Webhook JSON / Discord / Telegram, configurabili in `notifiche_aegis.json` gitignored) |
 | `bot.rs` | Bot in esecuzione continua (in simulazione): cicli, registro eventi, prezzi live |
-| `server.rs` | Comando `server`: interfaccia grafica locale (pagina incorporata da `gui/`), API JSON e comandi in background |
-| `gui_api.rs` | Dati per l'interfaccia: modalità SIMULAZIONE/REALE, stime per titolo, mercato live e Fear & Greed, notizie RSS, impostazioni (modifica sicura dei `.toml`), backup, storico dei backtest |
+| `server.rs` | Comando `server`: interfaccia grafica locale (`gui/`), API JSON (`/api/screener`, `/api/maestri`, `/api/crosscheck`, `/api/stato-globale`, `/api/reale/salute`, `/api/notifiche`) e comandi in background |
+| `gui_api.rs` | Dati per l'interfaccia: modalità SIMULAZIONE/REALE, stime per titolo con Checklist Maestri e Position Sizing, mercato live, notizie RSS, impostazioni, backup, storico backtest |
+
+### Documentazione di approfondimento (`docs/`)
+- `docs/CATALOGO_FUNZIONALITA_BOT.md`: censimento ordinato per priorità (P0–P4) di 12+ repository open-source di trading azioni/crypto con descrizioni dettagliate e validazione walk-forward su `asus-rog`.
+- `docs/GUIDA_MAESTRI_TRAPPOLE_SEGNALI.md`: principi quantitativi dei grandi investitori/trader (Buffett, Munger, Minervini, Tudor Jones, Druckenmiller, Livermore, Simons, Thorp, Dalio, Marks, Turtle Traders), le 12 trappole mortali del trading e la lettura dei segnali di mercato in AEGIS.
+- `docs/BIBLIOTECA_ECONOMIA_GURU_CROSSMARKET.md`: studio di 12 testi fondamentali di economia/trading quantitativo, blog di ricerca (`Quantpedia`, `Alpha Architect`, `AQR`), i 5 portafogli modello «Copia Strategie dei Maestri» (`/api/maestri`) e l'Analisi Intermarket di John Murphy (`/api/crosscheck`).
 
 Fuori da `src/`: `gui/` contiene la pagina web (stile, componenti, grafici e formattazione presi da BotMercati, viste di AEGIS) e `desktop/` la finestra Windows (WinForms + WebView2, sul modello di BotMercati.Desktop).
 

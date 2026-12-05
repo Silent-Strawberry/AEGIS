@@ -27,8 +27,17 @@ pub struct Metrics {
     pub best_year: f64,
     pub pct_pos_years: f64,
     pub yearly: Vec<(i32, f64)>,
+    /// Rendimenti mensili composti (anno, mese 1..=12, rendimento) per heatmap stile QuantStats/PyFolio.
+    pub monthly: Vec<(i32, u32, f64)>,
+    pub best_month: f64,
+    pub worst_month: f64,
+    pub pct_pos_months: f64,
     /// Giorni di borsa medi per recuperare il drawdown massimo.
     pub max_dd_days: usize,
+    /// Drawdown medio su tutta la serie (frazione negativa).
+    pub avg_dd: f64,
+    /// Percentuale di sedute passate sotto il picco storico (time underwater, stile QuantStats).
+    pub time_underwater_pct: f64,
     // --- Tearsheet istituzionale (QuantStats / PyFolio / Jesse) ---
     /// Ulcer Index: radice della media dei drawdown al quadrato (misura profondita' e durata del dolore).
     pub ulcer_index: f64,
@@ -152,8 +161,11 @@ pub fn from_equity(eq: &[f64], days: &[i64]) -> Metrics {
     m.max_dd_days = longest;
     m.calmar = if mdd < 0.0 { m.cagr / -mdd } else { 0.0 };
     m.recovery_factor = if mdd < 0.0 { m.total_return / -mdd } else { 0.0 };
-    // Ulcer Index e Martin Ratio (QuantStats / PyFolio)
+    // Ulcer Index, Martin Ratio, Drawdown medio e Time Underwater (QuantStats / PyFolio)
     m.ulcer_index = ulcer_index(eq);
+    let (avg_dd, uw_pct) = underwater_stats(eq);
+    m.avg_dd = avg_dd;
+    m.time_underwater_pct = uw_pct;
     m.martin_ratio = if m.ulcer_index > 1e-12 { m.cagr / m.ulcer_index } else { 0.0 };
     // Omega Ratio (soglia 0%), VaR/CVaR 95%, Tail Ratio, Skewness, Excess Kurtosis
     let gains: f64 = r.iter().filter(|&&x| x > 0.0).sum();
@@ -192,6 +204,35 @@ pub fn from_equity(eq: &[f64], days: &[i64]) -> Metrics {
     m.best_year = yearly.iter().map(|x| x.1).fold(f64::MIN, f64::max);
     m.pct_pos_years = yearly.iter().filter(|x| x.1 > 0.0).count() as f64 / yearly.len() as f64;
     m.yearly = yearly;
+    // rendimenti per mese solare (anno, mese 1..=12)
+    let mut monthly: Vec<(i32, u32, f64)> = Vec::new();
+    let ym_of = |d: i64| -> (i32, u32) {
+        let s = crate::data::day_to_date(d);
+        let y = s.get(0..4).and_then(|x| x.parse::<i32>().ok()).unwrap_or(1970);
+        let mo = s.get(5..7).and_then(|x| x.parse::<u32>().ok()).unwrap_or(1);
+        (y, mo)
+    };
+    let mut m_start = first;
+    let mut cur_ym = ym_of(days[0]);
+    for i in 1..eq.len() {
+        let ym = ym_of(days[i]);
+        if ym != cur_ym {
+            if m_start > 0.0 {
+                monthly.push((cur_ym.0, cur_ym.1, eq[i - 1] / m_start - 1.0));
+            }
+            m_start = eq[i - 1];
+            cur_ym = ym;
+        }
+    }
+    if m_start > 0.0 {
+        monthly.push((cur_ym.0, cur_ym.1, last / m_start - 1.0));
+    }
+    if !monthly.is_empty() {
+        m.best_month = monthly.iter().map(|x| x.2).fold(f64::MIN, f64::max);
+        m.worst_month = monthly.iter().map(|x| x.2).fold(f64::MAX, f64::min);
+        m.pct_pos_months = monthly.iter().filter(|x| x.2 > 0.0).count() as f64 / monthly.len() as f64;
+    }
+    m.monthly = monthly;
     m
 }
 
@@ -244,6 +285,26 @@ pub fn ulcer_index(eq: &[f64]) -> f64 {
         sum_sq += dd * dd;
     }
     (sum_sq / eq.len() as f64).sqrt()
+}
+
+/// Drawdown medio e frazione di sedute passate sotto il picco storico (Time Underwater).
+pub fn underwater_stats(eq: &[f64]) -> (f64, f64) {
+    if eq.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let mut peak = eq[0].max(1e-12);
+    let mut sum_dd = 0.0;
+    let mut uw = 0usize;
+    for &v in eq {
+        if v >= peak {
+            peak = v;
+        } else {
+            let dd = v / peak - 1.0;
+            sum_dd += dd;
+            uw += 1;
+        }
+    }
+    (sum_dd / eq.len() as f64, uw as f64 / eq.len() as f64)
 }
 
 fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
@@ -349,5 +410,7 @@ mod tests {
         assert!(bs.beta > 0.5);
         assert!(bs.alpha_ann > 0.0);
         assert!(bs.down_capture < 1.0);
+        assert!(!m.monthly.is_empty());
+        assert!(m.avg_dd < 0.0 && m.time_underwater_pct > 0.0 && m.time_underwater_pct < 1.0);
     }
 }

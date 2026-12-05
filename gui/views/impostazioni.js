@@ -128,7 +128,20 @@ export async function mount(root, { signal } = {}) {
         h('li', { text: 'Ogni comando della pagina richiede il codice segreto della sessione, che cambia a ogni avvio: un altro sito aperto nel browser non può comandare AEGIS.' }),
         h('li', { text: `Le chiavi API dei broker sono cifrate con la protezione dati di Windows, legate al tuo utente, in ${i.chiavi}.` }),
         h('li', { text: 'Gli ordini reali partono solo in modalità REALE, con il conto attivato e dopo la tua approvazione; il Kill-Switch annulla gli ordini aperti.' })),
-      h('div', { class: 'hint', text: "Non c'è una password dell'app: chi usa questo utente di Windows può aprire AEGIS. Blocca il PC quando ti allontani." }));
+      h('div', { class: 'hint', text: "Non c'è una password dell'app: chi usa questo utente di Windows può aprire AEGIS. Blocca il PC quando ti allontani." }),
+      h('div', { class: 'form-actions' },
+        btn('Verifica salute configurazione', async () => {
+          try {
+            const r = await get(withMarket('/api/reale/salute'), { signal });
+            toast(r.ok ? `Configurazione OK (${r.controlli?.length ?? 0} controlli, ${r.avvisi} avvisi).` : `Trovati ${r.errori} problemi bloccanti.`, r.ok ? 'success' : 'error');
+          } catch { /* errore mostrato */ }
+        }, 'btn-ghost'),
+        btn('Test notifiche esterne', async () => {
+          try {
+            const r = await post('/api/notifiche/test', { m: market() });
+            toast(r.messaggio, 'success');
+          } catch { /* errore mostrato */ }
+        }, 'btn-ghost')));
     autoCard.body.replaceChildren(
       h('dl', { class: 'kv' },
         h('dt', { text: 'Collegamento sul desktop' }), h('dd', null, h('span', { class: i.collegamentoDesktop ? 'gain' : 'loss', text: i.collegamentoDesktop ? '✔ presente' : '✖ assente' })),

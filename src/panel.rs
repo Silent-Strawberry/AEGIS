@@ -91,6 +91,8 @@ pub struct Panel {
     /// Massimo dei massimi delle 20 / 55 sedute precedenti (esclusa oggi): livelli di breakout.
     pub hi20: Vec<Vec<f64>>,
     pub hi55: Vec<Vec<f64>>,
+    /// Media a 20 sedute del controvalore giornaliero (close * volume): filtro liquidita' causale.
+    pub dollar_vol20: Vec<Vec<f64>>,
     /// Dividendo staccato (frazione del prezzo precedente), 0 se nessuno.
     pub div: Vec<Vec<f64>>,
     pub feat: Vec<Vec<[f64; f::N]>>,
@@ -237,6 +239,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         sma200: vec![],
         hi20: vec![],
         hi55: vec![],
+        dollar_vol20: vec![],
         div: vec![],
         feat: vec![],
         comp: vec![],
@@ -260,8 +263,11 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         let sma = ind::sma(&cl, 200);
         let d20 = ind::donchian_high_prev(&se.candles, 20);
         let d55 = ind::donchian_high_prev(&se.candles, 55);
+        let dv_raw: Vec<f64> = se.candles.iter().map(|c| c.close * c.volume).collect();
+        let dv20_s = ind::sma(&dv_raw, 20);
         let mut h20 = vec![f64::NAN; tn];
         let mut h55 = vec![f64::NAN; tn];
+        let mut dvol20 = vec![f64::NAN; tn];
         let mut dv = vec![0.0; tn];
         let mut o = vec![f64::NAN; tn];
         let mut h = vec![f64::NAN; tn];
@@ -285,6 +291,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
                 sm[t] = sma[i];
                 h20[t] = d20[i];
                 h55[t] = d55[i];
+                dvol20[t] = dv20_s[i];
                 dv[t] = carry_div;
                 carry_div = 0.0;
                 fe[t] = rf[i];
@@ -314,6 +321,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         p.sma200.push(sm);
         p.hi20.push(h20);
         p.hi55.push(h55);
+        p.dollar_vol20.push(dvol20);
         p.div.push(dv);
         p.feat.push(fe);
     }

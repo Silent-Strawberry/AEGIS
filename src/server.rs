@@ -556,10 +556,40 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
         prot.push(format!("Freno drawdown: oltre -{:.0}% esposizione dimezzata", p.dd_brake * 100.0));
     }
     let next = r.last_rebal.map(|lr| p.rebalance_days.saturating_sub(t - lr)).unwrap_or(0);
+    let mi = crate::analysis::market_internals(pn, &st, t);
+    let pw: Vec<(usize, f64)> = rows.iter().map(|&(s, v)| (s, v / eq.max(1e-9))).collect();
+    let ph = crate::analysis::portfolio_health(pn, t, &pw);
+    let inv_frac = invested / eq.max(1e-9);
+    let stress = crate::analysis::portfolio_stress_scenarios(ph.beta_bench, inv_frac, capital);
+    // Open Risk (Tudor Jones / Minervini): perdita stimata se tutte le posizioni con stop toccassero lo stop oggi
+    let mut stop_risk_amt = 0.0;
+    let mut stop_count = 0usize;
+    for &(s, v) in &rows {
+        if let Some((_, q)) = r.final_positions.iter().find(|x| x.0 == s) {
+            if q.stop > 0.0 && pn.last[s][t] > q.stop {
+                stop_risk_amt += ((pn.last[s][t] - q.stop) / pn.last[s][t]) * (v * k);
+                stop_count += 1;
+            }
+        }
+    }
+    let dq = crate::analysis::data_quality_audit(pn, st.weekdays_only);
     Ok(json!({
         "capitale": capital, "posizioni": pos, "ordini": orders, "gruppi": groups, "protezioni": prot,
-        "investito": invested / eq, "liquidita": 1.0 - invested / eq, "prossimoRibilanciamento": next,
+        "investito": inv_frac, "liquidita": 1.0 - inv_frac, "prossimoRibilanciamento": next,
         "ensemble": st.ensemble.len() + 1, "orizzonte": st.model_horizon, "mercato": market_json(pn, &st),
+        "auditDati": { "totaleTitoli": dq.n_symbols, "fermi": dq.stale_symbols, "saltiAnomali": dq.spike_symbols },
+        "saluteMercato": {
+            "attivi": mi.n_active, "sopraSma200": mi.pct_above_sma200, "vicinoMax52s": mi.pct_near_high,
+            "drawdownForte": mi.pct_deep_dd, "stage2": mi.pct_stage2, "fallingKnife": mi.pct_falling_knife,
+            "divergenza": mi.breadth_divergence, "diagnosi": mi.diagnosis
+        },
+        "rischioPortafoglio": {
+            "posizioni": ph.n_positions, "titoliEffettivi": ph.effective_n, "correlazioneMedia": ph.avg_corr,
+            "volatilitaStimata": ph.est_vol_ann, "var95Giorno": ph.est_var95_1d, "beta": ph.beta_bench,
+            "giudizio": ph.grade,
+            "rischioStopAperti": stop_risk_amt, "rischioStopPct": stop_risk_amt / capital.max(1e-9), "posizioniConStop": stop_count,
+            "scenariStress": stress.iter().map(|sc| json!({ "scenario": sc.label, "indice": sc.bench_shock, "impattoPct": sc.port_impact_pct, "impattoImporto": sc.port_impact_amt })).collect::<Vec<_>>()
+        },
     }))
 }
 
@@ -682,6 +712,97 @@ fn handle(mut req: Request, state: Shared) {
         (Method::Get, "/api/mercato") => market_file(&q).and_then(|m| panel_for(&state, &m, false).map(|(pn, st)| market_json(&pn, &st))),
         (Method::Get, "/api/paper") => market_file(&q).and_then(|m| paper_json(&state, &m)),
         (Method::Get, "/api/segnali") => market_file(&q).and_then(|m| signals_json(&state, &m, q.get("capitale").and_then(|c| crate::parse_num(c)))),
+        (Method::Get, "/api/screener") => market_file(&q).and_then(|m| {
+            let (pn, st) = panel_for(&state, &m, false)?;
+            let t = pn.n_days().saturating_sub(1);
+            let (leaders, trapped) = crate::analysis::universe_screener(&pn, &st, t);
+            let map_row = |r: crate::analysis::ScreenerRow| {
+                json!({
+                    "titolo": r.symbol, "prezzo": r.price, "minervini": r.minervini, "buffett": r.buffett,
+                    "vcpRatio": r.vcp_ratio, "vcpReady": r.vcp_ready, "mom6": r.mom6, "dd52": r.dd52,
+                    "pRel": r.p_rel, "nTrappole": r.n_traps, "primaTrappola": r.first_trap
+                })
+            };
+            Ok(json!({
+                "valuta": if st.base_currency.is_empty() { "USD" } else { st.base_currency.as_str() },
+                "leader": leaders.into_iter().map(map_row).collect::<Vec<_>>(),
+                "trappole": trapped.into_iter().map(map_row).collect::<Vec<_>>()
+            }))
+        }),
+        (Method::Get, "/api/maestri") => market_file(&q).and_then(|m| {
+            let (pn, st) = panel_for(&state, &m, false)?;
+            let t = pn.n_days().saturating_sub(1);
+            let list = crate::analysis::copy_trader_portfolios(&pn, &st, t);
+            Ok(json!({
+                "valuta": if st.base_currency.is_empty() { "USD" } else { st.base_currency.as_str() },
+                "data": crate::data::day_to_date(pn.days[t]),
+                "strategie": list.into_iter().map(|g| json!({
+                    "id": g.id, "guru": g.guru, "stile": g.style, "regole": g.rule_summary, "liquidita": g.cash_pct,
+                    "titoli": g.picks.into_iter().map(|p| json!({
+                        "titolo": p.symbol, "peso": p.weight, "prezzo": p.price, "stop2Atr": p.stop_2atr, "nota": p.note
+                    })).collect::<Vec<_>>()
+                })).collect::<Vec<_>>()
+            }))
+        }),
+        (Method::Get, "/api/crosscheck") => {
+            let mut mkts: Vec<(String, String, String, f64, f64, f64, Vec<(i64, f64)>)> = Vec::new();
+            let mut vix_now = f64::NAN;
+            for (label, file) in [("Europa", "aegis_europa.toml"), ("USA", "aegis.toml"), ("Crypto", "aegis_crypto.toml")] {
+                if !Path::new(file).exists() {
+                    continue;
+                }
+                if let Ok((pn, st)) = panel_for(&state, file, false) {
+                    let t = pn.n_days().saturating_sub(1);
+                    if vix_now.is_nan() && pn.vix[t].is_finite() {
+                        vix_now = pn.vix[t];
+                    }
+                    let b_idx = pn.bench.unwrap_or(0);
+                    let r1m = pn.feat[b_idx][t][crate::panel::f::R_1M];
+                    let r3m = pn.feat[b_idx][t][crate::panel::f::MOM_3];
+                    let trend = pn.feat[b_idx][t][crate::panel::f::TREND200];
+                    let mut rets = Vec::new();
+                    for d in t.saturating_sub(90).max(1)..=t {
+                        if pn.has_bar(b_idx, d) && pn.has_bar(b_idx, d - 1) && pn.close[b_idx][d - 1] > 0.0 {
+                            rets.push((pn.days[d], pn.close[b_idx][d] / pn.close[b_idx][d - 1] - 1.0));
+                        }
+                    }
+                    mkts.push((label.into(), st.universe.benchmark.clone(), pn.regime[t].name().into(), r1m, r3m, trend, rets));
+                }
+            }
+            let mut corrs = Vec::new();
+            for i in 0..mkts.len() {
+                for j in (i + 1)..mkts.len() {
+                    if let Some((c, n)) = crate::analysis::series_corr_on_common_days(&mkts[i].6, &mkts[j].6, 60) {
+                        corrs.push(json!({ "coppia": format!("{} ↔ {}", mkts[i].0, mkts[j].0), "correlazione60g": c, "sedute": n }));
+                    }
+                }
+            }
+            let mut signals: Vec<String> = Vec::new();
+            let eu_on = mkts.iter().find(|x| x.0 == "Europa").map(|x| x.2.contains("RISK-ON")).unwrap_or(false);
+            let us_on = mkts.iter().find(|x| x.0 == "USA").map(|x| x.2.contains("RISK-ON")).unwrap_or(false);
+            let cr_crisis = mkts.iter().find(|x| x.0 == "Crypto").map(|x| x.2.contains("CRISI") || x.2.contains("RISK-OFF")).unwrap_or(false);
+            if eu_on && us_on && !cr_crisis {
+                signals.push("RISK-ON GLOBALE SINCRONIZZATO: tutti i mercati confermano il trend rialzista.".into());
+            } else if eu_on != us_on {
+                signals.push(format!("ROTAZIONE GEOGRAFICA: {} in RISK-ON mentre {} è difensivo — preferenza relativa al mercato più forte.", if eu_on { "Europa" } else { "USA" }, if eu_on { "USA" } else { "Europa" }));
+            }
+            if cr_crisis && (eu_on || us_on) {
+                signals.push("DIVERGENZA LIQUIDITÀ (Murphy): Crypto (barometro liquidità ad alto beta) in debolezza/crisi mentre l'azionario regge — monitorare rischio contagio sui titoli growth.".into());
+            }
+            if vix_now.is_finite() && vix_now >= 20.0 {
+                signals.push(format!("VIX elevato ({vix_now:.1} ≥ 20): volatilità implicita in tensione, evitare ingressi aggressivi su titoli estesi."));
+            }
+            let leader_3m = mkts.iter().filter(|x| x.4.is_finite()).max_by(|a, b| a.4.total_cmp(&b.4)).map(|x| format!("{} ({:+.1}% a 3m)", x.0, x.4 * 100.0)).unwrap_or_else(|| "—".into());
+            Ok(json!({
+                "vix": if vix_now.is_finite() { json!(vix_now) } else { Value::Null },
+                "leader3m": leader_3m,
+                "segnali": signals,
+                "mercati": mkts.iter().map(|x| json!({
+                    "mercato": x.0, "benchmark": x.1, "regime": x.2, "ret1m": x.3, "ret3m": x.4, "distSma200": x.5
+                })).collect::<Vec<_>>(),
+                "correlazioni": corrs
+            }))
+        }
         (Method::Get, "/api/backtest") => crate::gui_api::backtest_open(None).or_else(|_| backtest_json()),
         (Method::Get, "/api/backtest/impostazioni") => market_file(&q).and_then(|m| {
             let st = Settings::load(Path::new(&m))?;
@@ -747,6 +868,33 @@ fn handle(mut req: Request, state: Shared) {
         }),
         (Method::Get, "/api/live") => market_file(&q).and_then(|m| live_json(&m)),
         (Method::Get, "/api/reale") => market_file(&q).map(|m| crate::live::status(Path::new(&m))),
+        (Method::Get, "/api/reale/salute") => market_file(&q).map(|m| crate::live::preflight(Path::new(&m))),
+        (Method::Get, "/api/stato-globale") => {
+            let mut rows = Vec::new();
+            for (label, file) in [("Europa", "aegis_europa.toml"), ("USA", "aegis.toml"), ("Crypto", "aegis_crypto.toml")] {
+                if !Path::new(file).exists() {
+                    continue;
+                }
+                if let Ok((pn, st)) = panel_for(&state, file, false) {
+                    let t = pn.n_days().saturating_sub(1);
+                    let mi = crate::analysis::market_internals(&pn, &st, t);
+                    let (leaders, _) = crate::analysis::universe_screener(&pn, &st, t);
+                    let top: Vec<String> = leaders.iter().take(3).map(|r| format!("{}{}", r.symbol, if r.vcp_ready { "*" } else { "" })).collect();
+                    rows.push(json!({
+                        "mercato": label, "file": file, "data": crate::data::day_to_date(pn.days[t]),
+                        "regime": pn.regime[t].name(), "sma200": mi.pct_above_sma200, "stage2": mi.pct_stage2,
+                        "fallingKnife": mi.pct_falling_knife, "divergenza": mi.breadth_divergence, "topLeader": top
+                    }));
+                }
+            }
+            Ok(json!({ "mercati": rows }))
+        }
+        (Method::Get, "/api/notifiche") => Ok(crate::notify::status_json()),
+        (Method::Post, "/api/notifiche/test") => {
+            let v = read_body(&mut req);
+            let m = v["m"].as_str().unwrap_or("aegis");
+            crate::notify::send_test(m).map(|msg| json!({ "ok": true, "messaggio": msg }))
+        }
         (Method::Post, "/api/reale/chiavi") => {
             let v = read_body(&mut req);
             let b = v["broker"].as_str().unwrap_or("").to_string();
