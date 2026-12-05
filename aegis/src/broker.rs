@@ -436,14 +436,99 @@ fn ib_account() -> Result<Account, String> {
     })
 }
 
-fn ib_place(sym: &str, buy: bool, qty: f64) -> Result<Value, String> {
+/// Calcola il prezzo limite con collar di slippage (es. 35 bps = +0,35% in acquisto, -0,35% in vendita).
+/// Restituisce `None` se `collar_bps <= 0` o il prezzo di riferimento non e' valido (ordine a mercato).
+pub fn collar_limit_price(ref_price: f64, buy: bool, collar_bps: f64) -> Option<f64> {
+    if collar_bps <= 0.0 || !collar_bps.is_finite() || !ref_price.is_finite() || ref_price <= 0.0 {
+        return None;
+    }
+    let f = (collar_bps.min(1000.0)) / 10_000.0;
+    let lp = if buy { ref_price * (1.0 + f) } else { ref_price * (1.0 - f) };
+    (lp.is_finite() && lp > 0.0).then_some(lp)
+}
+
+fn trim_dec(v: f64, dec: usize) -> String {
+    let s = format!("{v:.dec$}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+/// Costruisce il payload ordine per Alpaca (Market o Limit con collar).
+pub fn build_alpaca_order(bsym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Value {
+    if let Some(lp) = limit_px {
+        let q = if qty > 0.0 { qty } else { amount / lp };
+        json!({
+            "symbol": bsym,
+            "side": if buy { "buy" } else { "sell" },
+            "type": "limit",
+            "limit_price": format!("{lp:.2}"),
+            "qty": trim_dec(q, 4),
+            "time_in_force": "day"
+        })
+    } else {
+        let mut o = json!({ "symbol": bsym, "side": if buy { "buy" } else { "sell" }, "type": "market", "time_in_force": "day" });
+        if buy {
+            o["notional"] = json!(format!("{amount:.2}"));
+        } else {
+            o["qty"] = json!(format!("{qty:.6}"));
+        }
+        o
+    }
+}
+
+/// Costruisce il payload ordine per Bitvavo (Market o Limit con collar).
+pub fn build_bitvavo_order(bsym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Value {
+    if let Some(lp) = limit_px {
+        let q = if qty > 0.0 { qty } else { amount / lp };
+        json!({
+            "market": bsym,
+            "side": if buy { "buy" } else { "sell" },
+            "orderType": "limit",
+            "price": trim_dec(lp, 6),
+            "amount": trim_dec(q, 8),
+            "timeInForce": "GTC",
+            "operatorId": 1
+        })
+    } else {
+        let mut o = json!({ "market": bsym, "side": if buy { "buy" } else { "sell" }, "orderType": "market", "operatorId": 1 });
+        if buy {
+            o["amountQuote"] = json!(format!("{amount:.2}"));
+        } else {
+            o["amount"] = json!(trim_dec(qty, 8));
+        }
+        o
+    }
+}
+
+/// Costruisce il payload ordine per Interactive Brokers Client Portal Gateway (MKT o LMT).
+pub fn build_ibkr_order(conid: i64, sym: &str, buy: bool, qty_whole: f64, limit_px: Option<f64>, coid: &str) -> Value {
+    let mut item = json!({
+        "conid": conid,
+        "orderType": if limit_px.is_some() { "LMT" } else { "MKT" },
+        "side": if buy { "BUY" } else { "SELL" },
+        "quantity": qty_whole,
+        "tif": "DAY",
+        "cOID": coid
+    });
+    if let Some(lp) = limit_px {
+        item["price"] = json!((lp * 100.0).round() / 100.0);
+    }
+    let _ = sym;
+    json!({ "orders": [item] })
+}
+
+fn ib_place(sym: &str, buy: bool, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
     let q = qty.floor();
     if q < 1.0 {
         return Err("importo troppo piccolo per comprare o vendere un'azione intera".into());
     }
     let id = ib_account_id()?;
     let conid = ib_conid(sym)?;
-    let order = json!({ "orders": [{ "conid": conid, "orderType": "MKT", "side": if buy { "BUY" } else { "SELL" }, "quantity": q, "tif": "DAY", "cOID": format!("aegis-{}-{}", sym, chrono::Utc::now().timestamp_millis()) }] });
+    let coid = format!("aegis-{}-{}", sym, chrono::Utc::now().timestamp_millis());
+    let order = build_ibkr_order(conid, sym, buy, q, limit_px, &coid);
     let mut r = ib("POST", &format!("/iserver/account/{id}/orders"), Some(&order))?;
     // IBKR puo' chiedere di confermare avvisi precauzionali: l'utente ha gia' approvato l'ordine in AEGIS
     let mut notes = Vec::new();
@@ -542,29 +627,19 @@ pub fn account(broker: &str) -> Result<Account, String> {
     }
 }
 
-/// Invia un ordine a mercato. Acquisti per importo (`amount`, nella valuta del conto), vendite per quantita'.
-pub fn place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64) -> Result<Value, String> {
+/// Invia un ordine a mercato oppure limite (se `limit_px` e' `Some`, ordine Limit con collar di slippage).
+pub fn place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
     let bsym = to_broker(broker, sym);
     match broker {
         "alpaca_paper" | "alpaca_live" => {
-            let mut o = json!({ "symbol": bsym, "side": if buy { "buy" } else { "sell" }, "type": "market", "time_in_force": "day" });
-            if buy {
-                o["notional"] = json!(format!("{:.2}", amount));
-            } else {
-                o["qty"] = json!(format!("{:.6}", qty));
-            }
+            let o = build_alpaca_order(&bsym, buy, amount, qty, limit_px);
             alpaca(broker, "POST", "/v2/orders", Some(&o))
         }
         "bitvavo" => {
-            let mut o = json!({ "market": bsym, "side": if buy { "buy" } else { "sell" }, "orderType": "market", "operatorId": 1 });
-            if buy {
-                o["amountQuote"] = json!(format!("{:.2}", amount));
-            } else {
-                o["amount"] = json!(format!("{:.8}", qty).trim_end_matches('0').trim_end_matches('.').to_string());
-            }
+            let o = build_bitvavo_order(&bsym, buy, amount, qty, limit_px);
             bitvavo("POST", "/order", Some(&o))
         }
-        "ibkr" => ib_place(sym, buy, qty),
+        "ibkr" => ib_place(sym, buy, qty, limit_px),
         _ => Err("broker sconosciuto".into()),
     }
 }
@@ -606,5 +681,26 @@ mod tests {
             let (b, ex, _) = ib_exchange(s);
             assert_eq!(format!("{b}.{}", yahoo_suffix(ex).unwrap()), s);
         }
+    }
+
+    #[test]
+    fn limit_collar_and_order_payloads() {
+        assert_eq!(collar_limit_price(100.0, true, 0.0), None);
+        let buy_lp = collar_limit_price(100.0, true, 35.0).unwrap();
+        let sell_lp = collar_limit_price(100.0, false, 35.0).unwrap();
+        assert!((buy_lp - 100.35).abs() < 1e-9);
+        assert!((sell_lp - 99.65).abs() < 1e-9);
+
+        let a_lmt = build_alpaca_order("AAPL", true, 500.0, 5.0, Some(buy_lp));
+        assert_eq!(a_lmt["type"], "limit");
+        assert_eq!(a_lmt["limit_price"], "100.35");
+
+        let b_lmt = build_bitvavo_order("BTC-EUR", false, 500.0, 0.01, Some(50000.0));
+        assert_eq!(b_lmt["orderType"], "limit");
+        assert_eq!(b_lmt["price"], "50000");
+
+        let i_lmt = build_ibkr_order(12345, "ENI.MI", true, 10.0, Some(14.256), "c1");
+        assert_eq!(i_lmt["orders"][0]["orderType"], "LMT");
+        assert_eq!(i_lmt["orders"][0]["price"], 14.26);
     }
 }

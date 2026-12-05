@@ -36,7 +36,7 @@ pub struct Record {
     pub dettaglio: String,
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LiveState {
     pub broker: String,
     /// Modalita' reale attiva (senza, gli ordini non possono essere approvati).
@@ -49,8 +49,129 @@ pub struct LiveState {
     /// Ordini inviati al massimo in un giorno (0 = nessun limite).
     #[serde(default)]
     pub max_ordini_giorno: u32,
+    /// Finestra anti-duplicato in secondi (stile NautilusTrader idempotency guard):
+    /// impedisce di inviare lo stesso ordine (stesso lato e titolo) due volte entro N secondi.
+    /// Default: 300s (5 minuti); 0 = disattivato.
+    #[serde(default = "default_dup_window")]
+    pub duplicate_window_sec: i64,
+    /// Collar di slippage per ordini Limit (in punti base, es. 35 = ±0,35% dal prezzo di riferimento).
+    /// 0 = ordini a mercato (comportamento classico); >0 = ordini Limit con collar su Alpaca/IBKR/Bitvavo.
+    #[serde(default)]
+    pub limit_collar_bps: f64,
     pub proposte: Vec<Proposal>,
     pub storico: Vec<Record>,
+}
+
+impl Default for LiveState {
+    fn default() -> Self {
+        Self {
+            broker: String::new(),
+            attivo: false,
+            budget: 0.0,
+            max_ordine: 0.0,
+            max_ordini_giorno: 0,
+            duplicate_window_sec: default_dup_window(),
+            limit_collar_bps: 0.0,
+            proposte: Vec::new(),
+            storico: Vec::new(),
+        }
+    }
+}
+
+fn default_dup_window() -> i64 {
+    300
+}
+
+/// Voce di riconciliazione tra portafoglio obiettivo del modello e posizioni reali sul broker
+/// (ispirato a NautilusTrader / QuantConnect LEAN Portfolio Reconciliation).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReconcileItem {
+    pub titolo: String,
+    pub peso_obiettivo: f64,
+    pub peso_reale: f64,
+    pub drift: f64,
+    pub valore_reale: f64,
+    /// Stato: "OK", "DRIFT", "MANCANTE", "IN_USCITA", "FUORI_UNIVERSO"
+    pub stato: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ReconcileReport {
+    pub capitale_gestito: f64,
+    pub drift_totale_l1: f64,
+    pub disallineamenti: usize,
+    pub voci: Vec<ReconcileItem>,
+}
+
+/// Calcolo puro della riconciliazione portafoglio reale vs obiettivo del modello.
+/// Segnala drift superiori all'1% e isola chiaramente i titoli fuori universo (mai toccati).
+pub fn reconcile(
+    goals: &[(String, f64, String)],
+    holdings: &[broker::Holding],
+    cash: f64,
+    budget: f64,
+    universe: &[String],
+) -> ReconcileReport {
+    let managed_now: f64 = holdings.iter().filter(|h| universe.is_empty() || universe.contains(&h.symbol)).map(|h| h.value).sum();
+    let mut capital = cash.max(0.0) + managed_now;
+    if budget > 0.0 {
+        capital = capital.min(budget);
+    }
+    let mut voci = Vec::new();
+    let mut drift_l1 = 0.0;
+    let mut dis = 0usize;
+    let mut seen = std::collections::HashSet::new();
+
+    for (sym, target_w, _) in goals {
+        seen.insert(sym.clone());
+        let held = holdings.iter().find(|h| &h.symbol == sym);
+        let val = held.map(|h| h.value).unwrap_or(0.0);
+        let real_w = if capital > 1e-9 { val / capital } else { 0.0 };
+        let drift = real_w - *target_w;
+        drift_l1 += drift.abs();
+        let stato = if val <= 1e-9 && *target_w > 0.01 {
+            dis += 1;
+            "MANCANTE"
+        } else if drift.abs() > 0.02 {
+            dis += 1;
+            "DRIFT"
+        } else {
+            "OK"
+        };
+        voci.push(ReconcileItem { titolo: sym.clone(), peso_obiettivo: *target_w, peso_reale: real_w, drift, valore_reale: val, stato: stato.into() });
+    }
+
+    for h in holdings {
+        if seen.contains(&h.symbol) {
+            continue;
+        }
+        let in_u = universe.is_empty() || universe.contains(&h.symbol);
+        let real_w = if capital > 1e-9 { h.value / capital } else { 0.0 };
+        if in_u {
+            drift_l1 += real_w;
+            dis += 1;
+            voci.push(ReconcileItem { titolo: h.symbol.clone(), peso_obiettivo: 0.0, peso_reale: real_w, drift: real_w, valore_reale: h.value, stato: "IN_USCITA".into() });
+        } else {
+            voci.push(ReconcileItem { titolo: h.symbol.clone(), peso_obiettivo: 0.0, peso_reale: real_w, drift: 0.0, valore_reale: h.value, stato: "FUORI_UNIVERSO".into() });
+        }
+    }
+
+    voci.sort_by(|a, b| b.drift.abs().total_cmp(&a.drift.abs()));
+    ReconcileReport { capitale_gestito: capital, drift_totale_l1: drift_l1, disallineamenti: dis, voci }
+}
+
+/// Verifica anti-duplicato: vero se lo stesso broker + lato + titolo e' gia' stato inviato nella finestra.
+pub fn is_duplicate_recent(storico: &[Record], done: &[Record], broker: &str, lato: &str, titolo: &str, now_ts: i64, window_sec: i64) -> bool {
+    if window_sec <= 0 {
+        return false;
+    }
+    storico.iter().chain(done.iter()).any(|r| {
+        r.esito == "INVIATO"
+            && r.broker == broker
+            && r.lato == lato
+            && r.titolo == titolo
+            && (now_ts - r.t).abs() <= window_sec
+    })
 }
 
 pub fn state_path(cfg: &Path) -> PathBuf {
@@ -167,6 +288,14 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
     let floor = if is_bitvavo { 5.0 } else if is_ibkr { 100.0 } else { 1.0 };
     s.proposte = plan(&goals, &acct.holdings, acct.cash, s.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s.broker));
     save(cfg, &s)?;
+    if !s.proposte.is_empty() {
+        let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
+        crate::notify::send_event(
+            crate::notify::EventKind::Proposals,
+            stem,
+            &format!("{} nuove proposte pronte su {} (in attesa di approvazione manuale).", s.proposte.len(), s.broker),
+        );
+    }
     Ok(s)
 }
 
@@ -186,12 +315,15 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
         if p.lato != "COMPRA" && p.lato != "VENDI" {
             continue;
         }
+        let now_t = now();
         let refuse = if s.budget > 0.0 && p.lato == "COMPRA" && p.importo > s.budget {
             Some("importo oltre il budget".to_string())
         } else if s.max_ordine > 0.0 && p.importo > s.max_ordine {
             Some(format!("importo oltre il massimo per ordine ({:.2})", s.max_ordine))
         } else if s.max_ordini_giorno > 0 && sent_today(&s.storico, &done) >= s.max_ordini_giorno as usize {
             Some(format!("raggiunto il limite di {} ordini al giorno", s.max_ordini_giorno))
+        } else if is_duplicate_recent(&s.storico, &done, &s.broker, &p.lato, &p.titolo, now_t, s.duplicate_window_sec) {
+            Some(format!("ordine duplicato bloccato (gia' inviato negli ultimi {}s)", s.duplicate_window_sec))
         } else {
             None
         };
@@ -199,9 +331,15 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
             done.push(Record { t: now(), broker: s.broker.clone(), lato: p.lato, titolo: p.titolo, importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: why });
             continue;
         }
-        let r = broker::place(&s.broker, &p.titolo, p.lato == "COMPRA", p.importo, p.quantita);
+        let buy = p.lato == "COMPRA";
+        let limit_px = broker::collar_limit_price(p.prezzo, buy, s.limit_collar_bps);
+        let r = broker::place(&s.broker, &p.titolo, buy, p.importo, p.quantita, limit_px);
+        let mode_note = limit_px.map(|lp| format!(" [LMT {lp:.2}]")).unwrap_or_default();
         let (esito, dettaglio) = match r {
-            Ok(v) => ("INVIATO".to_string(), v["status"].as_str().or(v["status"].as_str()).map(|x| format!("stato: {x}")).unwrap_or_else(|| "accettato dal broker".into())),
+            Ok(v) => (
+                "INVIATO".to_string(),
+                format!("{}{}", v["status"].as_str().map(|x| format!("stato: {x}")).unwrap_or_else(|| "accettato dal broker".into()), mode_note),
+            ),
             Err(e) => ("ERRORE".to_string(), e),
         };
         done.push(Record { t: now(), broker: s.broker.clone(), lato: p.lato, titolo: p.titolo, importo: p.importo, quantita: p.quantita, esito, dettaglio });
@@ -236,6 +374,12 @@ pub fn kill(cfg: &Path) -> Result<String, String> {
     s.proposte.clear();
     let r = if s.broker.is_empty() || !broker::has_keys(&s.broker) { Ok(()) } else { broker::cancel_all(&s.broker) };
     save(cfg, &s)?;
+    let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
+    crate::notify::send_event(
+        crate::notify::EventKind::KillSwitch,
+        stem,
+        &format!("Modalita' reale disattivata e ordini aperti annullati su {}.", s.broker),
+    );
     r.map(|_| "modalita' reale disattivata e ordini aperti annullati".to_string())
 }
 
@@ -248,10 +392,23 @@ pub fn status(cfg: &Path) -> Value {
         .filter_map(|id| broker::info(id))
         .map(|b| json!({ "id": b.id, "nome": b.name, "soldiVeri": b.real_money, "valuta": b.currency, "haChiavi": broker::has_keys(b.id) }))
         .collect();
+    let mut recon: Value = Value::Null;
     let account = if !s.broker.is_empty() && broker::has_keys(&s.broker) {
         match broker::account(&s.broker) {
-            Ok(a) => json!({ "ok": true, "valore": a.equity, "liquidita": a.cash, "valuta": a.currency, "mercatoAperto": a.market_open, "stato": a.status,
-                "posizioni": a.holdings.iter().map(|h| json!({ "titolo": h.symbol, "quantita": h.qty, "prezzo": h.price, "valore": h.value })).collect::<Vec<_>>() }),
+            Ok(a) => {
+                if let Some(rep) = crate::bot::read_report(cfg) {
+                    let universe: Vec<String> = rep["universo"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    let goals: Vec<(String, f64, String)> = rep["obiettivi"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|o| Some((o["titolo"].as_str()?.to_string(), o["peso"].as_f64()?, o["motivo"].as_str().unwrap_or("").to_string())))
+                        .collect();
+                    recon = serde_json::to_value(reconcile(&goals, &a.holdings, a.cash, s.budget, &universe)).unwrap_or(Value::Null);
+                }
+                json!({ "ok": true, "valore": a.equity, "liquidita": a.cash, "valuta": a.currency, "mercatoAperto": a.market_open, "stato": a.status,
+                    "posizioni": a.holdings.iter().map(|h| json!({ "titolo": h.symbol, "quantita": h.qty, "prezzo": h.price, "valore": h.value })).collect::<Vec<_>>() })
+            }
             Err(e) => json!({ "ok": false, "errore": e }),
         }
     } else {
@@ -259,7 +416,8 @@ pub fn status(cfg: &Path) -> Value {
     };
     json!({
         "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
-        "modoGenerale": crate::gui_api::mode(), "conto": account, "azioniIntere": broker::whole_shares(&s.broker),
+        "duplicateWindowSec": s.duplicate_window_sec, "limitCollarBps": s.limit_collar_bps,
+        "modoGenerale": crate::gui_api::mode(), "conto": account, "riconciliazione": recon, "azioniIntere": broker::whole_shares(&s.broker),
         "soldiVeri": broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false),
         "proposte": s.proposte, "storico": s.storico.iter().rev().take(100).cloned().collect::<Vec<_>>(),
         "simulazione": crate::bot::read_report(cfg).is_some(),
@@ -320,5 +478,28 @@ mod tests {
         assert!(!p.iter().any(|o| o.titolo == "AAA"));
         let d = p.iter().find(|o| o.titolo == "DDD").unwrap();
         assert_eq!(d.lato, "NON DISPONIBILE");
+    }
+
+    #[test]
+    fn reconcile_detects_drift_missing_and_out_of_universe() {
+        let universe: Vec<String> = ["AAA", "BBB", "CCC"].iter().map(|x| x.to_string()).collect();
+        let goals = vec![("AAA".to_string(), 0.5, "".into()), ("BBB".to_string(), 0.3, "".into())];
+        let hold = vec![h("AAA", 50.0, 10.0), h("CCC", 10.0, 20.0), h("ZZZ", 5.0, 100.0)];
+        let rep = reconcile(&goals, &hold, 300.0, 0.0, &universe);
+        // capitale gestito = 300 + 500 + 200 = 1000
+        assert!((rep.capitale_gestito - 1000.0).abs() < 1e-9);
+        assert_eq!(rep.voci.iter().find(|v| v.titolo == "AAA").unwrap().stato, "OK");
+        assert_eq!(rep.voci.iter().find(|v| v.titolo == "BBB").unwrap().stato, "MANCANTE");
+        assert_eq!(rep.voci.iter().find(|v| v.titolo == "CCC").unwrap().stato, "IN_USCITA");
+        assert_eq!(rep.voci.iter().find(|v| v.titolo == "ZZZ").unwrap().stato, "FUORI_UNIVERSO");
+        assert_eq!(rep.disallineamenti, 2);
+    }
+
+    #[test]
+    fn duplicate_order_guard_blocks_within_window() {
+        let hist = vec![Record { t: 1000, broker: "alpaca_paper".into(), lato: "COMPRA".into(), titolo: "AAPL".into(), importo: 100.0, quantita: 1.0, esito: "INVIATO".into(), dettaglio: "".into() }];
+        assert!(is_duplicate_recent(&hist, &[], "alpaca_paper", "COMPRA", "AAPL", 1120, 300));
+        assert!(!is_duplicate_recent(&hist, &[], "alpaca_paper", "COMPRA", "AAPL", 1400, 300));
+        assert!(!is_duplicate_recent(&hist, &[], "alpaca_paper", "VENDI", "AAPL", 1120, 300));
     }
 }

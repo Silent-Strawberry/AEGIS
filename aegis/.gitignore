@@ -30,4 +30,6 @@ desktop/obj/
 
 # modalita SIMULAZIONE/REALE scelta nella pagina e backup locali
 aegis_modo.json
+# configurazione locale notifiche esterne (puo' contenere webhook/token Telegram)
+notifiche_aegis.json
 /backup

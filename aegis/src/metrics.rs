@@ -1,6 +1,8 @@
 //! Metriche di performance (formule corrette rispetto ai bot originali:
 //! Sortino con downside deviation attorno a 0, profit factor senza mismatch di unita',
-//! CAGR su anni effettivi).
+//! CAGR su anni effettivi) + tearsheet istituzionale ispirato a QuantStats / PyFolio / Jesse
+//! (Ulcer Index, Martin Ratio, Omega, Tail Ratio, VaR/CVaR 95%, Expectancy, Payoff Ratio,
+//! serie consecutive, skewness/kurtosis e confronto relativo al benchmark: Alpha, Beta, IR, Capture).
 
 use crate::engine::{BtResult, Trade};
 
@@ -27,6 +29,52 @@ pub struct Metrics {
     pub yearly: Vec<(i32, f64)>,
     /// Giorni di borsa medi per recuperare il drawdown massimo.
     pub max_dd_days: usize,
+    // --- Tearsheet istituzionale (QuantStats / PyFolio / Jesse) ---
+    /// Ulcer Index: radice della media dei drawdown al quadrato (misura profondita' e durata del dolore).
+    pub ulcer_index: f64,
+    /// Martin Ratio (Ulcer Performance Index): CAGR / Ulcer Index.
+    pub martin_ratio: f64,
+    /// Omega Ratio (soglia 0%): somma dei rendimenti positivi / somma dei rendimenti negativi.
+    pub omega: f64,
+    /// Tail Ratio: 95° percentile / |5° percentile| dei rendimenti giornalieri (>1 = code positive piu' grandi).
+    pub tail_ratio: f64,
+    /// VaR storico giornaliero al 95% (5° percentile dei rendimenti, numero negativo).
+    pub var_95: f64,
+    /// CVaR / Expected Shortfall giornaliero al 95% (media del peggior 5% dei giorni).
+    pub cvar_95: f64,
+    /// Recovery Factor: rendimento totale / |max drawdown|.
+    pub recovery_factor: f64,
+    /// Asimmetria (skewness) dei rendimenti giornalieri.
+    pub skewness: f64,
+    /// Curtosi in eccesso (excess kurtosis) dei rendimenti giornalieri (code grasse > 0).
+    pub kurtosis: f64,
+    /// Payoff Ratio: guadagno medio % / |perdita media %| per operazione.
+    pub payoff_ratio: f64,
+    /// Expectancy: valore atteso medio % per operazione chiusa.
+    pub expectancy: f64,
+    /// Serie massima di operazioni vincenti consecutive.
+    pub max_consec_wins: usize,
+    /// Serie massima di operazioni perdenti consecutive.
+    pub max_consec_losses: usize,
+}
+
+/// Statistiche relative al benchmark (stile PyFolio / QuantStats / LEAN).
+#[derive(Clone, Debug, Default)]
+pub struct BenchmarkStats {
+    /// Beta del portafoglio rispetto al benchmark.
+    pub beta: f64,
+    /// Alpha annualizzato (Jensen, con risk-free = 0).
+    pub alpha_ann: f64,
+    /// Correlazione dei rendimenti giornalieri con il benchmark.
+    pub corr: f64,
+    /// Tracking Error annualizzato (deviazione standard dell'active return).
+    pub tracking_error: f64,
+    /// Information Ratio: active return annualizzato / tracking error.
+    pub info_ratio: f64,
+    /// Up Capture Ratio: rendimento composto nei giorni positivi del benchmark / benchmark.
+    pub up_capture: f64,
+    /// Down Capture Ratio: rendimento composto nei giorni negativi del benchmark / benchmark (<1 = difensivo).
+    pub down_capture: f64,
 }
 
 pub fn daily_returns(eq: &[f64]) -> Vec<f64> {
@@ -103,6 +151,30 @@ pub fn from_equity(eq: &[f64], days: &[i64]) -> Metrics {
     m.max_dd = mdd;
     m.max_dd_days = longest;
     m.calmar = if mdd < 0.0 { m.cagr / -mdd } else { 0.0 };
+    m.recovery_factor = if mdd < 0.0 { m.total_return / -mdd } else { 0.0 };
+    // Ulcer Index e Martin Ratio (QuantStats / PyFolio)
+    m.ulcer_index = ulcer_index(eq);
+    m.martin_ratio = if m.ulcer_index > 1e-12 { m.cagr / m.ulcer_index } else { 0.0 };
+    // Omega Ratio (soglia 0%), VaR/CVaR 95%, Tail Ratio, Skewness, Excess Kurtosis
+    let gains: f64 = r.iter().filter(|&&x| x > 0.0).sum();
+    let losses: f64 = r.iter().filter(|&&x| x < 0.0).map(|&x| -x).sum();
+    m.omega = if losses > 1e-12 { gains / losses } else if gains > 0.0 { f64::INFINITY } else { 0.0 };
+    if !r.is_empty() {
+        let mut sorted = r.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let p05 = quantile_sorted(&sorted, 0.05);
+        let p95 = quantile_sorted(&sorted, 0.95);
+        m.var_95 = p05;
+        let tail_n = ((sorted.len() as f64 * 0.05).floor() as usize).max(1);
+        m.cvar_95 = sorted[..tail_n].iter().sum::<f64>() / tail_n as f64;
+        m.tail_ratio = if p05 < -1e-12 { p95 / -p05 } else { 0.0 };
+        if sd > 1e-12 && n >= 4.0 {
+            let m3 = r.iter().map(|&x| ((x - mean) / sd).powi(3)).sum::<f64>() / n;
+            let m4 = r.iter().map(|&x| ((x - mean) / sd).powi(4)).sum::<f64>() / n;
+            m.skewness = m3;
+            m.kurtosis = m4 - 3.0;
+        }
+    }
     // rendimenti per anno solare
     let mut yearly: Vec<(i32, f64)> = Vec::new();
     let mut start_v = first;
@@ -138,6 +210,92 @@ pub fn add_trades(m: &mut Metrics, trades: &[Trade]) {
     m.avg_win = if wins.is_empty() { 0.0 } else { sells.iter().filter(|t| t.pnl > 0.0).map(|t| t.ret).sum::<f64>() / wins.len() as f64 };
     m.avg_loss = if losses.is_empty() { 0.0 } else { sells.iter().filter(|t| t.pnl <= 0.0).map(|t| t.ret).sum::<f64>() / losses.len() as f64 };
     m.avg_hold = sells.iter().map(|t| t.hold_days as f64).sum::<f64>() / sells.len() as f64;
+    m.payoff_ratio = if m.avg_loss < -1e-12 { m.avg_win / -m.avg_loss } else { 0.0 };
+    m.expectancy = m.win_rate * m.avg_win + (1.0 - m.win_rate) * m.avg_loss;
+    // Serie massime consecutive (vincenti e perdenti)
+    let (mut cw, mut cl, mut mw, mut ml) = (0usize, 0usize, 0usize, 0usize);
+    for t in &sells {
+        if t.pnl > 0.0 {
+            cw += 1;
+            cl = 0;
+            mw = mw.max(cw);
+        } else {
+            cl += 1;
+            cw = 0;
+            ml = ml.max(cl);
+        }
+    }
+    m.max_consec_wins = mw;
+    m.max_consec_losses = ml;
+}
+
+/// Ulcer Index: misura quadratica media dei drawdown percentuali dal picco.
+pub fn ulcer_index(eq: &[f64]) -> f64 {
+    if eq.len() < 2 {
+        return 0.0;
+    }
+    let mut peak = eq[0].max(1e-12);
+    let mut sum_sq = 0.0;
+    for &v in eq {
+        if v > peak {
+            peak = v;
+        }
+        let dd = (v / peak - 1.0).min(0.0);
+        sum_sq += dd * dd;
+    }
+    (sum_sq / eq.len() as f64).sqrt()
+}
+
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pos = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Calcola metriche relative al benchmark (Alpha, Beta, Correlazione, Information Ratio, Up/Down Capture).
+pub fn vs_benchmark(eq: &[f64], bench: &[f64]) -> BenchmarkStats {
+    let n = eq.len().min(bench.len());
+    if n < 5 {
+        return BenchmarkStats::default();
+    }
+    let rp = daily_returns(&eq[..n]);
+    let rb = daily_returns(&bench[..n]);
+    let m = rp.len() as f64;
+    let mp = rp.iter().sum::<f64>() / m;
+    let mb = rb.iter().sum::<f64>() / m;
+    let mut cov = 0.0;
+    let mut var_p = 0.0;
+    let mut var_b = 0.0;
+    let mut act = Vec::with_capacity(rp.len());
+    let (mut up_p, mut up_b, mut dn_p, mut dn_b) = (1.0f64, 1.0f64, 1.0f64, 1.0f64);
+    for (&p, &b) in rp.iter().zip(rb.iter()) {
+        cov += (p - mp) * (b - mb);
+        var_p += (p - mp).powi(2);
+        var_b += (b - mb).powi(2);
+        act.push(p - b);
+        if b > 0.0 {
+            up_p *= 1.0 + p;
+            up_b *= 1.0 + b;
+        } else if b < 0.0 {
+            dn_p *= 1.0 + p;
+            dn_b *= 1.0 + b;
+        }
+    }
+    let beta = if var_b > 1e-18 { cov / var_b } else { 0.0 };
+    let corr = if var_p > 1e-18 && var_b > 1e-18 { cov / (var_p * var_b).sqrt() } else { 0.0 };
+    let alpha_ann = (mp - beta * mb) * 252.0;
+    let act_mean = act.iter().sum::<f64>() / m;
+    let act_sd = (act.iter().map(|x| (x - act_mean).powi(2)).sum::<f64>() / (m - 1.0).max(1.0)).sqrt();
+    let tracking_error = act_sd * 252f64.sqrt();
+    let info_ratio = if tracking_error > 1e-12 { (act_mean * 252.0) / tracking_error } else { 0.0 };
+    let up_capture = if (up_b - 1.0).abs() > 1e-9 { (up_p - 1.0) / (up_b - 1.0) } else { 0.0 };
+    let down_capture = if (dn_b - 1.0).abs() > 1e-9 { (dn_p - 1.0) / (dn_b - 1.0) } else { 0.0 };
+    BenchmarkStats { beta, alpha_ann, corr, tracking_error, info_ratio, up_capture, down_capture }
 }
 
 pub fn of_result(r: &BtResult, days: &[i64]) -> Metrics {
@@ -173,5 +331,23 @@ mod tests {
         let days: Vec<i64> = vec![0, 365 * 2 + 1];
         let m = from_equity(&[100.0, 200.0], &days);
         assert!((m.cagr - (2f64.powf(1.0 / ((731.0) / 365.25)) - 1.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn institutional_metrics_and_benchmark() {
+        let eq = [100.0, 102.0, 101.0, 105.0, 103.0, 108.0, 110.0, 107.0, 112.0, 115.0];
+        let bm = [100.0, 101.0, 99.0, 102.0, 100.0, 103.0, 104.0, 101.0, 105.0, 106.0];
+        let days: Vec<i64> = (0..eq.len() as i64).collect();
+        let m = from_equity(&eq, &days);
+        assert!(m.ulcer_index > 0.0);
+        assert!(m.omega > 1.0);
+        assert!(m.var_95 < 0.0);
+        assert!(m.cvar_95 <= m.var_95 + 1e-12);
+        assert!(m.recovery_factor > 0.0);
+        let bs = vs_benchmark(&eq, &bm);
+        assert!(bs.corr > 0.8);
+        assert!(bs.beta > 0.5);
+        assert!(bs.alpha_ann > 0.0);
+        assert!(bs.down_capture < 1.0);
     }
 }

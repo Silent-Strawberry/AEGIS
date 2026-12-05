@@ -564,6 +564,21 @@ pub fn targets(pn: &Panel, p: &Params, t: usize, held: &[f64], blocked: &[bool],
         for x in w.iter_mut() {
             *x /= sum;
         }
+        // Blending opzionale con Hierarchical Risk Parity (HRP, PyPortfolioOpt / Riskfolio-Lib).
+        if p.hrp_blend > 0.0 && sel.len() >= 2 {
+            let syms: Vec<usize> = sel.iter().map(|x| x.0).collect();
+            let wh = hrp_weights_panel(pn, t, &syms, 120);
+            let a = p.hrp_blend.clamp(0.0, 1.0);
+            for (wi, hi) in w.iter_mut().zip(&wh) {
+                *wi = (1.0 - a) * *wi + a * *hi;
+            }
+            let s2: f64 = w.iter().sum();
+            if s2 > 1e-12 {
+                for x in w.iter_mut() {
+                    *x /= s2;
+                }
+            }
+        }
         // Con pochi titoli il cap lascia una parte in liquidita' (prudenza voluta).
         cap_weights(&mut w, p.max_weight);
         // Tetto dinamico per gruppo di titoli correlati (slancio + sentimento di mercato).
@@ -771,6 +786,7 @@ impl<'a> Sim<'a> {
         let mut pending: Vec<Order> = Vec::new();
         let base_block: Vec<bool> = if self.excl.len() == ns { self.excl.to_vec() } else { vec![false; ns] };
         let mut blocked = base_block.clone();
+        let mut cooldown_until: Vec<usize> = vec![0; ns];
         let mut last_rebal: Option<usize> = None;
         let mut last_expo_reg = 1.0;
         let mut peak = capital;
@@ -1007,6 +1023,9 @@ impl<'a> Sim<'a> {
                     let q = pos[s].as_ref().unwrap().qty;
                     self.sell(&mut pos, &mut cash, &mut ledger, &mut res, s, t, q, px, year, Reason::Stop);
                     blocked[s] = true;
+                    if p.stop_cooldown_days > 0 {
+                        cooldown_until[s] = t.saturating_add(p.stop_cooldown_days);
+                    }
                     if stopped_today.is_empty() {
                         stopped_today = vec![false; ns];
                     }
@@ -1177,6 +1196,13 @@ impl<'a> Sim<'a> {
                         blocked[s] = true;
                     }
                 }
+                if p.stop_cooldown_days > 0 {
+                    for s in 0..ns {
+                        if t < cooldown_until[s] {
+                            blocked[s] = true;
+                        }
+                    }
+                }
                 let held: Vec<f64> = pos
                     .iter()
                     .enumerate()
@@ -1321,6 +1347,136 @@ impl<'a> Sim<'a> {
     }
 }
 
+/// Calcola pesi Hierarchical Risk Parity (Lopez de Prado 2016) data una matrice di covarianza NxN.
+/// 1) Matrice delle distanze d_ij = sqrt(0.5 * (1 - corr_ij));
+/// 2) Clustering gerarchico single-linkage -> ordinamento quasi-diagonale;
+/// 3) Bisezione ricorsiva con pesi inversamente proporzionali alla varianza di cluster (IVP).
+pub fn hrp_weights_from_cov(cov: &[Vec<f64>]) -> Vec<f64> {
+    let n = cov.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
+    let sd: Vec<f64> = (0..n).map(|i| cov[i][i].max(1e-12).sqrt()).collect();
+    let mut dist = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let corr = (cov[i][j] / (sd[i] * sd[j])).clamp(-1.0, 1.0);
+            let d = (0.5 * (1.0 - corr)).max(0.0).sqrt();
+            dist[i][j] = d;
+            dist[j][i] = d;
+        }
+    }
+    enum HrpNode {
+        Leaf(usize),
+        Branch(Box<HrpNode>, Box<HrpNode>, Vec<usize>),
+    }
+    impl HrpNode {
+        fn idxs(&self) -> &[usize] {
+            match self {
+                HrpNode::Leaf(i) => std::slice::from_ref(i),
+                HrpNode::Branch(_, _, v) => v,
+            }
+        }
+    }
+
+    let mut clusters: Vec<HrpNode> = (0..n).map(HrpNode::Leaf).collect();
+    while clusters.len() > 1 {
+        let mut best = (0usize, 1usize, f64::INFINITY);
+        for a in 0..clusters.len() {
+            for b in (a + 1)..clusters.len() {
+                let mut dmin = f64::INFINITY;
+                for &i in clusters[a].idxs() {
+                    for &j in clusters[b].idxs() {
+                        if dist[i][j] < dmin {
+                            dmin = dist[i][j];
+                        }
+                    }
+                }
+                if dmin < best.2 {
+                    best = (a, b, dmin);
+                }
+            }
+        }
+        let right = clusters.remove(best.1);
+        let left = clusters.remove(best.0);
+        let mut merged = left.idxs().to_vec();
+        merged.extend_from_slice(right.idxs());
+        clusters.insert(best.0, HrpNode::Branch(Box::new(left), Box::new(right), merged));
+    }
+
+    let cluster_var = |idxs: &[usize]| -> f64 {
+        let inv: Vec<f64> = idxs.iter().map(|&i| 1.0 / cov[i][i].max(1e-12)).collect();
+        let s: f64 = inv.iter().sum();
+        let w: Vec<f64> = inv.iter().map(|x| x / s).collect();
+        let mut v = 0.0;
+        for (a, &i) in idxs.iter().enumerate() {
+            for (b, &j) in idxs.iter().enumerate() {
+                v += w[a] * w[b] * cov[i][j];
+            }
+        }
+        v.max(1e-12)
+    };
+
+    let mut w = vec![1.0; n];
+    if let Some(root) = clusters.pop() {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let HrpNode::Branch(left, right, _) = node {
+                let vl = cluster_var(left.idxs());
+                let vr = cluster_var(right.idxs());
+                let alpha = 1.0 - vl / (vl + vr);
+                for &i in left.idxs() {
+                    w[i] *= alpha;
+                }
+                for &i in right.idxs() {
+                    w[i] *= 1.0 - alpha;
+                }
+                stack.push(*left);
+                stack.push(*right);
+            }
+        }
+    }
+    let tot: f64 = w.iter().sum();
+    if tot > 1e-12 {
+        for x in w.iter_mut() {
+            *x /= tot;
+        }
+    }
+    w
+}
+
+/// Costruisce la matrice di covarianza campionaria sulle ultime `win` sedute del pannello e calcola i pesi HRP.
+fn hrp_weights_panel(pn: &Panel, t: usize, syms: &[usize], win: usize) -> Vec<f64> {
+    let n = syms.len();
+    let start = t.saturating_sub(win).max(1);
+    let mut rets: Vec<Vec<f64>> = vec![Vec::new(); n];
+    for d in start..=t {
+        if syms.iter().all(|&s| pn.has_bar(s, d) && pn.has_bar(s, d - 1) && pn.close[s][d - 1] > 0.0) {
+            for (k, &s) in syms.iter().enumerate() {
+                rets[k].push(pn.close[s][d] / pn.close[s][d - 1] - 1.0);
+            }
+        }
+    }
+    let m = rets.first().map(|v| v.len()).unwrap_or(0);
+    if m < 15 {
+        return vec![1.0 / n as f64; n];
+    }
+    let means: Vec<f64> = rets.iter().map(|r| r.iter().sum::<f64>() / m as f64).collect();
+    let mut cov = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in i..n {
+            let c = (0..m).map(|k| (rets[i][k] - means[i]) * (rets[j][k] - means[j])).sum::<f64>() / (m - 1) as f64;
+            cov[i][j] = c;
+            cov[j][i] = c;
+        }
+        cov[i][i] = cov[i][i].max(1e-8);
+    }
+    hrp_weights_from_cov(&cov)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,5 +1505,20 @@ mod tests {
         assert!((w[0] - 0.4).abs() < 1e-9);
         assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-9);
         assert!(w.iter().all(|x| *x <= 0.4 + 1e-9));
+    }
+
+    #[test]
+    fn hrp_diversifies_correlated_pair() {
+        // Asset 0 e 1 altamente correlati (rho=0.95), Asset 2 decorrelato (rho=0.0), stessa varianza.
+        // HRP deve assegnare circa ~0.50 ad Asset 2 e ~0.25 ciascuno ad Asset 0 e 1.
+        let cov = vec![
+            vec![0.04, 0.038, 0.0],
+            vec![0.038, 0.04, 0.0],
+            vec![0.0, 0.0, 0.04],
+        ];
+        let w = hrp_weights_from_cov(&cov);
+        assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(w[2] > w[0] + 0.10 && w[2] > w[1] + 0.10);
+        assert!((w[0] - w[1]).abs() < 1e-9);
     }
 }

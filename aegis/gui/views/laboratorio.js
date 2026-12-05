@@ -64,10 +64,31 @@ export async function mount(root, { signal } = {}) {
           }) });
         const rows = [
           ['Rendimento annuo (CAGR)', x => pctSigned(x.cagr, 1)], ['Rendimento totale', x => pctSigned(x.rendimento, 1)], ['Massimo drawdown', x => pct(x.maxDrawdown, 1)],
-          ['Sharpe', x => num(x.sharpe, 2)], ['Sortino', x => num(x.sortino, 2)], ['Volatilità annua', x => pct(x.volatilita, 1)],
+          ['Sharpe', x => num(x.sharpe, 2)], ['Sortino', x => num(x.sortino, 2)], ['Calmar', x => (typeof x.calmar === 'number' ? num(x.calmar, 2) : '—')],
+          ['Volatilità annua', x => pct(x.volatilita, 1)],
+          ['Ulcer Index (dolore drawdown)', x => (typeof x.ulcerIndex === 'number' ? pct(x.ulcerIndex, 2) : '—')],
+          ['Martin Ratio (CAGR / Ulcer)', x => (typeof x.martinRatio === 'number' ? num(x.martinRatio, 2) : '—')],
+          ['Omega Ratio (soglia 0%)', x => (typeof x.omega === 'number' ? num(x.omega, 2) : '—')],
+          ['Tail Ratio (P95 / |P05|)', x => (typeof x.tailRatio === 'number' ? num(x.tailRatio, 2) : '—')],
+          ['VaR / CVaR 95% (giornaliero)', x => (typeof x.var95 === 'number' ? `${pct(x.var95, 2)} / ${pct(x.cvar95, 2)}` : '—')],
+          ['Recovery Factor', x => (typeof x.recoveryFactor === 'number' ? num(x.recoveryFactor, 2) : '—')],
           ['Operazioni vincenti', x => (x.operazioni ? pct(x.vincenti, 0) : '—')], ['Numero di operazioni', x => (x.operazioni ? num(x.operazioni, 0) : '—')],
+          ['Profit Factor / Payoff Ratio', x => (x.operazioni && typeof x.profitFactor === 'number' ? `${num(x.profitFactor, 2)} / ${typeof x.payoffRatio === 'number' ? num(x.payoffRatio, 2) : '—'}` : '—')],
+          ['Expectancy media per trade', x => (x.operazioni && typeof x.expectancy === 'number' ? pctSigned(x.expectancy, 2) : '—')],
+          ['Serie max vincenti / perdenti', x => (x.operazioni && typeof x.maxConsecWins === 'number' ? `${x.maxConsecWins} / ${x.maxConsecLosses}` : '—')],
           ['Esposizione media', x => (x.esposizione ? pct(x.esposizione, 0) : '—')], ['Capitale finale', x => money(x.finale, cur)],
         ];
+        const vs = r.vsIndice;
+        const vsBox = vs && typeof vs.beta === 'number'
+          ? [
+            h('h4', { class: 'sub-title', text: `Confronto relativo all'indice (${r.benchmark})` }),
+            h('div', { class: 'grid-kpi' },
+              kpi('Alpha annuo (Jensen)', pctSigned(vs.alpha, 1), 'rendimento extra oltre il beta', tone(vs.alpha)),
+              kpi('Beta / Correlazione', `${num(vs.beta, 2)} / ${num(vs.correlazione, 2)}`, 'sensibilità al mercato'),
+              kpi('Information Ratio', num(vs.informationRatio, 2), `tracking error ${pct(vs.trackingError, 1)}`),
+              kpi('Up / Down Capture', `${pct(vs.upCapture, 0)} / ${pct(vs.downCapture, 0)}`, 'Down < 100% = difensivo', vs.downCapture < 1 ? 'gain' : 'warn')),
+          ]
+          : [];
         const trades = r.operazioni ?? [];
         let all = false;
         const tradesBox = h('div');
@@ -97,6 +118,7 @@ export async function mount(root, { signal } = {}) {
           pc.el,
           h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), `${r.benchmark} compra e tieni (lordo)`)),
           table([{ label: '', value: x => x[0] }, { label: 'AEGIS', num: true, value: x => x[1](s) }, { label: `Indice ${r.benchmark}`, num: true, value: x => x[1](b) }], rows),
+          ...vsBox,
           h('p', null, `Commissioni ${money(r.commissioni, cur)} · tasse pagate ${money(r.tasse, cur)} · ribilanciamenti ${num(r.ribilanciamenti, 0)}`, h('span', { class: 'hint', text: ' Stima, da verificare con un commercialista.' })),
           h('h4', { class: 'sub-title', text: 'Rendimenti per anno' }),
           table([{ label: 'Anno', value: y => String(y.anno) }, { label: 'AEGIS', num: true, value: y => h('span', { class: tone(y.aegis), text: pctSigned(y.aegis, 1) }) },
@@ -197,6 +219,7 @@ const TEST_GROUPS = [
     ['p.', 'min_confirm', 'Conferme minime per entrare (su 7)', 'int', 'Segnali indipendenti che devono essere d\'accordo (0 = nessun filtro).'],
     ['p.', 'core_weight', 'Quota fissa nell\'indice', 'pct', 'Parte del conto sempre nell\'indice (core-satellite).'],
     ['p.', 'min_trade_frac', 'Variazione minima per operare', 'pct', 'Sotto questa quota del conto non ribilancia (meno commissioni).'],
+    ['p.', 'hrp_blend', 'Quota pesatura HRP (Risk Parity gerarchico)', 'pct', '0% = pesi classici AEGIS, 100% = HRP su matrice di covarianza a 120 sedute (stile PyPortfolioOpt).'],
   ]],
   ['Protezioni', 'Come il bot si difende da cali e crolli.', [
     ['p.', 'use_regime', 'Riduci l\'esposizione con il regime di mercato', 'bool', ''],
@@ -208,6 +231,7 @@ const TEST_GROUPS = [
     ['p.', 'crash_expo', 'Esposizione durante il crollo', 'pct', ''],
     ['p.', 'atr_stop_mult', 'Trailing stop (multipli di ATR)', 'num', 'Vende se il prezzo scende di k volte la volatilità dal massimo (0 = spento).'],
     ['p.', 'cat_stop', 'Stop anti-catastrofe', 'pct', 'Vende se il titolo perde questa quota sotto il prezzo medio (0 = spento).'],
+    ['p.', 'stop_cooldown_days', 'Cooldown post-stop (sedute)', 'int', 'Blocca il riacquisto di un titolo uscito per stop per N sedute (stile Freqtrade, 0 = solo il giorno dello stop).'],
     ['p.', 'dd_brake', 'Freno sul calo del conto', 'pct', 'Oltre questo calo dal massimo l\'esposizione si dimezza (0 = spento).'],
     ['p.', 'safe_haven', 'Usa i beni rifugio', 'bool', 'Parcheggia la liquidità nei rifugi con trend positivo.'],
     ['p.', 'safe_haven_max', 'Quota massima nei rifugi', 'pct', ''],

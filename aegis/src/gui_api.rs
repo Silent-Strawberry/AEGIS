@@ -397,7 +397,7 @@ pub fn settings_json(cfg: &Path) -> Result<Value, String> {
         "costi": { "commissionePct": st.costs.commission_pct, "commissioneMin": st.costs.commission_min, "commissioneMax": st.costs.commission_max, "slippageBps": st.costs.slippage_bps, "azioniIntere": st.costs.whole_shares },
         "tasse": { "attive": st.tax.enabled, "aliquota": st.tax.rate, "aliquotaDividendi": st.tax.dividend_rate, "anniZainetto": st.tax.loss_carry_years },
         "protezioni": protections(&st),
-        "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno },
+        "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno, "limitCollarBps": live.limit_collar_bps, "duplicateWindowSec": live.duplicate_window_sec },
         "fisco": rep.map(|r| json!({ "tasse": r["tasse"], "commissioni": r["commissioni"], "zainetto": r["zainetto"], "inizio": r["inizio"], "fine": r["fine"], "valuta": r["valuta"] })),
     }))
 }
@@ -441,6 +441,12 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             s.budget = num_in(v, "budget", 0.0, 1e9, "Budget massimo")?;
             s.max_ordine = num_in(v, "maxOrdine", 0.0, 1e9, "Importo massimo per ordine")?;
             s.max_ordini_giorno = num_in(v, "maxOrdiniGiorno", 0.0, 1000.0, "Ordini massimi al giorno")? as u32;
+            if v.get("limitCollarBps").is_some() {
+                s.limit_collar_bps = num_in(v, "limitCollarBps", 0.0, 500.0, "Collar limite (bps)")?;
+            }
+            if v.get("duplicateWindowSec").is_some() {
+                s.duplicate_window_sec = num_in(v, "duplicateWindowSec", 0.0, 86400.0, "Anti-duplicato (secondi)")? as i64;
+            }
             crate::live::save(cfg, &s)
         }
         x => Err(format!("sezione sconosciuta: {x}")),
