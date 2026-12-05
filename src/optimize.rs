@@ -103,6 +103,8 @@ pub fn sample(rng: &mut StdRng) -> Params {
         crash_expo: 0.2,
         rel_lookback: [0, 0, 63, 126, 252][rng.gen_range(0..5)],
         rel_core: rng.gen_range(0.2..1.0),
+        stop_cooldown_days: 0,
+        hrp_blend: 0.0,
     };
     monotone(&mut p);
     p

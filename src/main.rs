@@ -15,6 +15,7 @@ mod live;
 mod metrics;
 mod model;
 mod montecarlo;
+mod notify;
 mod optimize;
 mod panel;
 mod paper;
@@ -194,6 +195,10 @@ fn print_metrics_table(rows: &[(&str, &metrics::Metrics)]) -> String {
     line(&mut s, "Sortino", &|m| format!("{:.2}", m.sortino));
     line(&mut s, "Max drawdown", &|m| pct(m.max_dd));
     line(&mut s, "Calmar", &|m| format!("{:.2}", m.calmar));
+    line(&mut s, "Ulcer Index", &|m| pctu(m.ulcer_index));
+    line(&mut s, "Omega Ratio", &|m| if m.omega.is_finite() { format!("{:.2}", m.omega) } else { "inf".into() });
+    line(&mut s, "Tail Ratio (P95/P05)", &|m| format!("{:.2}", m.tail_ratio));
+    line(&mut s, "VaR / CVaR 95% (gg)", &|m| format!("{} / {}", pct(m.var_95), pct(m.cvar_95)));
     line(&mut s, "Anni positivi", &|m| pctu(m.pct_pos_years));
     line(&mut s, "Anno peggiore", &|m| pct(m.worst_year));
     line(&mut s, "Anno migliore", &|m| pct(m.best_year));
@@ -358,9 +363,18 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
     std::fs::write("risultati/backtest_operazioni.csv", tcsv).ok();
     // risultato completo per l'interfaccia grafica (ultimo + storico)
     let mj = |m: &metrics::Metrics, fin: f64| {
-        serde_json::json!({ "cagr": m.cagr, "maxDrawdown": m.max_dd, "sharpe": m.sharpe, "sortino": m.sortino, "volatilita": m.vol, "vincenti": m.win_rate,
-            "operazioni": m.n_trades, "esposizione": m.exposure, "profitFactor": m.profit_factor, "rendimento": m.total_return, "finale": fin })
+        serde_json::json!({
+            "cagr": m.cagr, "maxDrawdown": m.max_dd, "sharpe": m.sharpe, "sortino": m.sortino, "calmar": m.calmar,
+            "volatilita": m.vol, "vincenti": m.win_rate, "operazioni": m.n_trades, "esposizione": m.exposure,
+            "profitFactor": m.profit_factor, "rendimento": m.total_return, "finale": fin,
+            "ulcerIndex": m.ulcer_index, "martinRatio": m.martin_ratio, "omega": m.omega, "tailRatio": m.tail_ratio,
+            "var95": m.var_95, "cvar95": m.cvar_95, "recoveryFactor": m.recovery_factor,
+            "skewness": m.skewness, "kurtosis": m.kurtosis,
+            "payoffRatio": m.payoff_ratio, "expectancy": m.expectancy,
+            "maxConsecWins": m.max_consec_wins, "maxConsecLosses": m.max_consec_losses
+        })
     };
+    let bs = metrics::vs_benchmark(&r.equity, &r.bench);
     let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis").to_string();
     let by_b: HashMap<i32, f64> = mb.yearly.iter().cloned().collect();
     let full = serde_json::json!({
@@ -368,6 +382,7 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
         "mercato": cfg.to_string_lossy(), "da": data::day_to_date(pn.days[t0]), "a": data::day_to_date(pn.days[t1 - 1]), "capitale": st2.capital,
         "benchmark": st.universe.benchmark, "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() },
         "aegis": mj(&m, *r.equity.last().unwrap()), "indice": mj(&mb, *r.bench.last().unwrap_or(&f64::NAN)),
+        "vsIndice": { "alpha": bs.alpha_ann, "beta": bs.beta, "correlazione": bs.corr, "trackingError": bs.tracking_error, "informationRatio": bs.info_ratio, "upCapture": bs.up_capture, "downCapture": bs.down_capture },
         "indiceNettoCagr": after_tax_cagr(&r.bench, &pn.days[t0..t0 + r.bench.len()], &st2, r.bench_basis.last().copied()),
         "commissioni": r.fees, "tasse": r.taxes, "ribilanciamenti": r.rebalances, "modifiche": changed, "ensemble": use_ens,
         "annuali": m.yearly.iter().map(|(y, v)| serde_json::json!({ "anno": y, "aegis": v, "indice": by_b.get(y) })).collect::<Vec<_>>(),

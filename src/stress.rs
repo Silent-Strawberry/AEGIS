@@ -89,7 +89,7 @@ fn synth_settings(n: usize) -> Settings {
     let mut st = Settings::default();
     let mut syms: Vec<String> = (0..n).map(|i| format!("S{:02}", i)).collect();
     syms.push("SPY".into());
-    st.universe = Universe { symbols: syms, etf: vec!["SPY".into()], safe_haven: vec![], benchmark: "SPY".into(), vix: String::new(), currencies: Default::default(), sectors: vec![] };
+    st.universe = Universe { symbols: syms, etf: vec!["SPY".into()], safe_haven: vec![], benchmark: "SPY".into(), vix: String::new(), currencies: Default::default(), sectors: vec![], blacklist: vec![] };
     st
 }
 
@@ -132,6 +132,8 @@ pub fn all_features_on(base: &Params) -> Params {
     p.w_high = 0.4;
     p.w_ind = 0.5;
     p.rel_core = 0.6;
+    p.hrp_blend = 0.5;
+    p.stop_cooldown_days = 10;
     p
 }
 

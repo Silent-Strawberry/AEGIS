@@ -143,6 +143,12 @@ pub struct Params {
 
     /// Variazione minima (frazione del capitale) per eseguire un ribilanciamento parziale.
     pub min_trade_frac: f64,
+    /// Cooldown post-stop (sedute di borsa, stile Freqtrade CooldownPeriod): blocca il riacquisto
+    /// di un titolo uscito per stop-loss per N sedute (0 = solo il giorno dello stop, default v15).
+    pub stop_cooldown_days: usize,
+    /// Quota di blending con Hierarchical Risk Parity (HRP, stile PyPortfolioOpt / Riskfolio-Lib):
+    /// 0.0 = pesi classici AEGIS (default v15), 1.0 = 100% HRP su covarianza a 120 sedute.
+    pub hrp_blend: f64,
 }
 
 impl Default for Params {
@@ -209,6 +215,8 @@ impl Default for Params {
             rel_lookback: 0,
             rel_core: 0.5,
             min_trade_frac: 0.02,
+            stop_cooldown_days: 0,
+            hrp_blend: 0.0,
         }
     }
 }
@@ -256,6 +264,8 @@ impl Params {
         self.rel_lookback = self.rel_lookback.min(504);
         self.rel_core = self.rel_core.clamp(0.0, 1.0);
         self.min_trade_frac = self.min_trade_frac.clamp(0.0, 0.5);
+        self.stop_cooldown_days = self.stop_cooldown_days.min(126);
+        self.hrp_blend = self.hrp_blend.clamp(0.0, 1.0);
     }
 }
 
@@ -325,6 +335,21 @@ pub struct Universe {
     /// Ogni titolo va nel settore con cui e' piu' correlato negli ultimi 120 giorni.
     /// Vuoto (o ETF assenti dall'universo) = raggruppamento per correlazione a coppie.
     pub sectors: Vec<String>,
+    /// Blacklist esplicita di simboli esclusi temporaneamente (stile Freqtrade Pairlist):
+    /// utile per titoli sotto OPA, delisting o eventi straordinari senza riscrivere l'universo.
+    #[serde(default)]
+    pub blacklist: Vec<String>,
+}
+
+impl Universe {
+    /// Restituisce i simboli negoziabili filtrati dalla blacklist (confronto case-insensitive).
+    pub fn active_symbols(&self) -> Vec<String> {
+        if self.blacklist.is_empty() {
+            return self.symbols.clone();
+        }
+        let bl: std::collections::HashSet<String> = self.blacklist.iter().map(|s| s.trim().to_uppercase()).collect();
+        self.symbols.iter().filter(|s| !bl.contains(&s.trim().to_uppercase())).cloned().collect()
+    }
 }
 
 impl Default for Universe {
@@ -346,6 +371,7 @@ impl Default for Universe {
             vix: "^VIX".into(),
             currencies: Default::default(),
             sectors: s(&["XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLU", "XLB"]),
+            blacklist: Vec::new(),
         }
     }
 }
@@ -435,9 +461,9 @@ impl Settings {
         std::fs::write(path, format!("{header}{txt}")).map_err(|e| e.to_string())
     }
 
-    /// Tutti i simboli da scaricare.
+    /// Tutti i simboli da scaricare (esclude i simboli in `universe.blacklist`).
     pub fn all_symbols(&self) -> Vec<String> {
-        let mut v = self.universe.symbols.clone();
+        let mut v = self.universe.active_symbols();
         // gli ETF settoriali servono anche se non negoziabili: sono il riferimento dei gruppi
         for s in self.universe.safe_haven.iter().chain([&self.universe.benchmark, &self.universe.vix]).chain(self.universe.sectors.iter()) {
             if !s.is_empty() && !v.contains(s) {
@@ -465,5 +491,12 @@ mod tests {
         let t = toml::to_string_pretty(&s).unwrap();
         let back: Settings = toml::from_str(&t).unwrap();
         assert_eq!(back.params, s.params);
+    }
+    #[test]
+    fn blacklist_filters_case_insensitively() {
+        let mut u = Universe::default();
+        u.symbols = vec!["AAPL".into(), "MSFT".into(), "NVDA".into()];
+        u.blacklist = vec!["msft".into()];
+        assert_eq!(u.active_symbols(), vec!["AAPL".to_string(), "NVDA".to_string()]);
     }
 }

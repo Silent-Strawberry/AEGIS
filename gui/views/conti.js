@@ -109,19 +109,23 @@ export async function mount(root, { signal } = {}) {
       out.push(conn.el);
 
       // ---- budget e limiti ----
-      const lim = card('Budget e limiti di rischio');
+      const lim = card('Budget, limiti di rischio ed esecuzione');
       const budget = textInput({ value: d.budget ? String(d.budget) : '', placeholder: 'tutto il conto', inputmode: 'decimal' });
       const maxOrd = textInput({ value: d.maxOrdine ? String(d.maxOrdine) : '', placeholder: 'nessun limite', inputmode: 'decimal' });
       const maxDay = textInput({ value: d.maxOrdiniGiorno ? String(d.maxOrdiniGiorno) : '', placeholder: 'nessun limite', inputmode: 'numeric' });
+      const collar = textInput({ value: d.limitCollarBps ? String(d.limitCollarBps) : '', placeholder: '0 = mercato (es. 35 = ±0,35%)', inputmode: 'decimal' });
+      const dupWin = textInput({ value: d.duplicateWindowSec !== undefined ? String(d.duplicateWindowSec) : '300', placeholder: '300s (0 = spento)', inputmode: 'numeric' });
       const n = el => { const t = el.value.trim(); return t ? Number(t.replace(/\./g, '').replace(',', '.')) : 0; };
       lim.body.append(
         h('div', { class: 'form-grid' },
           field(`Budget massimo per il bot (${cur})`, budget, 'Il bot non userà mai più di questo importo sul conto.'),
           field(`Importo massimo per ordine (${cur})`, maxOrd, 'Gli ordini più grandi vengono rifiutati invece di partire.'),
-          field('Ordini massimi al giorno', maxDay, 'Oltre questo numero gli ordini del giorno vengono rifiutati.')),
+          field('Ordini massimi al giorno', maxDay, 'Oltre questo numero gli ordini del giorno vengono rifiutati.'),
+          field('Collar ordine Limit (punti base)', collar, '0 = ordine a mercato. Es. 35 = ordine Limit ±0,35% dal prezzo di riferimento (protegge dallo slippage).'),
+          field('Anti-duplicato ordini (secondi)', dupWin, 'Blocca l\'invio duplicato dello stesso ordine entro N secondi (default 300s).')),
         h('div', { class: 'form-actions' }, btn('Salva i limiti', async () => {
-          const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay) };
-          if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
+          const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay), limitCollarBps: n(collar), duplicateWindowSec: n(dupWin) };
+          if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
           try { await post('/api/impostazioni', { m: file, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
         }, 'btn-primary')));
       out.push(lim.el);
@@ -146,6 +150,27 @@ export async function mount(root, { signal } = {}) {
           ], d.conto.posizioni, { emptyText: 'Nessuna posizione sul conto.' }));
       }
       out.push(acct.el);
+
+      // ---- riconciliazione portafoglio (reale vs modello) ----
+      if (d.riconciliazione && Array.isArray(d.riconciliazione.voci)) {
+        const rc = d.riconciliazione;
+        const rec = card('Riconciliazione portafoglio (Reale vs Modello)');
+        const stateCls = s => (s === 'OK' ? 'gain' : s === 'FUORI_UNIVERSO' ? 'muted' : s === 'DRIFT' ? 'warn' : 'loss');
+        rec.body.append(
+          h('div', { class: 'grid-kpi' },
+            h('div', { class: 'kpi' }, h('div', { class: 'kpi-label', text: 'Capitale gestito' }), h('div', { class: 'kpi-value', text: money(rc.capitale_gestito, cur) })),
+            h('div', { class: 'kpi' }, h('div', { class: 'kpi-label', text: 'Drift totale L1' }), h('div', { class: 'kpi-value', text: pct(rc.drift_totale_l1, 1) }), h('div', { class: 'kpi-sub', text: 'somma scostamenti pesi' })),
+            h('div', { class: 'kpi' }, h('div', { class: 'kpi-label', text: 'Disallineamenti' }), h('div', { class: `kpi-value ${rc.disallineamenti ? 'warn' : 'gain'}`, text: String(rc.disallineamenti) }), h('div', { class: 'kpi-sub', text: 'posizioni da riallineare' }))),
+          table([
+            { label: 'Titolo', value: v => v.titolo },
+            { label: 'Peso obiettivo', num: true, value: v => pct(v.peso_obiettivo, 1) },
+            { label: 'Peso reale', num: true, value: v => pct(v.peso_reale, 1) },
+            { label: 'Drift', num: true, value: v => h('span', { class: Math.abs(v.drift) > 0.02 ? 'warn' : 'muted', text: pct(v.drift, 1) }) },
+            { label: 'Valore reale', num: true, value: v => money(v.valore_reale, cur) },
+            { label: 'Stato', value: v => h('span', { class: stateCls(v.stato), text: v.stato }) },
+          ], rc.voci, { emptyText: 'Nessuna posizione da riconciliare.' }));
+        out.push(rec.el);
+      }
 
       // ---- attivazione ----
       const mode = card('Attivazione del conto');
@@ -197,7 +222,8 @@ export async function mount(root, { signal } = {}) {
           const ids = selected();
           if (!ids.length) { toast('Nessun ordine selezionato.', 'warn'); return; }
           const tot = d.proposte.filter(o => ids.includes(o.id)).reduce((a, o) => a + o.importo, 0);
-          if (!(await confirmModal({ title: d.soldiVeri ? 'Inviare ordini con SOLDI VERI?' : 'Inviare gli ordini al conto di prova?', text: `${ids.length} ordini a mercato su ${b.nome}, per circa ${money(tot, cur)} in totale. Il prezzo finale può differire da quello mostrato.`, confirmLabel: 'Invia', danger: d.soldiVeri }))) return;
+          const modeLabel = d.limitCollarBps > 0 ? `ordini Limit (collar ±${num(d.limitCollarBps / 100, 2)}%)` : 'ordini a mercato';
+          if (!(await confirmModal({ title: d.soldiVeri ? 'Inviare ordini con SOLDI VERI?' : 'Inviare gli ordini al conto di prova?', text: `${ids.length} ${modeLabel} su ${b.nome}, per circa ${money(tot, cur)} in totale. Il prezzo finale può differire da quello mostrato.`, confirmLabel: 'Invia', danger: d.soldiVeri }))) return;
           try {
             const r = await post('/api/reale/approva', { m: file, ids }, { timeoutMs: 120000 });
             toast(`${r.inviati} ordini inviati${r.errori.length ? `, ${r.errori.length} non inviati: ${r.errori.join('; ')}` : ''}.`, r.errori.length ? 'error' : 'success');
