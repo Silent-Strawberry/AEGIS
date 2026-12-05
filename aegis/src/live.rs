@@ -58,8 +58,24 @@ pub struct LiveState {
     /// 0 = ordini a mercato (comportamento classico); >0 = ordini Limit con collar su Alpaca/IBKR/Bitvavo.
     #[serde(default)]
     pub limit_collar_bps: f64,
+    /// Guardia Fat-Finger (stile NautilusTrader / LEAN): deviazione massima consentita tra prezzo live
+    /// del broker e ultimo prezzo noto del modello (default 0.08 = ±8%; 0 = disattivato).
+    #[serde(default = "default_max_price_dev")]
+    pub max_price_dev_pct: f64,
+    /// Stale Data Guard: eta' massima in giorni di calendario dell'ultimo dato della simulazione
+    /// prima di bloccare la generazione di proposte (default 5 giorni; 0 = disattivato).
+    #[serde(default = "default_max_data_age")]
+    pub max_data_age_days: i64,
     pub proposte: Vec<Proposal>,
     pub storico: Vec<Record>,
+}
+
+fn default_max_price_dev() -> f64 {
+    0.08
+}
+
+fn default_max_data_age() -> i64 {
+    5
 }
 
 impl Default for LiveState {
@@ -72,10 +88,170 @@ impl Default for LiveState {
             max_ordini_giorno: 0,
             duplicate_window_sec: default_dup_window(),
             limit_collar_bps: 0.0,
+            max_price_dev_pct: default_max_price_dev(),
+            max_data_age_days: default_max_data_age(),
             proposte: Vec::new(),
             storico: Vec::new(),
         }
     }
+}
+
+/// Calendario sedute e festivita' principali di borsa (stile QuantConnect LEAN / LumiBot).
+/// Restituisce `(chiuso, descrizione)` per la data e il mercato richiesti.
+pub fn market_calendar_status(cfg_file: &str, date: chrono::NaiveDate) -> (bool, String) {
+    use chrono::{Datelike, Weekday};
+    let f = cfg_file.to_lowercase();
+    if f.contains("crypto") {
+        return (false, "Mercato Crypto aperto 24/7".into());
+    }
+    let wd = date.weekday();
+    if wd == Weekday::Sat || wd == Weekday::Sun {
+        return (true, "Fine settimana: borse azionarie chiuse".into());
+    }
+    let (m, d) = (date.month(), date.day());
+    let is_eu = f.contains("europa");
+    if (m, d) == (1, 1) {
+        return (true, "Festivita' di borsa: Capodanno".into());
+    }
+    if (m, d) == (12, 25) {
+        return (true, "Festivita' di borsa: Natale".into());
+    }
+    if is_eu {
+        if (m, d) == (5, 1) {
+            return (true, "Festivita' borse europee: Festa dei Lavoratori (1 Maggio)".into());
+        }
+        if (m, d) == (12, 26) {
+            return (true, "Festivita' borse europee: Santo Stefano (26 Dicembre)".into());
+        }
+        return (false, "Giorno di borsa aperta (Europa)".into());
+    }
+    // USA (NYSE / NASDAQ)
+    if (m, d) == (7, 4) {
+        return (true, "Festivita' NYSE/NASDAQ: Independence Day (4 Luglio)".into());
+    }
+    if (m, d) == (6, 19) {
+        return (true, "Festivita' NYSE/NASDAQ: Juneteenth (19 Giugno)".into());
+    }
+    // Thanksgiving: 4° giovedi' di novembre
+    if m == 11 && wd == Weekday::Thu && (22..=28).contains(&d) {
+        return (true, "Festivita' NYSE/NASDAQ: Thanksgiving".into());
+    }
+    (false, "Giorno di borsa aperta (USA)".into())
+}
+
+/// Diagnostica Pre-Flight (Self-Test pre-trading): controlla tutti i presidi di sicurezza
+/// prima di attivare o inviare ordini su un conto paper o reale.
+pub fn preflight(cfg: &Path) -> Value {
+    let s = load(cfg);
+    let today = chrono::Local::now().date_naive();
+    let cfg_str = cfg.to_string_lossy().to_string();
+    let (closed, cal_note) = market_calendar_status(&cfg_str, today);
+    let rep = crate::bot::read_report(cfg);
+    let mut checks: Vec<Value> = Vec::new();
+    let mut add = |nome: &str, stato: &str, dettaglio: String| {
+        checks.push(json!({ "nome": nome, "stato": stato, "dettaglio": dettaglio }));
+    };
+
+    let modo = crate::gui_api::mode();
+    add("Modalita' generale", if modo == "reale" { "warn" } else { "ok" }, format!("Modalita' attuale: {}", modo.to_uppercase()));
+    add("Calendario seduta", if closed { "warn" } else { "ok" }, cal_note);
+
+    match &rep {
+        Some(r) => {
+            let fine = r["fine"].as_str().unwrap_or("");
+            let n_obj = r["obiettivi"].as_array().map(|a| a.len()).unwrap_or(0);
+            match check_data_freshness(fine, today, s.max_data_age_days) {
+                Ok(()) => add("Freschezza dati (Stale Guard)", "ok", format!("Ultimo dato {fine}, {n_obj} titoli obiettivo (limite {}g)", s.max_data_age_days)),
+                Err(e) => add("Freschezza dati (Stale Guard)", "error", e),
+            }
+        }
+        None => add("Simulazione che impara", "warn", "Nessuna simulazione trovata per questo mercato: avviala prima di generare proposte.".into()),
+    }
+
+    let has_k = !s.broker.is_empty() && broker::has_keys(&s.broker);
+    add(
+        "Credenziali / Gateway broker",
+        if has_k { "ok" } else { "warn" },
+        if has_k { format!("Configurato per {}", s.broker) } else { format!("Chiavi/accesso non configurati per {}", s.broker) },
+    );
+
+    let limits_ok = s.budget > 0.0 && s.max_ordine > 0.0 && s.max_ordini_giorno > 0;
+    add(
+        "Limiti di rischio",
+        if limits_ok { "ok" } else { "warn" },
+        format!(
+            "Budget: {}, Max ordine: {}, Max/giorno: {}, Anti-dup: {}s, Fat-Finger: {:.1}%, Collar Limit: {} bps",
+            if s.budget > 0.0 { format!("{:.0}", s.budget) } else { "tutto il conto".into() },
+            if s.max_ordine > 0.0 { format!("{:.0}", s.max_ordine) } else { "nessuno".into() },
+            if s.max_ordini_giorno > 0 { s.max_ordini_giorno.to_string() } else { "nessuno".into() },
+            s.duplicate_window_sec,
+            s.max_price_dev_pct * 100.0,
+            s.limit_collar_bps
+        ),
+    );
+
+    let ncfg = crate::notify::load_config();
+    add(
+        "Notifiche esterne",
+        "ok",
+        if ncfg.enabled { "Attive (notifiche_aegis.json)".into() } else { "Disattivate (opt-in)".into() },
+    );
+
+    if let Ok(st_cfg) = crate::config::Settings::load(cfg) {
+        let bl_n = st_cfg.universe.blacklist.len();
+        add(
+            "Blacklist universo",
+            "ok",
+            if bl_n > 0 { format!("{bl_n} titoli esclusi: {}", st_cfg.universe.blacklist.join(", ")) } else { "Nessun titolo in blacklist".into() },
+        );
+        let cfg_issues = st_cfg.validate();
+        add(
+            "Integrita' configurazione (.toml)",
+            if cfg_issues.is_empty() { "ok" } else { "warn" },
+            if cfg_issues.is_empty() { "Configurazione valida (nessun duplicato o parametro fuori range)".into() } else { cfg_issues.join("; ") },
+        );
+    }
+
+    let errors = checks.iter().filter(|c| c["stato"] == "error").count();
+    let warns = checks.iter().filter(|c| c["stato"] == "warn").count();
+    json!({
+        "ok": errors == 0,
+        "errori": errors,
+        "avvisi": warns,
+        "controlli": checks
+    })
+}
+
+/// Verifica freschezza dati (Stale Data Guard): blocca se `last_date` (YYYY-MM-DD) e' piu' vecchia di `max_days`.
+pub fn check_data_freshness(last_date: &str, today: chrono::NaiveDate, max_days: i64) -> Result<(), String> {
+    if max_days <= 0 || last_date.trim().is_empty() {
+        return Ok(());
+    }
+    let parsed = chrono::NaiveDate::parse_from_str(last_date.trim(), "%Y-%m-%d")
+        .map_err(|_| format!("data ultimo dato non valida: {last_date}"))?;
+    let age = (today - parsed).num_days();
+    if age > max_days {
+        return Err(format!(
+            "Stale Data Guard: ultimo dato del {last_date} ({age} giorni fa, limite {max_days}g). Aggiorna prima i dati."
+        ));
+    }
+    Ok(())
+}
+
+/// Verifica Fat-Finger: blocca se `broker_px` diverge oltre `max_dev_pct` da `ref_px`.
+pub fn check_price_deviation(broker_px: f64, ref_px: f64, max_dev_pct: f64) -> Result<(), String> {
+    if max_dev_pct <= 0.0 || !ref_px.is_finite() || ref_px <= 0.0 || !broker_px.is_finite() || broker_px <= 0.0 {
+        return Ok(());
+    }
+    let dev = (broker_px / ref_px - 1.0).abs();
+    if dev > max_dev_pct {
+        return Err(format!(
+            "Fat-Finger Guard: prezzo broker {broker_px:.4} diverge del {:.1}% dal riferimento {ref_px:.4} (limite {:.1}%)",
+            dev * 100.0,
+            max_dev_pct * 100.0
+        ));
+    }
+    Ok(())
 }
 
 fn default_dup_window() -> i64 {
@@ -263,6 +439,9 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
         return Err("nessun conto reale disponibile per questo mercato (Europa: nessun broker con API supportato)".into());
     }
     let rep = crate::bot::read_report(cfg).ok_or("avvia prima la simulazione che impara: il conto reale ne copia il portafoglio")?;
+    if let Some(last_d) = rep["fine"].as_str() {
+        check_data_freshness(last_d, chrono::Local::now().date_naive(), s.max_data_age_days)?;
+    }
     let acct = broker::account(&s.broker)?;
     let universe: Vec<String> = rep["universo"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let goals: Vec<(String, f64, String)> = rep["obiettivi"]
@@ -286,7 +465,33 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
     };
     // con commissioni minime per ordine (IBKR) gli ordini troppo piccoli non convengono
     let floor = if is_bitvavo { 5.0 } else if is_ibkr { 100.0 } else { 1.0 };
-    s.proposte = plan(&goals, &acct.holdings, acct.cash, s.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s.broker));
+    let mut proposte = plan(&goals, &acct.holdings, acct.cash, s.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s.broker));
+    // Fat-Finger Guard: confronta il prezzo della proposta con l'ultimo prezzo noto dal report della simulazione
+    if s.max_price_dev_pct > 0.0 {
+        let mut ref_px: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        for arr_key in ["posizioni", "obiettivi"] {
+            if let Some(arr) = rep[arr_key].as_array() {
+                for item in arr {
+                    if let (Some(sym), Some(px)) = (item["titolo"].as_str(), item["prezzo"].as_f64()) {
+                        if px > 0.0 {
+                            ref_px.insert(sym.to_string(), px);
+                        }
+                    }
+                }
+            }
+        }
+        for p in &mut proposte {
+            if (p.lato == "COMPRA" || p.lato == "VENDI") && p.prezzo > 0.0 {
+                if let Some(&rp) = ref_px.get(&p.titolo) {
+                    if let Err(why) = check_price_deviation(p.prezzo, rp, s.max_price_dev_pct) {
+                        p.lato = "FAT-FINGER".into();
+                        p.motivo = why;
+                    }
+                }
+            }
+        }
+    }
+    s.proposte = proposte;
     save(cfg, &s)?;
     if !s.proposte.is_empty() {
         let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
@@ -414,9 +619,22 @@ pub fn status(cfg: &Path) -> Value {
     } else {
         Value::Null
     };
+    let (giorno_festivo, nota_calendario) = market_calendar_status(&cfg.to_string_lossy(), chrono::Local::now().date_naive());
+    let tot_acquisti: f64 = s.proposte.iter().filter(|p| p.lato == "COMPRA").map(|p| p.importo).sum();
+    let tot_vendite: f64 = s.proposte.iter().filter(|p| p.lato == "VENDI").map(|p| p.importo).sum();
+    let st_cfg = crate::config::Settings::load(cfg).unwrap_or_default();
+    let comm_stimate: f64 = s
+        .proposte
+        .iter()
+        .filter(|p| p.lato == "COMPRA" || p.lato == "VENDI")
+        .map(|p| st_cfg.costs.fee(p.importo))
+        .sum();
     json!({
         "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
         "duplicateWindowSec": s.duplicate_window_sec, "limitCollarBps": s.limit_collar_bps,
+        "maxPriceDevPct": s.max_price_dev_pct, "maxDataAgeDays": s.max_data_age_days,
+        "giornoFestivo": giorno_festivo, "notaCalendario": nota_calendario,
+        "riepilogoProposte": { "acquisti": tot_acquisti, "vendite": tot_vendite, "commissioniStimate": comm_stimate },
         "modoGenerale": crate::gui_api::mode(), "conto": account, "riconciliazione": recon, "azioniIntere": broker::whole_shares(&s.broker),
         "soldiVeri": broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false),
         "proposte": s.proposte, "storico": s.storico.iter().rev().take(100).cloned().collect::<Vec<_>>(),
@@ -501,5 +719,38 @@ mod tests {
         assert!(is_duplicate_recent(&hist, &[], "alpaca_paper", "COMPRA", "AAPL", 1120, 300));
         assert!(!is_duplicate_recent(&hist, &[], "alpaca_paper", "COMPRA", "AAPL", 1400, 300));
         assert!(!is_duplicate_recent(&hist, &[], "alpaca_paper", "VENDI", "AAPL", 1120, 300));
+    }
+
+    #[test]
+    fn fat_finger_and_stale_data_guards() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        assert!(check_data_freshness("2026-12-03", today, 5).is_ok());
+        assert!(check_data_freshness("2026-11-20", today, 5).is_err());
+        assert!(check_data_freshness("2026-11-20", today, 0).is_ok());
+
+        assert!(check_price_deviation(105.0, 100.0, 0.08).is_ok());
+        assert!(check_price_deviation(115.0, 100.0, 0.08).is_err());
+        assert!(check_price_deviation(50.0, 100.0, 0.08).is_err());
+        assert!(check_price_deviation(150.0, 100.0, 0.0).is_ok());
+
+        let def = LiveState::default();
+        assert_eq!(def.duplicate_window_sec, 300);
+        assert!((def.max_price_dev_pct - 0.08).abs() < 1e-12);
+        assert_eq!(def.max_data_age_days, 5);
+    }
+
+    #[test]
+    fn calendar_recognizes_holidays_and_crypto_24_7() {
+        let ny = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let may1 = chrono::NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
+        let jul4_2025 = chrono::NaiveDate::from_ymd_opt(2025, 7, 4).unwrap();
+        let sat = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        assert!(market_calendar_status("aegis_europa.toml", ny).0);
+        assert!(market_calendar_status("aegis_europa.toml", may1).0);
+        assert!(!market_calendar_status("aegis.toml", may1).0);
+        assert!(market_calendar_status("aegis.toml", jul4_2025).0);
+        assert!(market_calendar_status("aegis.toml", sat).0);
+        assert!(!market_calendar_status("aegis_crypto.toml", sat).0);
+        assert!(!market_calendar_status("aegis_crypto.toml", ny).0);
     }
 }

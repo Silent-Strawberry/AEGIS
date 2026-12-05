@@ -515,6 +515,20 @@ pub fn targets(pn: &Panel, p: &Params, t: usize, held: &[f64], blocked: &[bool],
         if !(sc.is_finite() && sc >= p.min_score) {
             continue;
         }
+        // filtro anti-estensione (Buffett/Marks/Minervini): evita nuove entrate su titoli parabolici sopra SMA200
+        if p.max_ext_sma200 > 0.0 && !held[s].is_finite() {
+            let ext = pn.feat[s][t][f::TREND200];
+            if ext.is_finite() && ext > p.max_ext_sma200 {
+                continue;
+            }
+        }
+        // filtro liquidita' dinamico (controvalore medio 20 sedute): solo nuove entrate
+        if p.min_dollar_vol > 0.0 && !held[s].is_finite() {
+            let dv20 = pn.dollar_vol20[s][t];
+            if !(dv20.is_finite() && dv20 >= p.min_dollar_vol) {
+                continue;
+            }
+        }
         // verifica incrociata: le nuove entrate richiedono abbastanza conferme indipendenti
         if p.min_confirm > 0 && !held[s].is_finite() && n_confirm(pn, s, t) < p.min_confirm {
             continue;
@@ -787,6 +801,8 @@ impl<'a> Sim<'a> {
         let base_block: Vec<bool> = if self.excl.len() == ns { self.excl.to_vec() } else { vec![false; ns] };
         let mut blocked = base_block.clone();
         let mut cooldown_until: Vec<usize> = vec![0; ns];
+        let mut stop_days: Vec<usize> = Vec::new();
+        let mut sl_guard_until: usize = 0;
         let mut last_rebal: Option<usize> = None;
         let mut last_expo_reg = 1.0;
         let mut peak = capital;
@@ -1026,6 +1042,14 @@ impl<'a> Sim<'a> {
                     if p.stop_cooldown_days > 0 {
                         cooldown_until[s] = t.saturating_add(p.stop_cooldown_days);
                     }
+                    if p.stoploss_guard_n > 0 {
+                        stop_days.push(t);
+                        let win_start = t.saturating_sub(20);
+                        stop_days.retain(|&d| d >= win_start);
+                        if stop_days.len() >= p.stoploss_guard_n {
+                            sl_guard_until = sl_guard_until.max(t.saturating_add(10));
+                        }
+                    }
                     if stopped_today.is_empty() {
                         stopped_today = vec![false; ns];
                     }
@@ -1078,13 +1102,17 @@ impl<'a> Sim<'a> {
 
             // --- 5. decisione ---
             eq_hist.push(equity);
-            let eq_factor = if p.eq_curve_ma > 0 && eq_hist.len() > p.eq_curve_ma {
+            let mut eq_factor = if p.eq_curve_ma > 0 && eq_hist.len() > p.eq_curve_ma {
                 let n = p.eq_curve_ma;
                 let ma = eq_hist[eq_hist.len() - n..].iter().sum::<f64>() / n as f64;
                 if equity < ma { p.eq_curve_cut } else { 1.0 }
             } else {
                 1.0
             };
+            // StoplossGuard globale (stile Freqtrade): troppi stop-loss recenti -> dimezza esposizione
+            if p.stoploss_guard_n > 0 && t < sl_guard_until {
+                eq_factor *= 0.5;
+            }
             let expo_reg = regime_exposure(p, pn, t);
             let due = match last_rebal {
                 None => true,
@@ -1520,5 +1548,17 @@ mod tests {
         assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         assert!(w[2] > w[0] + 0.10 && w[2] > w[1] + 0.10);
         assert!((w[0] - w[1]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hrp_handles_degenerate_and_small_matrices() {
+        assert_eq!(hrp_weights_from_cov(&[]), Vec::<f64>::new());
+        assert_eq!(hrp_weights_from_cov(&[vec![0.04]]), vec![1.0]);
+        // Matrice quasi singolare / varianza zero: mai NaN o pesi negativi
+        let deg = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+        let w = hrp_weights_from_cov(&deg);
+        assert_eq!(w.len(), 2);
+        assert!(w.iter().all(|x| x.is_finite() && *x > 0.0));
+        assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
     }
 }

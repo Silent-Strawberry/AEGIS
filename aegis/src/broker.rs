@@ -702,5 +702,13 @@ mod tests {
         let i_lmt = build_ibkr_order(12345, "ENI.MI", true, 10.0, Some(14.256), "c1");
         assert_eq!(i_lmt["orders"][0]["orderType"], "LMT");
         assert_eq!(i_lmt["orders"][0]["price"], 14.26);
+
+        // Edge cases patologici: NaN, infinito, negativo, collar estremo clampato a 1000 bps (10%)
+        assert_eq!(collar_limit_price(f64::NAN, true, 35.0), None);
+        assert_eq!(collar_limit_price(f64::INFINITY, false, 35.0), None);
+        assert_eq!(collar_limit_price(-10.0, true, 35.0), None);
+        assert_eq!(collar_limit_price(100.0, true, f64::NAN), None);
+        let clamped = collar_limit_price(100.0, true, 9999.0).unwrap();
+        assert!((clamped - 110.0).abs() < 1e-9);
     }
 }

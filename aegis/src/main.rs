@@ -46,7 +46,8 @@ COMANDI
                            (anni di training ed ensemble predefiniti: training_years / ensemble_size del file)
                            (--crash-calo 0.12 --crash-esposizione 0.2: crash guard; calo 0 = spento;
                             --crash-calibrato: soglie scelte dalla calibrazione in ogni finestra;
-                            --perdite-fiscali: prova anche la vendita fiscale delle perdite)
+                            --perdite-fiscali: prova anche la vendita fiscale delle perdite;
+                            --esplora-nuove: include HRP, cooldown post-stop e StoplossGuard nella ricerca)
   modello                  Qualita' out-of-sample del modello probabilistico
   montecarlo [--anni N] [--percorsi N]
                            Distribuzione dei risultati futuri (block bootstrap)
@@ -56,6 +57,7 @@ COMANDI
                            Simulazione che impara: ogni N mesi ristudia il mercato (solo sul passato),
                            ricalibra e continua a investire; poi studia i propri errori
   verifica                 Test automatici su mercati sintetici (look-ahead, rumore, ecc.)
+  stato                    Quadro sinottico multi-mercato (Europa, USA, Crypto: regime, Stage 2, top leader)
   server [--porta 8791] [--apri]
                            Interfaccia grafica nel browser (la usa anche AEGIS.Desktop)
   aiuto                    Questo messaggio
@@ -368,15 +370,21 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
             "volatilita": m.vol, "vincenti": m.win_rate, "operazioni": m.n_trades, "esposizione": m.exposure,
             "profitFactor": m.profit_factor, "rendimento": m.total_return, "finale": fin,
             "ulcerIndex": m.ulcer_index, "martinRatio": m.martin_ratio, "omega": m.omega, "tailRatio": m.tail_ratio,
+            "drawdownMedio": m.avg_dd, "tempoUnderwater": m.time_underwater_pct,
             "var95": m.var_95, "cvar95": m.cvar_95, "recoveryFactor": m.recovery_factor,
             "skewness": m.skewness, "kurtosis": m.kurtosis,
             "payoffRatio": m.payoff_ratio, "expectancy": m.expectancy,
-            "maxConsecWins": m.max_consec_wins, "maxConsecLosses": m.max_consec_losses
+            "maxConsecWins": m.max_consec_wins, "maxConsecLosses": m.max_consec_losses,
+            "migliorMese": m.best_month, "peggiorMese": m.worst_month, "mesiPositivi": m.pct_pos_months
         })
     };
     let bs = metrics::vs_benchmark(&r.equity, &r.bench);
     let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis").to_string();
     let by_b: HashMap<i32, f64> = mb.yearly.iter().cloned().collect();
+    let avg_eq = if r.equity.is_empty() { st2.capital } else { r.equity.iter().sum::<f64>() / r.equity.len() as f64 }.max(1.0);
+    let tot_traded: f64 = r.trades.iter().map(|t| t.qty * t.price).sum();
+    let turnover_ann = (tot_traded * 0.5) / avg_eq / m.years.max(1e-3);
+    let friction_ann = (r.fees + r.taxes) / avg_eq / m.years.max(1e-3);
     let full = serde_json::json!({
         "id": format!("{}_{}", chrono::Local::now().format("%Y%m%d_%H%M%S"), stem), "creato": chrono::Local::now().timestamp(),
         "mercato": cfg.to_string_lossy(), "da": data::day_to_date(pn.days[t0]), "a": data::day_to_date(pn.days[t1 - 1]), "capitale": st2.capital,
@@ -384,8 +392,9 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
         "aegis": mj(&m, *r.equity.last().unwrap()), "indice": mj(&mb, *r.bench.last().unwrap_or(&f64::NAN)),
         "vsIndice": { "alpha": bs.alpha_ann, "beta": bs.beta, "correlazione": bs.corr, "trackingError": bs.tracking_error, "informationRatio": bs.info_ratio, "upCapture": bs.up_capture, "downCapture": bs.down_capture },
         "indiceNettoCagr": after_tax_cagr(&r.bench, &pn.days[t0..t0 + r.bench.len()], &st2, r.bench_basis.last().copied()),
-        "commissioni": r.fees, "tasse": r.taxes, "ribilanciamenti": r.rebalances, "modifiche": changed, "ensemble": use_ens,
+        "commissioni": r.fees, "tasse": r.taxes, "ribilanciamenti": r.rebalances, "turnoverAnnuo": turnover_ann, "attritoAnnuo": friction_ann, "modifiche": changed, "ensemble": use_ens,
         "annuali": m.yearly.iter().map(|(y, v)| serde_json::json!({ "anno": y, "aegis": v, "indice": by_b.get(y) })).collect::<Vec<_>>(),
+        "mensili": m.monthly.iter().map(|(y, mo, v)| serde_json::json!({ "anno": y, "mese": mo, "aegis": v })).collect::<Vec<_>>(),
         "curva": (0..r.equity.len()).step_by(if r.equity.len() > 2500 { 2 } else { 1 })
             .map(|i| serde_json::json!({ "data": data::day_to_date(pn.days[t0 + i]), "aegis": r.equity[i], "benchmark": r.bench.get(i) })).collect::<Vec<_>>(),
         "operazioni": r.trades.iter().rev().take(2000).map(|t| serde_json::json!({
@@ -545,6 +554,9 @@ fn cmd_calibra(pn: &panel::Panel, st: &mut Settings, a: &Args, cfg: &Path) -> Re
     if a.flags.iter().any(|f| f == "perdite-fiscali") || a.opt.contains_key("perdite-fiscali") {
         obj.harvest_search = true;
     }
+    if a.flags.iter().any(|f| f == "esplora-nuove") || a.opt.contains_key("esplora-nuove") {
+        obj.extra_search = true;
+    }
     if a.opt.contains_key("crash-calo") || a.opt.contains_key("crash-esposizione") {
         let d = Params::default();
         obj.crash = Some((a.f64("crash-calo").unwrap_or(d.crash_drop).abs(), a.f64("crash-esposizione").unwrap_or(d.crash_expo).clamp(0.0, 1.0)));
@@ -635,6 +647,47 @@ Membro ensemble {}:
     println!("\n{}", rep);
     println!("Parametri salvati in {} | report in {} | tempo {:.0}s", cfg.display(), report, tm.elapsed().as_secs_f64());
     Ok(())
+}
+
+fn cmd_status_overview() {
+    println!("\n=== AEGIS — Quadro sinottico multi-mercato (modalita': {}) ===\n", gui_api::mode().to_uppercase());
+    println!(
+        "{:<10} {:<10} {:<20} {:>6} {:>7} {:>7} {:>5}  {}",
+        "Mercato", "Dati al", "Regime", "SMA200", "Stage2", "FKnife", "Div", "Top Leader (Stage2/VCP)"
+    );
+    println!("{}", "-".repeat(102));
+    for (label, file) in [("Europa", "aegis_europa.toml"), ("USA", "aegis.toml"), ("Crypto", "aegis_crypto.toml")] {
+        let p = Path::new(file);
+        if !p.exists() {
+            continue;
+        }
+        let Ok(st) = Settings::load(p) else { continue };
+        let Ok(pn) = prepare(&st, true) else {
+            println!("{:<10} errore caricamento dati (usa `aegis aggiorna --config {file}`)", label);
+            continue;
+        };
+        let t = pn.n_days().saturating_sub(1);
+        let mi = analysis::market_internals(&pn, &st, t);
+        let (leaders, _) = analysis::universe_screener(&pn, &st, t);
+        let top: String = leaders
+            .iter()
+            .take(3)
+            .map(|r| format!("{}{}", r.symbol, if r.vcp_ready { "*" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "{:<10} {:<10} {:<20} {:>5.0}% {:>6.0}% {:>6.0}% {:>5}  {}",
+            label,
+            data::day_to_date(pn.days[t]),
+            pn.regime[t].name(),
+            mi.pct_above_sma200 * 100.0,
+            mi.pct_stage2 * 100.0,
+            mi.pct_falling_knife * 100.0,
+            if mi.breadth_divergence { "SI!" } else { "no" },
+            if top.is_empty() { "nessuno" } else { &top }
+        );
+    }
+    println!("\n(* = setup VCP di Mark Minervini pronto; usa `aegis analizza <TITOLO>` per dettagli e Position Sizing 1%)");
 }
 
 fn cmd_verifica(st: &Settings) -> bool {
@@ -772,6 +825,7 @@ fn real_main() -> Result<(), String> {
                 return Err("verifiche fallite".into());
             }
         }
+        "stato" => cmd_status_overview(),
         other => return Err(format!("comando sconosciuto '{other}'. Usa `aegis aiuto`.")),
     }
     Ok(())
@@ -920,6 +974,7 @@ fn interactive() {
         println!("       8   Aggiorna i dati di mercato");
         println!("       9   Avvia un nuovo paper trading");
         println!("      10   Calibra i parametri (lungo, puo' richiedere ore)");
+        println!("      11   Quadro sinottico multi-mercato (Europa, USA, Crypto)");
         println!();
         if mkts.len() > 1 {
             println!("       M   Cambia mercato ({})", mkts.iter().map(|x| x.0.as_str()).collect::<Vec<_>>().join(" / "));
@@ -985,6 +1040,7 @@ fn interactive() {
                 }
                 vec!["calibra".into()]
             }
+            "11" => vec!["stato".into()],
             "i" => {
                 let app = Path::new("app").join("AEGIS.Desktop.exe");
                 let r = if app.exists() {

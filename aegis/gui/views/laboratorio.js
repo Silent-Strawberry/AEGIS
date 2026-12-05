@@ -67,6 +67,7 @@ export async function mount(root, { signal } = {}) {
           ['Sharpe', x => num(x.sharpe, 2)], ['Sortino', x => num(x.sortino, 2)], ['Calmar', x => (typeof x.calmar === 'number' ? num(x.calmar, 2) : '—')],
           ['Volatilità annua', x => pct(x.volatilita, 1)],
           ['Ulcer Index (dolore drawdown)', x => (typeof x.ulcerIndex === 'number' ? pct(x.ulcerIndex, 2) : '—')],
+          ['Drawdown medio / Tempo underwater', x => (typeof x.drawdownMedio === 'number' ? `${pct(x.drawdownMedio, 1)} / ${pct(x.tempoUnderwater, 0)}` : '—')],
           ['Martin Ratio (CAGR / Ulcer)', x => (typeof x.martinRatio === 'number' ? num(x.martinRatio, 2) : '—')],
           ['Omega Ratio (soglia 0%)', x => (typeof x.omega === 'number' ? num(x.omega, 2) : '—')],
           ['Tail Ratio (P95 / |P05|)', x => (typeof x.tailRatio === 'number' ? num(x.tailRatio, 2) : '—')],
@@ -76,6 +77,7 @@ export async function mount(root, { signal } = {}) {
           ['Profit Factor / Payoff Ratio', x => (x.operazioni && typeof x.profitFactor === 'number' ? `${num(x.profitFactor, 2)} / ${typeof x.payoffRatio === 'number' ? num(x.payoffRatio, 2) : '—'}` : '—')],
           ['Expectancy media per trade', x => (x.operazioni && typeof x.expectancy === 'number' ? pctSigned(x.expectancy, 2) : '—')],
           ['Serie max vincenti / perdenti', x => (x.operazioni && typeof x.maxConsecWins === 'number' ? `${x.maxConsecWins} / ${x.maxConsecLosses}` : '—')],
+          ['Mesi positivi (miglior / peggior)', x => (typeof x.mesiPositivi === 'number' ? `${pct(x.mesiPositivi, 0)} (${pctSigned(x.migliorMese, 1)} / ${pctSigned(x.peggiorMese, 1)})` : '—')],
           ['Esposizione media', x => (x.esposizione ? pct(x.esposizione, 0) : '—')], ['Capitale finale', x => money(x.finale, cur)],
         ];
         const vs = r.vsIndice;
@@ -109,9 +111,72 @@ export async function mount(root, { signal } = {}) {
           tradesBox.append(actions);
         };
         paintTrades();
+        const monthlyBox = (() => {
+          const list = r.mensili ?? [];
+          if (!list.length) return [];
+          const months = ['Gen', 'Feb', 'Mar', 'Apr', 'Mag', 'Giu', 'Lug', 'Ago', 'Set', 'Ott', 'Nov', 'Dic'];
+          const byYear = new Map();
+          for (const it of list) {
+            if (!byYear.has(it.anno)) byYear.set(it.anno, new Array(12).fill(null));
+            if (it.mese >= 1 && it.mese <= 12) byYear.get(it.anno)[it.mese - 1] = it.aegis;
+          }
+          const annMap = new Map((r.annuali ?? []).map(x => [x.anno, x.aegis]));
+          const years = [...byYear.keys()].sort((a, b) => b - a);
+          const cellStyle = v => {
+            if (typeof v !== 'number') return '';
+            const a = Math.min(0.42, Math.abs(v) * 2.8 + 0.06);
+            return `background:${v >= 0 ? `rgba(46,204,113,${a.toFixed(2)})` : `rgba(231,76,60,${a.toFixed(2)})`};border-radius:4px;padding:2px 5px;display:inline-block;min-width:44px;text-align:right;`;
+          };
+          const cols = [
+            { label: 'Anno', value: y => String(y) },
+            ...months.map((lab, idx) => ({
+              label: lab,
+              num: true,
+              value: y => {
+                const v = byYear.get(y)[idx];
+                return typeof v === 'number'
+                  ? h('span', { attrs: { style: cellStyle(v) }, text: pctSigned(v, 1) })
+                  : h('span', { class: 'muted', text: '—' });
+              },
+            })),
+            {
+              label: 'Totale',
+              num: true,
+              value: y => {
+                const v = annMap.get(y);
+                return typeof v === 'number' ? h('strong', { class: tone(v), text: pctSigned(v, 1) }) : '—';
+              },
+            },
+          ];
+          return [h('h4', { class: 'sub-title', text: 'Heatmap mensile dei rendimenti (AEGIS)' }), table(cols, years)];
+        })();
+        const exportTearsheet = () => {
+          const lines = [
+            `# Tearsheet Backtest AEGIS — ${r.mercato}`,
+            `- Periodo: ${r.da} -> ${r.a} | Capitale: ${money(r.capitale, cur, 0)} | Benchmark: ${r.benchmark}`,
+            `- ${changesText(r)}`,
+            '',
+            '| Metrica | AEGIS | Indice |',
+            '|---|---:|---:|',
+            ...rows.map(x => `| ${x[0]} | ${x[1](s)} | ${x[1](b)} |`),
+          ];
+          if (vs && typeof vs.beta === 'number') {
+            lines.push('', '## Confronto relativo all\'indice',
+              `- Alpha annuo: ${pctSigned(vs.alpha, 1)} | Beta: ${num(vs.beta, 2)} | Correlazione: ${num(vs.correlazione, 2)}`,
+              `- Information Ratio: ${num(vs.informationRatio, 2)} | Up Capture: ${pct(vs.upCapture, 0)} | Down Capture: ${pct(vs.downCapture, 0)}`);
+          }
+          lines.push('', `Commissioni: ${money(r.commissioni, cur)} | Tasse: ${money(r.tasse, cur)} | Ribilanciamenti: ${num(r.ribilanciamenti, 0)}`);
+          const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = `tearsheet-${r.id ?? 'aegis'}.md`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+        };
         resultBody.replaceChildren(
           h('div', { class: 'hint', text: `${r.mercato} · dal ${date(r.da)} al ${date(r.a)} · capitale ${money(r.capitale, cur, 0)} · eseguito il ${dateTime(r.creato * 1000)}` }),
           h('div', { class: 'hint', text: changesText(r) }),
+          h('div', { class: 'form-actions' }, btn('Esporta Tearsheet (.md)', exportTearsheet, 'btn-ghost')),
           h('div', { class: 'grid-kpi' }, kpi('Rendimento annuo (CAGR)', pctSigned(s.cagr, 1), `indice ${pctSigned(b.cagr, 1)} lordo, ${pctSigned(r.indiceNettoCagr, 1)} netto`, tone(s.cagr - (r.indiceNettoCagr ?? b.cagr))),
             kpi('Massimo drawdown', pct(s.maxDrawdown, 1), `indice ${pct(b.maxDrawdown, 1)}`, 'loss'), kpi('Sharpe', num(s.sharpe, 2), `indice ${num(b.sharpe, 2)}`),
             kpi('Operazioni vincenti', pct(s.vincenti, 0), `${num(s.operazioni, 0)} operazioni chiuse`), kpi('Capitale finale', money(s.finale, cur, 0), `indice ${money(b.finale, cur, 0)}`)),
@@ -119,7 +184,8 @@ export async function mount(root, { signal } = {}) {
           h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), `${r.benchmark} compra e tieni (lordo)`)),
           table([{ label: '', value: x => x[0] }, { label: 'AEGIS', num: true, value: x => x[1](s) }, { label: `Indice ${r.benchmark}`, num: true, value: x => x[1](b) }], rows),
           ...vsBox,
-          h('p', null, `Commissioni ${money(r.commissioni, cur)} · tasse pagate ${money(r.tasse, cur)} · ribilanciamenti ${num(r.ribilanciamenti, 0)}`, h('span', { class: 'hint', text: ' Stima, da verificare con un commercialista.' })),
+          h('p', null, `Commissioni ${money(r.commissioni, cur)} · tasse pagate ${money(r.tasse, cur)} · ribilanciamenti ${num(r.ribilanciamenti, 0)}${typeof r.turnoverAnnuo === 'number' ? ` · turnover ${num(r.turnoverAnnuo, 1)}×/anno · attrito costi+tasse ${pct(r.attritoAnnuo, 1)}/anno` : ''}`, h('span', { class: 'hint', text: ' Stima, da verificare con un commercialista.' })),
+          ...monthlyBox,
           h('h4', { class: 'sub-title', text: 'Rendimenti per anno' }),
           table([{ label: 'Anno', value: y => String(y.anno) }, { label: 'AEGIS', num: true, value: y => h('span', { class: tone(y.aegis), text: pctSigned(y.aegis, 1) }) },
             { label: 'Indice', num: true, value: y => (typeof y.indice === 'number' ? h('span', { class: tone(y.indice), text: pctSigned(y.indice, 1) }) : '—') },
@@ -220,6 +286,8 @@ const TEST_GROUPS = [
     ['p.', 'core_weight', 'Quota fissa nell\'indice', 'pct', 'Parte del conto sempre nell\'indice (core-satellite).'],
     ['p.', 'min_trade_frac', 'Variazione minima per operare', 'pct', 'Sotto questa quota del conto non ribilancia (meno commissioni).'],
     ['p.', 'hrp_blend', 'Quota pesatura HRP (Risk Parity gerarchico)', 'pct', '0% = pesi classici AEGIS, 100% = HRP su matrice di covarianza a 120 sedute (stile PyPortfolioOpt).'],
+    ['p.', 'min_dollar_vol', 'Liquidità minima giornaliera (Close × Volume)', 'num', 'Media 20 sedute minima per nuove entrate (stile Freqtrade/LEAN, 0 = spento).'],
+    ['p.', 'max_ext_sma200', 'Estensione massima sopra SMA200 (anti-euforia)', 'pct', 'Evita nuove entrate su titoli già saliti oltre +X% sopra la SMA200 (stile Buffett/Marks, 0 = spento).'],
   ]],
   ['Protezioni', 'Come il bot si difende da cali e crolli.', [
     ['p.', 'use_regime', 'Riduci l\'esposizione con il regime di mercato', 'bool', ''],
@@ -232,6 +300,7 @@ const TEST_GROUPS = [
     ['p.', 'atr_stop_mult', 'Trailing stop (multipli di ATR)', 'num', 'Vende se il prezzo scende di k volte la volatilità dal massimo (0 = spento).'],
     ['p.', 'cat_stop', 'Stop anti-catastrofe', 'pct', 'Vende se il titolo perde questa quota sotto il prezzo medio (0 = spento).'],
     ['p.', 'stop_cooldown_days', 'Cooldown post-stop (sedute)', 'int', 'Blocca il riacquisto di un titolo uscito per stop per N sedute (stile Freqtrade, 0 = solo il giorno dello stop).'],
+    ['p.', 'stoploss_guard_n', 'StoplossGuard globale (stop in 20 sedute)', 'int', 'Se scattano almeno N stop in 20 sedute, dimezza l\'esposizione per 10 sedute (stile Freqtrade, 0 = spento).'],
     ['p.', 'dd_brake', 'Freno sul calo del conto', 'pct', 'Oltre questo calo dal massimo l\'esposizione si dimezza (0 = spento).'],
     ['p.', 'safe_haven', 'Usa i beni rifugio', 'bool', 'Parcheggia la liquidità nei rifugi con trend positivo.'],
     ['p.', 'safe_haven_max', 'Quota massima nei rifugi', 'pct', ''],

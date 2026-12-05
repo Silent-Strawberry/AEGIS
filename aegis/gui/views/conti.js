@@ -68,6 +68,38 @@ export async function mount(root, { signal } = {}) {
           ? (d.soldiVeri ? `Conto ${b.nome} ATTIVO con soldi veri${real ? '' : ' (nessun ordine finché sei in SIMULAZIONE)'}.` : `Conto di prova ${b.nome} attivo: nessun soldo vero.`)
           : `Conto di ${m.nome} non attivo: il bot non prepara ordini per questo mercato.` })));
 
+      if (d.notaCalendario) {
+        out.push(h('div', { class: `hint ${d.giornoFestivo ? 'warn' : ''}`, text: `Calendario: ${d.notaCalendario}.` }));
+      }
+
+      // ---- pre-flight self-test ----
+      const pfBox = h('div');
+      const pf = card('Diagnostica pre-trading (Self-Test)', {
+        actions: [
+          btn('Esegui controllo pre-trading', async () => {
+            try {
+              const r = await get(`/api/reale/salute?m=${encodeURIComponent(file)}`, { signal });
+              const cls = s => (s === 'ok' ? 'gain' : s === 'warn' ? 'warn' : 'loss');
+              pfBox.replaceChildren(table([
+                { label: 'Controllo', value: x => x.nome },
+                { label: 'Esito', value: x => h('span', { class: cls(x.stato), text: x.stato.toUpperCase() }) },
+                { label: 'Dettaglio', value: x => x.dettaglio },
+              ], r.controlli ?? []));
+              toast(r.ok ? `Controllo superato (${r.avvisi} avvisi).` : `Trovati ${r.errori} problemi bloccanti.`, r.ok ? 'success' : 'error');
+            } catch { /* errore mostrato */ }
+          }, 'btn-ghost'),
+          btn('Test notifiche', async () => {
+            try {
+              const r = await post('/api/notifiche/test', { m: file });
+              toast(r.messaggio, 'success');
+            } catch { /* errore mostrato */ }
+          }, 'btn-ghost'),
+        ],
+      });
+      pfBox.append(h('div', { class: 'hint', text: 'Verifica in 1 clic: modalità, calendario seduta, freschezza dati (Stale Guard), chiavi/Gateway, limiti di rischio e notifiche.' }));
+      pf.body.append(pfBox);
+      out.push(pf.el);
+
       // ---- collegamento ----
       const conn = card(`Collegamento · ${m.nome}`, { cls: 'broker-card' });
       const brokerSel = select(d.brokers.map(x => ({ value: x.id, label: `${x.nome}${x.haChiavi ? ' ✓' : ''}` })), b.id);
@@ -115,6 +147,8 @@ export async function mount(root, { signal } = {}) {
       const maxDay = textInput({ value: d.maxOrdiniGiorno ? String(d.maxOrdiniGiorno) : '', placeholder: 'nessun limite', inputmode: 'numeric' });
       const collar = textInput({ value: d.limitCollarBps ? String(d.limitCollarBps) : '', placeholder: '0 = mercato (es. 35 = ±0,35%)', inputmode: 'decimal' });
       const dupWin = textInput({ value: d.duplicateWindowSec !== undefined ? String(d.duplicateWindowSec) : '300', placeholder: '300s (0 = spento)', inputmode: 'numeric' });
+      const fatFinger = textInput({ value: d.maxPriceDevPct !== undefined ? String(Math.round(d.maxPriceDevPct * 1000) / 10) : '8', placeholder: '8% (0 = spento)', inputmode: 'decimal' });
+      const staleDays = textInput({ value: d.maxDataAgeDays !== undefined ? String(d.maxDataAgeDays) : '5', placeholder: '5 giorni (0 = spento)', inputmode: 'numeric' });
       const n = el => { const t = el.value.trim(); return t ? Number(t.replace(/\./g, '').replace(',', '.')) : 0; };
       lim.body.append(
         h('div', { class: 'form-grid' },
@@ -122,10 +156,12 @@ export async function mount(root, { signal } = {}) {
           field(`Importo massimo per ordine (${cur})`, maxOrd, 'Gli ordini più grandi vengono rifiutati invece di partire.'),
           field('Ordini massimi al giorno', maxDay, 'Oltre questo numero gli ordini del giorno vengono rifiutati.'),
           field('Collar ordine Limit (punti base)', collar, '0 = ordine a mercato. Es. 35 = ordine Limit ±0,35% dal prezzo di riferimento (protegge dallo slippage).'),
-          field('Anti-duplicato ordini (secondi)', dupWin, 'Blocca l\'invio duplicato dello stesso ordine entro N secondi (default 300s).')),
+          field('Anti-duplicato ordini (secondi)', dupWin, 'Blocca l\'invio duplicato dello stesso ordine entro N secondi (default 300s).'),
+          field('Guardia Fat-Finger (deviazione max %)', fatFinger, 'Blocca una proposta se il prezzo broker diverge oltre ±X% dal riferimento (default 8%, 0 = spento).'),
+          field('Stale Data Guard (età max dati, giorni)', staleDays, 'Blocca nuove proposte se l\'ultimo dato storico è più vecchio di N giorni (default 5g, 0 = spento).')),
         h('div', { class: 'form-actions' }, btn('Salva i limiti', async () => {
-          const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay), limitCollarBps: n(collar), duplicateWindowSec: n(dupWin) };
-          if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
+          const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay), limitCollarBps: n(collar), duplicateWindowSec: n(dupWin), maxPriceDevPct: n(fatFinger) / 100, maxDataAgeDays: n(staleDays) };
+          if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec, v.maxPriceDevPct, v.maxDataAgeDays].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
           try { await post('/api/impostazioni', { m: file, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
         }, 'btn-primary')));
       out.push(lim.el);
@@ -205,6 +241,10 @@ export async function mount(root, { signal } = {}) {
         try { const r = await post('/api/reale/proponi', { m: file }, { timeoutMs: 90000 }); toast(r.proposte ? `${r.proposte} ordini proposti.` : 'Il conto è già allineato al bot.', 'info'); load(); } catch { /* errore mostrato */ }
       }, 'btn-ghost')] });
       if (!d.simulazione) prop.body.append(h('div', { class: 'empty', text: 'Avvia prima la simulazione che impara per questo mercato: il conto reale ne copia il portafoglio.' }));
+      if (d.proposte.length && d.riepilogoProposte) {
+        const rp = d.riepilogoProposte;
+        prop.body.append(h('div', { class: 'hint', text: `Riepilogo proposte: vendite ${money(rp.vendite, cur)} · acquisti ${money(rp.acquisti, cur)} · commissioni stimate ${money(rp.commissioniStimate, cur)}.` }));
+      }
       const checks = new Map();
       prop.body.append(table([
         { label: '', value: o => { const c = h('input', { attrs: { type: 'checkbox', 'aria-label': `Seleziona ${o.titolo}` } }); c.checked = o.lato === 'COMPRA' || o.lato === 'VENDI'; c.disabled = !(o.lato === 'COMPRA' || o.lato === 'VENDI'); checks.set(o.id, c); return c; } },

@@ -4,7 +4,7 @@ import { get, withMarket, marketName } from '../api.js';
 import { h, card, loadInto, table, field, textInput, btn } from '../ui.js';
 import { pct, pctSigned, num, qty, tone } from '../format.js';
 import { money } from '../console.js';
-import { desc, estimatesView } from '../widgets.js';
+import { desc, estimatesView, downloadCsv } from '../widgets.js';
 
 export const title = 'Segnali e stime';
 
@@ -37,10 +37,76 @@ export async function mount(root, { signal } = {}) {
   symIn.addEventListener('keydown', e => { if (e.key === 'Enter') goEst(); });
   estCard.body.append(h('div', { class: 'inline-form' }, field('Titoli (separati da virgola)', symIn), list, btn('Calcola le stime', goEst, 'btn-primary')), estBox);
 
+  // ---- screener leader & trappole ----
+  const scrCard = card('Screener Maestri: Leader Stage 2 / VCP e Trappole');
+  const scrBox = h('div');
+  const goScr = () => loadInto(scrBox, () => get(withMarket('/api/screener'), { signal, timeoutMs: 120000 }), d => {
+    const cur = d.valuta ?? 'EUR';
+    const leadT = table([
+      { label: 'Titolo', value: x => x.titolo },
+      { label: 'Prezzo', num: true, value: x => money(x.prezzo, cur) },
+      { label: 'Minervini', num: true, value: x => h('span', { class: 'gain', text: `${x.minervini}/5` }) },
+      { label: 'Buffett', num: true, value: x => `${x.buffett}/3` },
+      { label: 'VCP', num: true, value: x => (x.vcpReady ? h('span', { class: 'gain', text: `${num(x.vcpRatio, 2)} ✓` }) : num(x.vcpRatio, 2)) },
+      { label: 'Mom 6m', num: true, value: x => h('span', { class: tone(x.mom6), text: pctSigned(x.mom6, 1) }) },
+      { label: 'P(rel)', num: true, value: x => pct(x.pRel, 0) },
+    ], d.leader ?? [], { emptyText: 'Nessun titolo Stage 2 pulito (≥4/5 senza trappole) oggi.' });
+    const trapT = table([
+      { label: 'Titolo', value: x => x.titolo },
+      { label: 'DD 52s', num: true, value: x => h('span', { class: 'loss', text: pct(x.dd52, 1) }) },
+      { label: 'Avvisi', num: true, value: x => String(x.nTrappole) },
+      { label: 'Trappola principale', value: x => x.primaTrappola },
+    ], d.trappole ?? [], { emptyText: 'Nessuna trappola rilevata.' });
+    return h('div', null,
+      h('div', { class: 'two-col' },
+        h('div', null, h('h4', { class: 'sub-title', text: 'Top Leader (Stage 2, senza trappole)' }), leadT),
+        h('div', null, h('h4', { class: 'sub-title', text: 'Titoli con Trappole / Red Flags' }), trapT)),
+      (d.leader?.length ? h('div', { class: 'form-actions' }, btn('Esporta Leader CSV', () => downloadCsv('aegis-screener-leader.csv',
+        ['Titolo', 'Prezzo', 'Minervini', 'Buffett', 'VCP', 'VCP_Pronto', 'Mom6m', 'P_rel'],
+        (d.leader ?? []).map(x => [x.titolo, num(x.prezzo, 2), `${x.minervini}/5`, `${x.buffett}/3`, num(x.vcpRatio, 2), x.vcpReady ? 'SI' : 'NO', pctSigned(x.mom6, 1), pct(x.pRel, 0)])), 'btn-ghost')) : null));
+  }, { signal });
+  scrCard.body.append(scrBox);
+
+  // ---- copia strategie migliori trader (portafogli modello) ----
+  const guruCard = card('Copia Strategie dei Migliori Trader (Portafogli Modello)');
+  const guruBox = h('div');
+  const goGuru = () => loadInto(guruBox, () => get(withMarket('/api/maestri'), { signal, timeoutMs: 120000 }), d => {
+    const cur = d.valuta ?? 'EUR';
+    const list = d.strategie ?? [];
+    if (!list.length) return h('div', { class: 'empty', text: 'Nessuna strategia disponibile.' });
+    let selId = list[0].id;
+    const detail = h('div');
+    const chips = h('div', { class: 'chip-row' });
+    const paint = () => {
+      const g = list.find(x => x.id === selId) ?? list[0];
+      chips.replaceChildren(...list.map(x => h('button', {
+        class: `chip ${x.id === g.id ? 'gain' : ''}`,
+        attrs: { type: 'button' },
+        text: `${x.guru} (${x.titoli.length})`,
+        on: { click: () => { selId = x.id; paint(); } },
+      })));
+      const cap = Number((capInput.value || '').replace(/\./g, '').replace(',', '.')) || 10000;
+      detail.replaceChildren(
+        h('p', { class: 'muted', text: `${g.stile} — ${g.regole} · Liquidità: ${pct(g.liquidita, 0)} (simulazione/studio, dati al ${d.data}).` }),
+        table([
+          { label: 'Titolo', value: x => x.titolo },
+          { label: 'Peso', num: true, value: x => pct(x.peso, 1) },
+          { label: `Importo su ${money(cap, cur, 0)}`, num: true, value: x => money(x.peso * cap, cur, 0) },
+          { label: 'Prezzo', num: true, value: x => money(x.prezzo, cur) },
+          { label: 'Stop 2×ATR', num: true, value: x => (x.stop2Atr ? money(x.stop2Atr, cur) : '—') },
+          { label: 'Criterio', value: x => x.nota },
+        ], g.titoli, { emptyText: 'Nessun titolo soddisfa le regole oggi: 100% Liquidità / Difesa.' }),
+      );
+    };
+    paint();
+    return h('div', null, chips, detail);
+  }, { signal });
+  guruCard.body.append(guruBox);
+
   root.append(desc(`Segnali e stime · ${marketName()}`, [
     "Segnali: il portafoglio che il modello terrebbe oggi, riscalato sul tuo capitale, e gli ordini che il backtest eseguirebbe alla prossima apertura. Per ogni titolo vedi la probabilità di rialzo stimata, quante conferme indipendenti ha e gli stop di protezione.",
     'Stime: per ogni titolo trend, momentum a 1, 3, 6 e 12 mesi, RSI, volatilità, distanza dai massimi e la fascia in cui il prezzo è finito di solito dopo 1 settimana e dopo 1 mese. Sono statistiche sul passato, non previsioni.',
-  ]), h('div', { class: 'inline-form' }, field('Il tuo capitale', capInput), btn('Calcola', go, 'btn-primary')), box, estCard.el);
+  ]), h('div', { class: 'inline-form' }, field('Il tuo capitale', capInput), btn('Calcola', go, 'btn-primary')), box, guruCard.el, scrCard.el, estCard.el);
 
   function render(d) {
     const cur = d.mercato?.valuta ?? 'EUR';
@@ -89,11 +155,64 @@ export async function mount(root, { signal } = {}) {
       { label: 'Tetto', num: true, value: g => (g.tetto ? pct(g.tetto, 0) : '—') },
     ], d.gruppi) : h('div', { class: 'empty', text: 'Nessun gruppo con più di un titolo.' }));
 
-    out.push(orders.el, pos.el, h('div', { class: 'two-col' }, prot.el, groups.el),
+    const mi = d.saluteMercato;
+    const ph = d.rischioPortafoglio;
+    const healthCards = [];
+    if (mi && mi.attivi > 0) {
+      const mc = card('Salute interna del mercato (Breadth & Stage 2)');
+      if (mi.divergenza) {
+        mc.body.append(h('div', { class: 'banner banner-warn' }, h('span', { text: mi.diagnosi })));
+      } else {
+        mc.body.append(h('p', { class: 'muted', text: mi.diagnosi }));
+      }
+      mc.body.append(table([
+        { label: 'Indicatore interno', value: x => x[0] },
+        { label: 'Valore', num: true, value: x => x[1] },
+      ], [
+        ['Titoli sopra SMA200 (trend lungo)', pct(mi.sopraSma200, 0)],
+        ['Leader in Minervini Stage 2 (≥4/5)', pct(mi.stage2, 0)],
+        ['Entro -5% dai massimi 52 settimane', pct(mi.vicinoMax52s, 0)],
+        ['In forte calo (> -30% dai massimi)', pct(mi.drawdownForte, 0)],
+        ['In trappola Falling Knife', pct(mi.fallingKnife, 0)],
+      ]));
+      healthCards.push(mc.el);
+    }
+    if (ph) {
+      const pc = card(`Rischio & diversificazione portafoglio (${ph.giudizio})`);
+      pc.body.append(table([
+        { label: 'Metrica di rischio (120 sedute)', value: x => x[0] },
+        { label: 'Valore', num: true, value: x => x[1] },
+      ], [
+        ['Posizioni / Titoli effettivi (HHI)', `${ph.posizioni} / ${num(ph.titoliEffettivi, 1)}`],
+        ['Correlazione media tra titoli', ph.posizioni > 1 ? num(ph.correlazioneMedia, 2) : '—'],
+        ['Beta stimato vs indice', typeof ph.beta === 'number' ? num(ph.beta, 2) : '—'],
+        ['Volatilità annua stimata portafoglio', pct(ph.volatilitaStimata, 1)],
+        ['VaR 95% stimato (1 giorno)', pct(ph.var95Giorno, 2)],
+        ['Open Risk (se scattassero tutti gli stop)', ph.posizioniConStop > 0 ? `${money(-ph.rischioStopAperti, cur)} (${pct(-ph.rischioStopPct, 1)} su ${ph.posizioniConStop} pos.)` : 'nessuno stop attivo'],
+      ]), h('div', { class: 'hint', text: 'Dalio: correlazione media < 0,35 = ottima diversificazione; ≥ 0,55 = rischio concentrazione.' }));
+      if (Array.isArray(ph.scenariStress) && ph.scenariStress.length) {
+        pc.body.append(h('h4', { class: 'sub-title', text: 'Stress test istantaneo (simulazione shock indice)' }),
+          table([
+            { label: 'Scenario', value: x => x.scenario },
+            { label: 'Impatto %', num: true, value: x => h('span', { class: tone(x.impattoPct), text: pctSigned(x.impattoPct, 1) }) },
+            { label: `Impatto (${cur})`, num: true, value: x => h('span', { class: tone(x.impattoImporto), text: money(x.impattoImporto, cur, 0) }) },
+          ], ph.scenariStress));
+      }
+      healthCards.push(pc.el);
+    }
+
+    const dq = d.auditDati;
+    const dqBanner = dq && ((dq.fermi?.length ?? 0) > 0 || (dq.saltiAnomali?.length ?? 0) > 0)
+      ? [h('div', { class: 'banner banner-warn' }, h('span', { text: `Audit dati (${dq.totaleTitoli} titoli): ${dq.fermi?.length ? `fermi >10g: ${dq.fermi.join(', ')}` : ''}${dq.fermi?.length && dq.saltiAnomali?.length ? ' · ' : ''}${dq.saltiAnomali?.length ? `salti anomali ultimo anno: ${dq.saltiAnomali.join(', ')}` : ''}.` }))]
+      : [];
+
+    out.push(...dqBanner, orders.el, pos.el, ...(healthCards.length ? [h('div', { class: 'two-col' }, ...healthCards)] : []), h('div', { class: 'two-col' }, prot.el, groups.el),
       h('div', { class: 'hint', text: 'Gli ordini sono quelli che il backtest eseguirebbe alla prossima apertura. Per seguirli nel tempo usa il paper trading.' }));
     return out;
   }
 
   await go();
+  goGuru();
+  goScr();
   goEst();
 }

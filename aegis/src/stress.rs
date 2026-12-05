@@ -134,6 +134,9 @@ pub fn all_features_on(base: &Params) -> Params {
     p.rel_core = 0.6;
     p.hrp_blend = 0.5;
     p.stop_cooldown_days = 10;
+    p.stoploss_guard_n = 2;
+    p.min_dollar_vol = 1000.0;
+    p.max_ext_sma200 = 0.60;
     p
 }
 

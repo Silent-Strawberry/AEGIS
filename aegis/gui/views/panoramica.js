@@ -5,7 +5,7 @@ import { h, card, table, btn, openModal, confirmModal, toast } from '../ui.js';
 import { pct, pctSigned, num, date, dateTime, tone, qty } from '../format.js';
 import { icon } from '../icons.js';
 import { money } from '../console.js';
-import { desc, css, journal, botEntries, BOT_KINDS, periodChart, portfolioLive, simPortfolio } from '../widgets.js';
+import { desc, css, journal, botEntries, BOT_KINDS, periodChart, portfolioLive, simPortfolio, downloadCsv } from '../widgets.js';
 
 export const title = 'Panoramica';
 
@@ -56,8 +56,61 @@ export async function mount(root, { signal } = {}) {
   const posCard = card('Posizioni attuali (prezzi in diretta)');
   const empty = h('div');
   const realBox = h('div');
+  const globalBox = h('div', null, h('div', { class: 'hint', text: 'Premi «Carica quadro» per confrontare Europa, USA e Crypto in un colpo d\'occhio (regime, Stage 2, Falling Knife e Top Leader VCP).' }));
+  const globalCard = card('Quadro sinottico multi-mercato (Europa · USA · Crypto)', {
+    actions: [btn('Carica quadro', async () => {
+      try {
+        const g = await get('/api/stato-globale', { signal, timeoutMs: 90000 });
+        const rows = g.mercati ?? [];
+        globalBox.replaceChildren(table([
+          { label: 'Mercato', value: x => x.mercato },
+          { label: 'Dati al', value: x => date(x.data) },
+          { label: 'Regime', value: x => h('span', { class: /RISK-ON/.test(x.regime) ? 'gain' : /NEUTRALE/.test(x.regime) ? 'warn' : 'loss', text: x.regime }) },
+          { label: 'Sopra SMA200', num: true, value: x => pct(x.sma200, 0) },
+          { label: 'Stage 2', num: true, value: x => pct(x.stage2, 0) },
+          { label: 'Falling Knife', num: true, value: x => pct(x.fallingKnife, 0) },
+          { label: 'Divergenza', value: x => (x.divergenza ? h('span', { class: 'warn', text: 'SI!' }) : 'no') },
+          { label: 'Top Leader (* = VCP)', value: x => ((x.topLeader ?? []).length ? x.topLeader.join(', ') : '—') },
+        ], rows),
+        rows.length ? h('div', { class: 'form-actions' }, btn('Esporta CSV', () => downloadCsv('aegis-quadro-multimercato.csv',
+          ['Mercato', 'Data', 'Regime', 'SopraSMA200', 'Stage2', 'FallingKnife', 'Divergenza', 'TopLeader'],
+          rows.map(x => [x.mercato, x.data, x.regime, pct(x.sma200, 0), pct(x.stage2, 0), pct(x.fallingKnife, 0), x.divergenza ? 'SI' : 'NO', (x.topLeader ?? []).join(' ')])), 'btn-ghost')) : null);
+      } catch { /* errore mostrato */ }
+    }, 'btn-ghost')],
+  });
+  globalCard.body.append(globalBox);
+
+  // ---- cross-check tra mercati (Intermarket John Murphy) ----
+  const ccBox = h('div', null, h('div', { class: 'hint', text: 'Premi «Esegui Cross-Check» per analizzare correlazioni a 60 sedute, rotazione di capitale 1M/3M e divergenze inter-mercato tra Europa, USA, Crypto e VIX.' }));
+  const ccCard = card('Cross-Check tra Mercati (Analisi Intermarket)', {
+    actions: [btn('Esegui Cross-Check', async () => {
+      try {
+        const c = await get('/api/crosscheck', { signal, timeoutMs: 90000 });
+        const sigs = (c.segnali ?? []).map(s => h('div', { class: `banner ${/DIVERGENZA|VIX/.test(s) ? 'banner-warn' : 'banner-info'}` }, h('span', { text: s })));
+        ccBox.replaceChildren(
+          h('div', { class: 'hint', text: `Mercato più forte a 3 mesi: ${c.leader3m ?? '—'}${typeof c.vix === 'number' ? ` · VIX attuale: ${num(c.vix, 1)}` : ''}` }),
+          ...sigs,
+          h('div', { class: 'two-col' },
+            table([
+              { label: 'Mercato', value: x => `${x.mercato} (${x.benchmark})` },
+              { label: 'Regime', value: x => x.regime },
+              { label: '1 mese', num: true, value: x => h('span', { class: tone(x.ret1m), text: pctSigned(x.ret1m, 1) }) },
+              { label: '3 mesi', num: true, value: x => h('span', { class: tone(x.ret3m), text: pctSigned(x.ret3m, 1) }) },
+              { label: 'vs SMA200', num: true, value: x => h('span', { class: tone(x.distSma200), text: pctSigned(x.distSma200, 1) }) },
+            ], c.mercati ?? []),
+            table([
+              { label: 'Coppia mercati', value: x => x.coppia },
+              { label: 'Correlazione 60g', num: true, value: x => h('span', { class: x.correlazione60g > 0.7 ? 'warn' : 'gain', text: num(x.correlazione60g, 2) }) },
+              { label: 'Sedute comuni', num: true, value: x => String(x.sedute) },
+            ], c.correlazioni ?? [], { emptyText: 'Dati insufficienti per la correlazione.' })),
+        );
+      } catch { /* errore mostrato */ }
+    }, 'btn-ghost')],
+  });
+  ccCard.body.append(ccBox);
+
   const diary = journal('Diario del mercato: tutte le azioni del bot', [], { kinds: BOT_KINDS.map(x => [x[0], x[1]]), filename: 'diario-bot-aegis.csv', emptyText: 'Nessuna azione registrata: avvia il bot.' });
-  root.append(control, realBox, h('div', { class: 'two-col' }, alertsCard.el, newsCard.el), empty, kpis, chartCard.el, posCard.el, diary.el);
+  root.append(control, realBox, globalCard.el, ccCard.el, h('div', { class: 'two-col' }, alertsCard.el, newsCard.el), empty, kpis, chartCard.el, posCard.el, diary.el);
 
   let rep = null; let bot = null; let liveData = null; let mkt = null; let realState = null;
 

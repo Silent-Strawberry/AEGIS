@@ -179,6 +179,45 @@ pub fn send_event(kind: EventKind, market: &str, msg: &str) {
     }
 }
 
+/// Stato sanitizzato delle notifiche per la GUI (non espone mai URL webhook o token Telegram).
+pub fn status_json() -> Value {
+    let cfg = load_config();
+    json!({
+        "abilitate": cfg.enabled,
+        "haWebhook": !cfg.webhook_url.trim().is_empty(),
+        "haTelegram": !cfg.telegram_token.trim().is_empty() && !cfg.telegram_chat_id.trim().is_empty(),
+        "intervalloMinSec": cfg.min_interval_sec,
+        "file": NOTIFY_FILE
+    })
+}
+
+/// Invia una notifica di prova sincrona (per il pulsante di test in GUI) e restituisce esito leggibile.
+pub fn send_test(market: &str) -> Result<String, String> {
+    let cfg = load_config();
+    if !cfg.enabled {
+        return Err(format!("Notifiche disattivate: crea/abilita `{NOTIFY_FILE}` con `\"enabled\": true`."));
+    }
+    let has_wh = !cfg.webhook_url.trim().is_empty();
+    let has_tg = !cfg.telegram_token.trim().is_empty() && !cfg.telegram_chat_id.trim().is_empty();
+    if !has_wh && !has_tg {
+        return Err(format!("Nessun canale configurato in `{NOTIFY_FILE}` (webhook_url o telegram_token/chat_id)."));
+    }
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+    let mut sent = Vec::new();
+    if has_wh {
+        let payload = format_webhook_payload(&cfg.webhook_url, EventKind::Study, market, "Notifica di prova da AEGIS: canale operativo.");
+        agent.post(cfg.webhook_url.trim()).send_json(payload).map_err(|e| format!("Webhook fallito: {e}"))?;
+        sent.push("Webhook");
+    }
+    if has_tg {
+        let url = format!("https://api.telegram.org/bot{}/sendMessage", cfg.telegram_token.trim());
+        let payload = format_telegram_payload(cfg.telegram_chat_id.trim(), EventKind::Study, market, "Notifica di prova da AEGIS: canale operativo.");
+        agent.post(&url).send_json(payload).map_err(|e| format!("Telegram fallito: {e}"))?;
+        sent.push("Telegram");
+    }
+    Ok(format!("Notifica di prova inviata via {}.", sent.join(" + ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

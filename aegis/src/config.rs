@@ -149,6 +149,15 @@ pub struct Params {
     /// Quota di blending con Hierarchical Risk Parity (HRP, stile PyPortfolioOpt / Riskfolio-Lib):
     /// 0.0 = pesi classici AEGIS (default v15), 1.0 = 100% HRP su covarianza a 120 sedute.
     pub hrp_blend: f64,
+    /// StoplossGuard globale (stile Freqtrade): se scattano >= N stop-loss nelle ultime 20 sedute,
+    /// l'esposizione massima viene dimezzata per 10 sedute (0 = spento, default v15).
+    pub stoploss_guard_n: usize,
+    /// Filtro liquidita' minimo dinamico (controvalore medio giornaliero Close*Volume su 20 sedute,
+    /// stile Freqtrade VolumePairList / LEAN): esclude titoli meno liquidi dalle nuove entrate (0 = spento).
+    pub min_dollar_vol: f64,
+    /// Filtro Anti-Estensione (stile Buffett / Howard Marks / Minervini): evita nuove entrate su titoli
+    /// gia' saliti oltre +X% sopra la propria SMA200 (es. 0.45 = +45%, 0 = spento, default v15).
+    pub max_ext_sma200: f64,
 }
 
 impl Default for Params {
@@ -217,6 +226,9 @@ impl Default for Params {
             min_trade_frac: 0.02,
             stop_cooldown_days: 0,
             hrp_blend: 0.0,
+            stoploss_guard_n: 0,
+            min_dollar_vol: 0.0,
+            max_ext_sma200: 0.0,
         }
     }
 }
@@ -266,6 +278,9 @@ impl Params {
         self.min_trade_frac = self.min_trade_frac.clamp(0.0, 0.5);
         self.stop_cooldown_days = self.stop_cooldown_days.min(126);
         self.hrp_blend = self.hrp_blend.clamp(0.0, 1.0);
+        self.stoploss_guard_n = self.stoploss_guard_n.min(20);
+        self.min_dollar_vol = self.min_dollar_vol.max(0.0);
+        self.max_ext_sma200 = self.max_ext_sma200.clamp(0.0, 5.0);
     }
 }
 
@@ -461,6 +476,36 @@ impl Settings {
         std::fs::write(path, format!("{header}{txt}")).map_err(|e| e.to_string())
     }
 
+    /// Verifica la coerenza logica della configurazione e restituisce eventuali avvisi/problemi.
+    pub fn validate(&self) -> Vec<String> {
+        let mut issues = Vec::new();
+        if !self.capital.is_finite() || self.capital < 100.0 {
+            issues.push(format!("Capitale iniziale troppo basso o non valido ({:.2})", self.capital));
+        }
+        if self.universe.benchmark.trim().is_empty() {
+            issues.push("Benchmark mancante in [universe]".into());
+        }
+        let active = self.universe.active_symbols();
+        if active.is_empty() {
+            issues.push("Nessun titolo attivo nell'universo (tutti esclusi o lista vuota)".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut dups = Vec::new();
+        for s in &self.universe.symbols {
+            let k = s.trim().to_uppercase();
+            if !seen.insert(k.clone()) {
+                dups.push(k);
+            }
+        }
+        if !dups.is_empty() {
+            issues.push(format!("Simboli duplicati in [universe.symbols]: {}", dups.join(", ")));
+        }
+        if self.tax.enabled && !(0.0..=0.50).contains(&self.tax.rate) {
+            issues.push(format!("Aliquota fiscale fuori range (0-50%): {:.1}%", self.tax.rate * 100.0));
+        }
+        issues
+    }
+
     /// Tutti i simboli da scaricare (esclude i simboli in `universe.blacklist`).
     pub fn all_symbols(&self) -> Vec<String> {
         let mut v = self.universe.active_symbols();
@@ -498,5 +543,15 @@ mod tests {
         u.symbols = vec!["AAPL".into(), "MSFT".into(), "NVDA".into()];
         u.blacklist = vec!["msft".into()];
         assert_eq!(u.active_symbols(), vec!["AAPL".to_string(), "NVDA".to_string()]);
+    }
+    #[test]
+    fn settings_validate_catches_duplicates_and_bad_tax() {
+        let mut s = Settings::default();
+        assert!(s.validate().is_empty());
+        s.universe.symbols.push("AAPL".into());
+        s.tax.rate = 0.80;
+        let issues = s.validate();
+        assert!(issues.iter().any(|x| x.contains("duplicati")));
+        assert!(issues.iter().any(|x| x.contains("Aliquota")));
     }
 }
