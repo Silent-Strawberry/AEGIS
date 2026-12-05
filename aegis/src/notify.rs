@@ -147,6 +147,30 @@ pub fn format_telegram_payload(chat_id: &str, kind: EventKind, market: &str, msg
     })
 }
 
+/// Consente solo URL HTTPS (oppure HTTP esclusivamente su localhost/127.0.0.1 con delimitatore di host).
+pub fn is_safe_webhook_url(url: &str) -> bool {
+    let u = url.trim().to_lowercase();
+    if u.starts_with("https://") {
+        return true;
+    }
+    for prefix in ["http://127.0.0.1", "http://localhost"] {
+        if let Some(rest) = u.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(':') || rest.starts_with('/') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Formatta un errore HTTP senza mai includere l'URL (evita leak di token Telegram o webhook Discord).
+fn safe_http_err(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, _) => format!("HTTP {code}"),
+        ureq::Error::Transport(t) => format!("errore di rete ({:?})", t.kind()),
+    }
+}
+
 /// Invia una notifica esterna se abilitata e non bloccata dal rate-limit.
 /// Il Kill-Switch bypassa sempre il rate-limit per garantire consegna immediata.
 pub fn send_event(kind: EventKind, market: &str, msg: &str) {
@@ -168,7 +192,7 @@ pub fn send_event(kind: EventKind, market: &str, msg: &str) {
         }
     }
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).build();
-    if !cfg.webhook_url.trim().is_empty() {
+    if !cfg.webhook_url.trim().is_empty() && is_safe_webhook_url(&cfg.webhook_url) {
         let payload = format_webhook_payload(&cfg.webhook_url, kind, market, msg);
         let _ = agent.post(cfg.webhook_url.trim()).send_json(payload);
     }
@@ -205,14 +229,17 @@ pub fn send_test(market: &str) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
     let mut sent = Vec::new();
     if has_wh {
+        if !is_safe_webhook_url(&cfg.webhook_url) {
+            return Err("Webhook rifiutato: sono ammessi solo URL https:// (o http://127.0.0.1 per test locali).".into());
+        }
         let payload = format_webhook_payload(&cfg.webhook_url, EventKind::Study, market, "Notifica di prova da AEGIS: canale operativo.");
-        agent.post(cfg.webhook_url.trim()).send_json(payload).map_err(|e| format!("Webhook fallito: {e}"))?;
+        agent.post(cfg.webhook_url.trim()).send_json(payload).map_err(|e| format!("Webhook fallito: {}", safe_http_err(&e)))?;
         sent.push("Webhook");
     }
     if has_tg {
         let url = format!("https://api.telegram.org/bot{}/sendMessage", cfg.telegram_token.trim());
         let payload = format_telegram_payload(cfg.telegram_chat_id.trim(), EventKind::Study, market, "Notifica di prova da AEGIS: canale operativo.");
-        agent.post(&url).send_json(payload).map_err(|e| format!("Telegram fallito: {e}"))?;
+        agent.post(&url).send_json(payload).map_err(|e| format!("Telegram fallito: {}", safe_http_err(&e)))?;
         sent.push("Telegram");
     }
     Ok(format!("Notifica di prova inviata via {}.", sent.join(" + ")))
@@ -251,5 +278,16 @@ mod tests {
         let t = format_telegram_payload("99999", EventKind::CrashGuard, "europa", "Esposizione al 20%");
         assert_eq!(t["chat_id"], "99999");
         assert!(t["text"].as_str().unwrap().contains("CRASH GUARD"));
+    }
+
+    #[test]
+    fn webhook_url_guard_enforces_https_or_localhost() {
+        assert!(is_safe_webhook_url("https://discord.com/api/webhooks/123/abc"));
+        assert!(is_safe_webhook_url("http://127.0.0.1:9000/hook"));
+        assert!(is_safe_webhook_url("http://localhost/hook"));
+        assert!(!is_safe_webhook_url("http://localhost.evil.com/hook"));
+        assert!(!is_safe_webhook_url("http://127.0.0.1.evil.com/hook"));
+        assert!(!is_safe_webhook_url("http://evil.example.com/hook"));
+        assert!(!is_safe_webhook_url("file:///C:/Windows/win.ini"));
     }
 }

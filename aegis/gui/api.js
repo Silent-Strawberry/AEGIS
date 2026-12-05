@@ -76,8 +76,14 @@ export async function watchJob(id, onUpdate, signal) {
   for (;;) {
     if (signal?.aborted) return null;
     let j;
-    try { j = await get(`/api/lavoro?id=${id}`, { quiet: true, timeoutMs: 15000 }); }
-    catch { await sleep(1500); continue; }
+    try { j = await get(`/api/lavoro?id=${id}`, { quiet: true, timeoutMs: 15000, signal }); }
+    catch (err) {
+      if (signal?.aborted || err?.code === 'aborted') return null;
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) return null;
+      await sleep(1500);
+      continue;
+    }
+    if (signal?.aborted) return null;
     onUpdate?.(j);
     if (!j.inCorso) { emit('jobDone', j); return j; }
     await sleep(700);

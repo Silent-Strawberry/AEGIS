@@ -137,7 +137,9 @@ fn valid(c: &Candle) -> bool {
 /// Scrittura atomica: prima un file temporaneo, poi la rinomina. Chi legge nello stesso momento
 /// (un altro comando o l'interfaccia grafica) vede il file vecchio o quello nuovo, mai uno a meta'.
 pub fn write_csv(p: &Path, s: &Series) -> Result<(), String> {
-    let tmp = p.with_extension(format!("csv.{}.tmp", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_extension(format!("csv.{}.{seq}.tmp", std::process::id()));
     write_csv_to(&tmp, s).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;

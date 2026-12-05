@@ -11,12 +11,21 @@ pub fn sma(x: &[f64], n: usize) -> Vec<f64> {
         return out;
     }
     let mut sum = 0.0;
+    let mut bad = 0usize;
     for i in 0..x.len() {
-        sum += x[i];
-        if i >= n {
-            sum -= x[i - n];
+        if x[i].is_finite() {
+            sum += x[i];
+        } else {
+            bad += 1;
         }
-        if i + 1 >= n {
+        if i >= n {
+            if x[i - n].is_finite() {
+                sum -= x[i - n];
+            } else {
+                bad = bad.saturating_sub(1);
+            }
+        }
+        if i + 1 >= n && bad == 0 {
             out[i] = sum / n as f64;
         }
     }

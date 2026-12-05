@@ -166,6 +166,7 @@ async function updateData() {
 // ---------------- colonna MERCATO LIVE ----------------
 const live = $('live');
 let liveTimer = null;
+let liveAbort = null;
 function toggleLive(open) {
   const isOpen = open === undefined ? !document.body.classList.contains('live-open') : open;
   document.body.classList.toggle('live-open', isOpen);
@@ -173,6 +174,7 @@ function toggleLive(open) {
   liveBtn.setAttribute('aria-expanded', String(isOpen));
   try { localStorage.setItem('aegis.live', isOpen ? '1' : '0'); } catch { /* storage non disponibile */ }
   clearInterval(liveTimer);
+  if (!isOpen) { liveAbort?.abort(); liveAbort = null; }
   if (isOpen) { loadLive(); liveTimer = setInterval(() => { if (!document.hidden) loadLive(); }, 30000); }
 }
 function quoteRow(r, cur) {
@@ -185,10 +187,14 @@ function quoteRow(r, cur) {
       h('span', { class: `num ${tone(v)}`, text: typeof v === 'number' ? pctSigned(v, 2) : '—' })));
 }
 async function loadLive() {
+  liveAbort?.abort();
+  liveAbort = new AbortController();
+  const sig = liveAbort.signal;
   if (!live.childElementCount) live.append(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Caricamento…'));
   let d;
-  try { d = await get('/api/mercatolive', { quiet: true, timeoutMs: 60000 }); }
-  catch { live.replaceChildren(h('h2', { class: 'live-title', text: 'MERCATO LIVE' }), h('div', { class: 'empty', text: 'Prezzi live non disponibili.' })); return; }
+  try { d = await get('/api/mercatolive', { quiet: true, timeoutMs: 60000, signal: sig }); }
+  catch (e) { if (sig.aborted || e?.code === 'aborted') return; live.replaceChildren(h('h2', { class: 'live-title', text: 'MERCATO LIVE' }), h('div', { class: 'empty', text: 'Prezzi live non disponibili.' })); return; }
+  if (sig.aborted) return;
   const parts = [h('div', { class: 'live-head' }, h('h2', { class: 'live-title', text: 'MERCATO LIVE' }),
     h('button', { class: 'btn btn-ghost', attrs: { type: 'button', 'aria-label': 'Chiudi' }, on: { click: () => toggleLive(false) } }, icon('x', 14)))];
   parts.push(h('div', { class: 'live-section' }, h('div', { class: 'section-title', text: 'Indici e riferimenti' }), d.indici.map(r => quoteRow(r))));

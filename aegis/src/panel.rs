@@ -263,7 +263,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         let sma = ind::sma(&cl, 200);
         let d20 = ind::donchian_high_prev(&se.candles, 20);
         let d55 = ind::donchian_high_prev(&se.candles, 55);
-        let dv_raw: Vec<f64> = se.candles.iter().map(|c| c.close * c.volume).collect();
+        let dv_raw: Vec<f64> = se.candles.iter().map(|c| c.close * if c.volume.is_finite() && c.volume >= 0.0 { c.volume } else { 0.0 }).collect();
         let dv20_s = ind::sma(&dv_raw, 20);
         let mut h20 = vec![f64::NAN; tn];
         let mut h55 = vec![f64::NAN; tn];
@@ -307,10 +307,11 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         for v in fa.iter_mut() {
             if v.is_finite() && *v > 0.0 { lf = *v } else { *v = lf }
         }
+        let is_blacklisted = u.blacklist.iter().any(|b| b.trim().eq_ignore_ascii_case(se.symbol.trim()));
         p.syms.push(se.symbol.clone());
-        p.tradable.push(has(&u.symbols, &se.symbol));
+        p.tradable.push(!is_blacklisted && has(&u.symbols, &se.symbol));
         p.is_etf.push(has(&u.etf, &se.symbol));
-        p.is_haven.push(has(&u.safe_haven, &se.symbol));
+        p.is_haven.push(!is_blacklisted && has(&u.safe_haven, &se.symbol));
         p.open.push(o);
         p.high.push(h);
         p.low.push(l);

@@ -34,14 +34,20 @@ pub fn norm_inv(p: f64) -> f64 {
 
 /// Drift annuo dei log-prezzi (nu) implicito in P(rendimento a H giorni > 0) = p.
 pub fn implied_log_drift(p: f64, sigma: f64, h_days: usize) -> f64 {
+    if h_days == 0 || !sigma.is_finite() || !p.is_finite() {
+        return 0.0;
+    }
     let t = h_days as f64 / 252.0;
     (sigma * norm_inv(p) / t.sqrt()).clamp(-1.0, 1.0)
 }
 
 /// P(S_T > K) con log-drift nu e volatilita' sigma (annui).
 pub fn prob_above(s0: f64, k: f64, nu: f64, sigma: f64, days: f64) -> f64 {
+    if !(s0.is_finite() && k.is_finite() && s0 > 0.0 && k > 0.0) {
+        return 0.0;
+    }
     let t = days / 252.0;
-    if sigma <= 0.0 || t <= 0.0 {
+    if sigma <= 0.0 || t <= 0.0 || !sigma.is_finite() || !t.is_finite() {
         return if s0 > k { 1.0 } else { 0.0 };
     }
     norm_cdf(((s0 / k).ln() + nu * t) / (sigma * t.sqrt()))
@@ -49,13 +55,19 @@ pub fn prob_above(s0: f64, k: f64, nu: f64, sigma: f64, days: f64) -> f64 {
 
 /// Quantile del prezzo a `days` giorni.
 pub fn price_quantile(s0: f64, nu: f64, sigma: f64, days: f64, q: f64) -> f64 {
+    if !(s0.is_finite() && s0 > 0.0 && days.is_finite() && days >= 0.0) {
+        return f64::NAN;
+    }
     let t = days / 252.0;
-    s0 * (nu * t + sigma * t.sqrt() * norm_inv(q)).exp()
+    s0 * (nu * t + sigma.max(0.0) * t.sqrt() * norm_inv(q)).exp()
 }
 
 /// Probabilita' che il prezzo tocchi prima +up (frazione) che -down (frazione).
 /// Moto browniano con drift sui log-prezzi, barriere ln(1+up) e -ln(1-down).
 pub fn prob_up_first(up: f64, down: f64, nu: f64, sigma: f64) -> f64 {
+    if !(up.is_finite() && down.is_finite() && up > 0.0 && down > 0.0) {
+        return 0.5;
+    }
     let a = (1.0 + up).ln();
     let b = -(1.0 - down.min(0.999)).ln();
     if sigma <= 0.0 {

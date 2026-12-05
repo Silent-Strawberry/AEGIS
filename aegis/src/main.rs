@@ -280,7 +280,7 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
         tm.elapsed().as_secs_f64()
     );
     print!("{}", print_metrics_table(&[("AEGIS", &m), (st.universe.benchmark.as_str(), &mb)]));
-    println!("\nCapitale finale: {:.2} (benchmark {:.2}, al lordo delle tasse finali)", r.equity.last().unwrap(), r.bench.last().unwrap_or(&0.0));
+    println!("\nCapitale finale: {:.2} (benchmark {:.2}, al lordo delle tasse finali)", r.equity.last().copied().unwrap_or(st2.capital), r.bench.last().unwrap_or(&0.0));
     println!(
         "CAGR benchmark se venduto alla fine e tassato: {}  (AEGIS e' gia' netto di tasse e costi)",
         pct(after_tax_cagr(&r.bench, &pn.days[t0..t0 + r.bench.len()], &st2, r.bench_basis.last().copied()))
@@ -306,7 +306,7 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
         *contrib.entry(t.s).or_default() += t.pnl;
     }
     let mut cv: Vec<(usize, f64)> = contrib.into_iter().collect();
-    cv.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    cv.sort_by(|a, b| b.1.total_cmp(&a.1));
     // --- studio degli errori: i peggiori cali e cosa c'era in portafoglio ---
     let eps = metrics::drawdown_episodes(&r.equity, 0.15);
     if !eps.is_empty() {
@@ -328,7 +328,7 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
                 .map(|(s, v)| (s, v * pn.last[s][tp]))
                 .collect();
             let tot: f64 = held.iter().map(|x| x.1).sum::<f64>().max(1e-9);
-            held.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            held.sort_by(|a, b| b.1.total_cmp(&a.1));
             let names: Vec<String> = held.iter().take(6).map(|(s, v)| format!("{} {:.0}%", pn.syms[*s], v / tot * 100.0)).collect();
             println!(
                 "  {} -> {} ({}) {:>8}  benchmark {:>8} | {}",
@@ -368,9 +368,10 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
         serde_json::json!({
             "cagr": m.cagr, "maxDrawdown": m.max_dd, "sharpe": m.sharpe, "sortino": m.sortino, "calmar": m.calmar,
             "volatilita": m.vol, "vincenti": m.win_rate, "operazioni": m.n_trades, "esposizione": m.exposure,
-            "profitFactor": m.profit_factor, "rendimento": m.total_return, "finale": fin,
-            "ulcerIndex": m.ulcer_index, "martinRatio": m.martin_ratio, "omega": m.omega, "tailRatio": m.tail_ratio,
+            "profitFactor": if m.profit_factor.is_finite() { serde_json::json!(m.profit_factor) } else { serde_json::json!("∞") }, "rendimento": m.total_return, "finale": fin,
+            "ulcerIndex": m.ulcer_index, "martinRatio": m.martin_ratio, "omega": if m.omega.is_finite() { serde_json::json!(m.omega) } else { serde_json::json!("∞") }, "tailRatio": m.tail_ratio,
             "drawdownMedio": m.avg_dd, "tempoUnderwater": m.time_underwater_pct,
+            "psr": m.psr, "minTrackAnni": m.min_track_years,
             "var95": m.var_95, "cvar95": m.cvar_95, "recoveryFactor": m.recovery_factor,
             "skewness": m.skewness, "kurtosis": m.kurtosis,
             "payoffRatio": m.payoff_ratio, "expectancy": m.expectancy,
@@ -385,12 +386,52 @@ fn cmd_backtest(pn: &panel::Panel, st: &Settings, a: &Args, cfg: &Path) -> Resul
     let tot_traded: f64 = r.trades.iter().map(|t| t.qty * t.price).sum();
     let turnover_ann = (tot_traded * 0.5) / avg_eq / m.years.max(1e-3);
     let friction_ann = (r.fees + r.taxes) / avg_eq / m.years.max(1e-3);
+    // Profit/Loss Attribution per titolo (OpenBB / QuantStats): Top 5 contributori e Top 5 detrattori
+    let mut by_sym: HashMap<String, (f64, usize, usize, f64)> = HashMap::new();
+    for tr in r.trades.iter().filter(|t| !t.buy) {
+        let e = by_sym.entry(pn.syms[tr.s].clone()).or_insert((0.0, 0, 0, 0.0));
+        e.0 += tr.pnl;
+        e.1 += 1;
+        if tr.pnl > 0.0 { e.2 += 1; }
+        e.3 += tr.tax + tr.fee;
+    }
+    let mut attr_all: Vec<(String, f64, usize, f64, f64)> = by_sym
+        .into_iter()
+        .map(|(sym, (pnl, n, w, cost))| (sym, pnl, n, if n > 0 { w as f64 / n as f64 } else { 0.0 }, cost))
+        .collect();
+    attr_all.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top_contrib: Vec<serde_json::Value> = attr_all
+        .iter()
+        .filter(|x| x.1 > 0.0)
+        .take(5)
+        .map(|(s, pnl, n, wr, c)| serde_json::json!({ "titolo": s, "pnl": pnl, "operazioni": n, "vincenti": wr, "costiTasse": c }))
+        .collect();
+    let top_detract: Vec<serde_json::Value> = attr_all
+        .iter()
+        .rev()
+        .filter(|x| x.1 < 0.0)
+        .take(5)
+        .map(|(s, pnl, n, wr, c)| serde_json::json!({ "titolo": s, "pnl": pnl, "operazioni": n, "vincenti": wr, "costiTasse": c }))
+        .collect();
+    let roll12 = metrics::rolling_sharpe_stats(&r.equity, 252, 5).map(|rs| {
+        serde_json::json!({
+            "finestre": rs.n_windows,
+            "pctPositivi": rs.pct_pos_sharpe,
+            "pctSopra1": rs.pct_sharpe_above_1,
+            "sharpeMediano": rs.median_sharpe,
+            "sharpeMin": rs.min_sharpe,
+            "sharpeMax": rs.max_sharpe,
+            "volMedia": rs.avg_vol,
+        })
+    });
     let full = serde_json::json!({
         "id": format!("{}_{}", chrono::Local::now().format("%Y%m%d_%H%M%S"), stem), "creato": chrono::Local::now().timestamp(),
         "mercato": cfg.to_string_lossy(), "da": data::day_to_date(pn.days[t0]), "a": data::day_to_date(pn.days[t1 - 1]), "capitale": st2.capital,
         "benchmark": st.universe.benchmark, "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() },
-        "aegis": mj(&m, *r.equity.last().unwrap()), "indice": mj(&mb, *r.bench.last().unwrap_or(&f64::NAN)),
+        "aegis": mj(&m, r.equity.last().copied().unwrap_or(st2.capital)), "indice": mj(&mb, *r.bench.last().unwrap_or(&f64::NAN)),
         "vsIndice": { "alpha": bs.alpha_ann, "beta": bs.beta, "correlazione": bs.corr, "trackingError": bs.tracking_error, "informationRatio": bs.info_ratio, "upCapture": bs.up_capture, "downCapture": bs.down_capture },
+        "rolling12m": roll12,
+        "attribuzione": { "migliori": top_contrib, "peggiori": top_detract },
         "indiceNettoCagr": after_tax_cagr(&r.bench, &pn.days[t0..t0 + r.bench.len()], &st2, r.bench_basis.last().copied()),
         "commissioni": r.fees, "tasse": r.taxes, "ribilanciamenti": r.rebalances, "turnoverAnnuo": turnover_ann, "attritoAnnuo": friction_ann, "modifiche": changed, "ensemble": use_ens,
         "annuali": m.yearly.iter().map(|(y, v)| serde_json::json!({ "anno": y, "aegis": v, "indice": by_b.get(y) })).collect::<Vec<_>>(),
@@ -468,13 +509,13 @@ fn cmd_model(pn: &mut panel::Panel, st: &Settings) {
     }
     let names = model::input_names();
     let mut w: Vec<(String, f64)> = names.iter().enumerate().map(|(i, n)| (n.clone(), rep.weights_rel[i])).collect();
-    w.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
+    w.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
     println!("\nModello P(batte mediana) - pesi appresi (ultimo stato), per importanza:");
     for (n, a) in w {
         println!("  {:<28} {:>+8.3}", n, a);
     }
     let mut bk: Vec<_> = rep.buckets.iter().filter(|b| b.2 > 200.0).collect();
-    bk.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    bk.sort_by(|a, b| b.1.total_cmp(&a.1));
     println!("\nModello P(su) - probabilita' di rialzo a {} sedute per stato (memoria ~10 anni):", st.model_horizon);
     for (n, p, c) in bk {
         println!("  {:<48} {:>6}  ({:.0} casi)", n, pctu(*p), c);

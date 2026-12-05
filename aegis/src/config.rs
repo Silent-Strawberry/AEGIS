@@ -233,54 +233,74 @@ impl Default for Params {
     }
 }
 
+fn clamp_finite(v: f64, lo: f64, hi: f64, def: f64) -> f64 {
+    if v.is_finite() { v.clamp(lo, hi) } else { def }
+}
+
 impl Params {
-    /// Corregge valori fuori range (difesa da config scritte a mano).
+    /// Corregge valori fuori range o non finiti (difesa da config scritte a mano).
     pub fn sanitize(&mut self) {
+        let d = Params::default();
         self.top_n = self.top_n.clamp(1, 40);
         self.rebalance_days = self.rebalance_days.clamp(1, 126);
-        self.hold_buffer = self.hold_buffer.clamp(1.0, 5.0);
-        self.vol_power = self.vol_power.clamp(0.0, 2.0);
-        self.score_power = self.score_power.clamp(0.0, 3.0);
-        self.max_weight = self.max_weight.clamp(0.02, 1.0);
-        self.target_vol = self.target_vol.clamp(0.0, 1.0);
-        self.max_exposure = self.max_exposure.clamp(0.0, 1.0);
-        for e in [&mut self.exp_neutral, &mut self.exp_risk_off, &mut self.exp_crisis] {
-            *e = e.clamp(0.0, 1.0);
+        self.hold_buffer = clamp_finite(self.hold_buffer, 1.0, 5.0, d.hold_buffer);
+        self.vol_power = clamp_finite(self.vol_power, 0.0, 2.0, d.vol_power);
+        self.score_power = clamp_finite(self.score_power, 0.0, 3.0, d.score_power);
+        self.max_weight = clamp_finite(self.max_weight, 0.02, 1.0, d.max_weight);
+        self.target_vol = clamp_finite(self.target_vol, 0.0, 1.0, d.target_vol);
+        self.max_exposure = clamp_finite(self.max_exposure, 0.0, 1.0, d.max_exposure);
+        self.exp_neutral = clamp_finite(self.exp_neutral, 0.0, 1.0, d.exp_neutral);
+        self.exp_risk_off = clamp_finite(self.exp_risk_off, 0.0, 1.0, d.exp_risk_off);
+        self.exp_crisis = clamp_finite(self.exp_crisis, 0.0, 1.0, d.exp_crisis);
+        self.atr_stop_mult = clamp_finite(self.atr_stop_mult, 0.0, 20.0, d.atr_stop_mult);
+        self.dd_brake = clamp_finite(self.dd_brake, 0.0, 0.9, d.dd_brake);
+        self.safe_haven_max = clamp_finite(self.safe_haven_max, 0.0, 1.0, d.safe_haven_max);
+        self.core_fill = clamp_finite(self.core_fill, 0.0, 1.0, d.core_fill);
+        self.core_weight = clamp_finite(self.core_weight, 0.0, 0.95, d.core_weight);
+        self.tax_hold = clamp_finite(self.tax_hold, 0.0, 5.0, d.tax_hold);
+        self.harvest_loss = clamp_finite(self.harvest_loss, 0.0, 0.9, d.harvest_loss);
+        self.min_score = clamp_finite(self.min_score, -10.0, 10.0, d.min_score);
+        for (w, dw) in [
+            (&mut self.w_mom_12_1, d.w_mom_12_1),
+            (&mut self.w_mom_6, d.w_mom_6),
+            (&mut self.w_mom_3, d.w_mom_3),
+            (&mut self.w_rev_1m, d.w_rev_1m),
+            (&mut self.w_quality, d.w_quality),
+            (&mut self.w_low_vol, d.w_low_vol),
+            (&mut self.w_model, d.w_model),
+            (&mut self.w_ind, d.w_ind),
+            (&mut self.w_high, d.w_high),
+        ] {
+            *w = clamp_finite(*w, -5.0, 5.0, dw);
         }
-        self.atr_stop_mult = self.atr_stop_mult.clamp(0.0, 20.0);
-        self.dd_brake = self.dd_brake.clamp(0.0, 0.9);
-        self.safe_haven_max = self.safe_haven_max.clamp(0.0, 1.0);
-        self.core_fill = self.core_fill.clamp(0.0, 1.0);
-        self.core_weight = self.core_weight.clamp(0.0, 0.95);
-        self.tax_hold = self.tax_hold.clamp(0.0, 5.0);
-        self.cluster_corr = self.cluster_corr.clamp(0.2, 1.0);
-        self.cluster_cap_base = self.cluster_cap_base.clamp(0.1, 1.0);
-        self.cluster_cap_mom = self.cluster_cap_mom.clamp(0.0, 3.0);
-        self.cluster_cap_sent = self.cluster_cap_sent.clamp(0.0, 1.5);
+        self.cluster_corr = clamp_finite(self.cluster_corr, 0.2, 1.0, d.cluster_corr);
+        self.cluster_cap_base = clamp_finite(self.cluster_cap_base, 0.1, 1.0, d.cluster_cap_base);
+        self.cluster_cap_mom = clamp_finite(self.cluster_cap_mom, 0.0, 3.0, d.cluster_cap_mom);
+        self.cluster_cap_sent = clamp_finite(self.cluster_cap_sent, 0.0, 1.5, d.cluster_cap_sent);
         self.min_confirm = self.min_confirm.min(7);
-        self.conv_k = self.conv_k.clamp(0.0, 3.0);
-        self.cat_stop = self.cat_stop.clamp(0.0, 0.9);
-        self.lock_trigger = self.lock_trigger.clamp(0.0, 5.0);
-        self.lock_trail = self.lock_trail.clamp(0.03, 0.9);
-        self.pyr_trigger = self.pyr_trigger.clamp(0.0, 5.0);
-        self.pyr_boost = self.pyr_boost.clamp(0.0, 3.0);
+        self.conv_k = clamp_finite(self.conv_k, 0.0, 3.0, d.conv_k);
+        self.cat_stop = clamp_finite(self.cat_stop, 0.0, 0.9, d.cat_stop);
+        self.lock_trigger = clamp_finite(self.lock_trigger, 0.0, 5.0, d.lock_trigger);
+        self.lock_trail = clamp_finite(self.lock_trail, 0.03, 0.9, d.lock_trail);
+        self.pyr_trigger = clamp_finite(self.pyr_trigger, 0.0, 5.0, d.pyr_trigger);
+        self.pyr_boost = clamp_finite(self.pyr_boost, 0.0, 3.0, d.pyr_boost);
         self.eq_curve_ma = self.eq_curve_ma.min(400);
-        self.eq_curve_cut = self.eq_curve_cut.clamp(0.0, 1.0);
+        self.eq_curve_cut = clamp_finite(self.eq_curve_cut, 0.0, 1.0, d.eq_curve_cut);
         self.fast_breakout = if self.fast_breakout <= 30 { 20 } else { 55 };
-        self.fast_relvol = self.fast_relvol.clamp(0.5, 10.0);
-        self.fast_w = self.fast_w.clamp(0.01, 0.5);
+        self.fast_relvol = clamp_finite(self.fast_relvol, 0.5, 10.0, d.fast_relvol);
+        self.fast_w = clamp_finite(self.fast_w, 0.01, 0.5, d.fast_w);
         self.fast_max = self.fast_max.min(10);
-        self.crash_drop = self.crash_drop.clamp(0.02, 0.5);
-        self.crash_vix = self.crash_vix.clamp(15.0, 100.0);
-        self.crash_expo = self.crash_expo.clamp(0.0, 1.0);
+        self.crash_drop = clamp_finite(self.crash_drop, 0.02, 0.5, d.crash_drop);
+        self.crash_vix = clamp_finite(self.crash_vix, 15.0, 100.0, d.crash_vix);
+        self.crash_expo = clamp_finite(self.crash_expo, 0.0, 1.0, d.crash_expo);
         self.rel_lookback = self.rel_lookback.min(504);
-        self.rel_core = self.rel_core.clamp(0.0, 1.0);
-        self.min_trade_frac = self.min_trade_frac.clamp(0.0, 0.5);
+        self.rel_core = clamp_finite(self.rel_core, 0.0, 1.0, d.rel_core);
+        self.min_trade_frac = clamp_finite(self.min_trade_frac, 0.0, 0.5, d.min_trade_frac);
         self.stop_cooldown_days = self.stop_cooldown_days.min(126);
-        self.hrp_blend = self.hrp_blend.clamp(0.0, 1.0);
+        self.hrp_blend = clamp_finite(self.hrp_blend, 0.0, 1.0, d.hrp_blend);
         self.stoploss_guard_n = self.stoploss_guard_n.min(20);
-        self.min_dollar_vol = self.min_dollar_vol.max(0.0);
-        self.max_ext_sma200 = self.max_ext_sma200.clamp(0.0, 5.0);
+        self.min_dollar_vol = if self.min_dollar_vol.is_finite() { self.min_dollar_vol.max(0.0) } else { 0.0 };
+        self.max_ext_sma200 = clamp_finite(self.max_ext_sma200, 0.0, 5.0, d.max_ext_sma200);
     }
 }
 
@@ -464,7 +484,7 @@ impl Settings {
             e.sanitize();
         }
         s.model_horizon = s.model_horizon.clamp(2, 126);
-        if !(s.capital > 0.0) {
+        if !(s.capital.is_finite() && s.capital > 0.0) {
             s.capital = 10_000.0;
         }
         Ok(s)
@@ -502,6 +522,26 @@ impl Settings {
         }
         if self.tax.enabled && !(0.0..=0.50).contains(&self.tax.rate) {
             issues.push(format!("Aliquota fiscale fuori range (0-50%): {:.1}%", self.tax.rate * 100.0));
+        }
+        if self.tax.enabled && !(0.0..=0.60).contains(&self.tax.dividend_rate) {
+            issues.push(format!("Aliquota dividendi fuori range (0-60%): {:.1}%", self.tax.dividend_rate * 100.0));
+        }
+        if self.tax.loss_carry_years < 0 || self.tax.loss_carry_years > 20 {
+            issues.push(format!("Anni zainetto minusvalenze fuori range (0-20): {}", self.tax.loss_carry_years));
+        }
+        if !self.costs.commission_pct.is_finite() || !(0.0..=0.10).contains(&self.costs.commission_pct) {
+            issues.push(format!("Commissione percentuale non valida ({})", self.costs.commission_pct));
+        }
+        if !self.costs.commission_min.is_finite() || self.costs.commission_min < 0.0 || !self.costs.commission_max.is_finite() || self.costs.commission_max < 0.0 {
+            issues.push("Commissioni min/max non valide".into());
+        } else if self.costs.commission_max > 0.0 && self.costs.commission_min > self.costs.commission_max {
+            issues.push(format!("Commissione minima ({}) supera la massima ({})", self.costs.commission_min, self.costs.commission_max));
+        }
+        if !self.costs.slippage_bps.is_finite() || !(0.0..10_000.0).contains(&self.costs.slippage_bps) {
+            issues.push(format!("Slippage bps fuori range (0-9999): {}", self.costs.slippage_bps));
+        }
+        if self.training_years == 0 || self.ensemble_size == 0 {
+            issues.push("training_years ed ensemble_size devono essere >= 1".into());
         }
         issues
     }

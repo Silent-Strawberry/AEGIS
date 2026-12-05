@@ -66,9 +66,24 @@ fn study(pn: &Panel, st: &Settings, b: usize, prove: usize, seed: u64, k_ens: us
     }
 }
 
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 /// Avvia (o continua) la simulazione che impara e scrive il report JSON per l'interfaccia.
 pub fn run(pn: &Panel, st: &Settings, cfg: &Path, start: Option<String>, capital: f64, months: usize, prove: usize, seed: u64, resume: bool) -> Result<Value, String> {
     let n = pn.n_days();
+    if n == 0 {
+        return Err("nessun dato disponibile nel pannello".into());
+    }
+    if !resume && (!capital.is_finite() || capital <= 0.0) {
+        return Err("capitale non valido (deve essere > 0)".into());
+    }
     let mut state = match (resume, load_state(cfg)) {
         (true, Some(s)) => s,
         (true, None) => return Err("nessuna simulazione da continuare: avviane una".into()),
@@ -102,10 +117,10 @@ pub fn run(pn: &Panel, st: &Settings, cfg: &Path, start: Option<String>, capital
         k += 1;
         b += step;
     }
-    std::fs::write(state_path(cfg), serde_json::to_string_pretty(&state).unwrap()).map_err(|e| e.to_string())?;
+    write_atomic(&state_path(cfg), &serde_json::to_string_pretty(&state).unwrap())?;
     let report = report(pn, st, &state);
     std::fs::create_dir_all("risultati").ok();
-    std::fs::write(report_path(cfg), serde_json::to_string(&report).unwrap()).map_err(|e| e.to_string())?;
+    write_atomic(&report_path(cfg), &serde_json::to_string(&report).unwrap())?;
     Ok(report)
 }
 
@@ -146,8 +161,12 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
             continue;
         }
         let i0 = b - t0;
-        let i1 = (e - t0).min(r.equity.len()) - 1;
-        let ret = r.equity[i1] / r.equity[i0.saturating_sub(1).max(0)] - 1.0;
+        if r.equity.is_empty() {
+            continue;
+        }
+        let i1 = (e - t0).min(r.equity.len()).saturating_sub(1);
+        let base_eq = r.equity[i0.saturating_sub(1).min(r.equity.len() - 1)];
+        let ret = if base_eq > 0.0 { r.equity[i1] / base_eq - 1.0 } else { 0.0 };
         let bret = match (r.bench.get(i1), r.bench.get(i0.saturating_sub(1))) {
             (Some(a), Some(z)) if *z > 0.0 => a / z - 1.0,
             _ => f64::NAN,
@@ -226,6 +245,7 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
         .collect();
     pos.sort_by(|a, b| b["valore"].as_f64().unwrap_or(0.0).total_cmp(&a["valore"].as_f64().unwrap_or(0.0)));
     let eq = *r.equity.last().unwrap_or(&state.capitale);
+    let eq_safe = eq.max(1e-9);
     let recent: Vec<Value> = r
         .trades
         .iter()
@@ -243,7 +263,10 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
     let goals: Vec<Value> = target
         .iter()
         .filter(|(_, v)| **v > eq * 0.001)
-        .map(|(s, v)| json!({ "titolo": pn.syms[*s], "peso": v / eq, "motivo": r.pending.iter().find(|o| o.s == *s).map(|o| o.reason.name()).unwrap_or("mantenimento") }))
+        .map(|(s, v)| {
+            let fa = pn.adj(*s, t_last);
+            json!({ "titolo": pn.syms[*s], "peso": v / eq_safe, "ultimo": pn.last[*s][t_last] / fa, "motivo": r.pending.iter().find(|o| o.s == *s).map(|o| o.reason.name()).unwrap_or("mantenimento") })
+        })
         .collect();
     json!({
         "inizio": state.inizio, "fine": day_to_date(pn.days[t_last]), "capitale": state.capitale, "valore": eq,

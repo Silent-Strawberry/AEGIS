@@ -29,14 +29,21 @@ impl Logit {
         Logit { w: vec![0.0; n], b: 0.0, g2: vec![1e-8; n], gb: 1e-8, lr, l2, seen: 0 }
     }
     pub fn prob(&self, x: &[f64]) -> f64 {
-        let z = self.b + self.w.iter().zip(x).map(|(w, x)| w * x).sum::<f64>();
+        let z = self.b + self.w.iter().zip(x).filter(|(_, x)| x.is_finite()).map(|(w, x)| w * x).sum::<f64>();
         1.0 / (1.0 + (-z.clamp(-30.0, 30.0)).exp())
     }
-    /// Un passo AdaGrad sulla log-loss con regolarizzazione L2.
+    /// Un passo AdaGrad sulla log-loss con regolarizzazione L2 (immune a feature NaN/Inf).
     pub fn update(&mut self, x: &[f64], y: f64) {
+        if !y.is_finite() {
+            return;
+        }
         let err = self.prob(x) - y;
         for i in 0..self.w.len() {
-            let g = err * x[i] + self.l2 * self.w[i];
+            let xi = x[i];
+            if !xi.is_finite() {
+                continue;
+            }
+            let g = err * xi + self.l2 * self.w[i];
             self.g2[i] += g * g;
             self.w[i] -= self.lr * g / self.g2[i].sqrt();
         }
@@ -235,6 +242,7 @@ fn pearson(a: &[f64], b: &[f64]) -> f64 {
 
 /// Addestra i modelli scorrendo il pannello nel tempo e scrive p_rel / p_abs.
 pub fn train(p: &mut Panel, horizon: usize, lr: f64, l2: f64) -> ModelReport {
+    let horizon = horizon.max(1);
     let tn = p.n_days();
     let mut rel = Logit::new(NIN, lr, l2);
     let mut abs = Buckets::new();
@@ -281,7 +289,7 @@ pub fn train(p: &mut Panel, horizon: usize, lr: f64, l2: f64) -> ModelReport {
             }
             if samples.len() >= 5 {
                 let mut rets: Vec<f64> = samples.iter().map(|x| x.2).collect();
-                rets.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                rets.sort_by(|a, b| a.total_cmp(b));
                 // mediana vera (con n pari la media dei due centrali): prima era quella "alta",
                 // che etichettava come positivi meno della meta' dei campioni
                 let n = rets.len();
@@ -292,7 +300,7 @@ pub fn train(p: &mut Panel, horizon: usize, lr: f64, l2: f64) -> ModelReport {
                     let rr: Vec<f64> = samples.iter().map(|x| x.2).collect();
                     ics.push(pearson(&ranks(&pr), &ranks(&rr)));
                     let mut order: Vec<usize> = (0..samples.len()).collect();
-                    order.sort_by(|&a, &b| pr[a].partial_cmp(&pr[b]).unwrap());
+                    order.sort_by(|&a, &b| pr[a].total_cmp(&pr[b]));
                     let q = (samples.len() / 5).max(1);
                     for &k in order.iter().rev().take(q) {
                         q_top.0 += rr[k];
@@ -394,5 +402,16 @@ mod tests {
     fn auc_perfect() {
         let mut v = vec![(0.1, false), (0.2, false), (0.8, true), (0.9, true)];
         assert!((auc(&mut v) - 1.0).abs() < 1e-12);
+    }
+    #[test]
+    fn logit_ignores_non_finite_inputs() {
+        let mut m = Logit::new(2, 0.1, 0.01);
+        m.update(&[f64::NAN, 1.0], 1.0);
+        m.update(&[0.5, f64::INFINITY], 0.0);
+        m.update(&[0.5, 0.5], f64::NAN);
+        assert!(m.w.iter().all(|x| x.is_finite()));
+        assert!(m.b.is_finite());
+        let p = m.prob(&[f64::NAN, 0.5]);
+        assert!(p.is_finite() && (0.0..=1.0).contains(&p));
     }
 }

@@ -66,6 +66,13 @@ pub struct LiveState {
     /// prima di bloccare la generazione di proposte (default 5 giorni; 0 = disattivato).
     #[serde(default = "default_max_data_age")]
     pub max_data_age_days: i64,
+    /// Daily Loss Circuit Breaker (stile NautilusTrader / LEAN): perdita giornaliera massima sul conto
+    /// (es. 0.05 = -5%) oltre la quale vengono bloccati nuovi acquisti per il resto della giornata (0 = spento).
+    #[serde(default = "default_max_daily_loss")]
+    pub max_daily_loss_pct: f64,
+    /// Riferimento equity di inizio giornata `(YYYY-MM-DD, equity)` per il circuit breaker giornaliero.
+    #[serde(default)]
+    pub day_start_equity: Option<(String, f64)>,
     pub proposte: Vec<Proposal>,
     pub storico: Vec<Record>,
 }
@@ -76,6 +83,10 @@ fn default_max_price_dev() -> f64 {
 
 fn default_max_data_age() -> i64 {
     5
+}
+
+fn default_max_daily_loss() -> f64 {
+    0.05
 }
 
 impl Default for LiveState {
@@ -90,10 +101,29 @@ impl Default for LiveState {
             limit_collar_bps: 0.0,
             max_price_dev_pct: default_max_price_dev(),
             max_data_age_days: default_max_data_age(),
+            max_daily_loss_pct: default_max_daily_loss(),
+            day_start_equity: None,
             proposte: Vec::new(),
             storico: Vec::new(),
         }
     }
+}
+
+/// Verifica il Circuit Breaker di perdita giornaliera massima: restituisce `Err` se l'equity attuale
+/// e' scesa oltre `max_loss_pct` rispetto all'equity di inizio giornata.
+pub fn check_daily_loss_breaker(cur_equity: f64, start_equity: f64, max_loss_pct: f64) -> Result<(), String> {
+    if max_loss_pct <= 0.0 || !cur_equity.is_finite() || !start_equity.is_finite() || start_equity <= 0.0 {
+        return Ok(());
+    }
+    let chg = cur_equity / start_equity - 1.0;
+    if chg <= -max_loss_pct {
+        return Err(format!(
+            "Daily Loss Circuit Breaker: conto a {:.2}% oggi (limite -{:.1}%). Nuovi acquisti bloccati fino a domani.",
+            chg * 100.0,
+            max_loss_pct * 100.0
+        ));
+    }
+    Ok(())
 }
 
 /// Calendario sedute e festivita' principali di borsa (stile QuantConnect LEAN / LumiBot).
@@ -365,8 +395,29 @@ pub fn load(cfg: &Path) -> LiveState {
     s
 }
 
+static LIVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Flag atomico di emergenza: impostato immediatamente da `kill()` senza attendere I/O di rete in corso.
+static KILL_SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const PROPOSAL_TTL_SEC: i64 = 3600;
+
+/// Carica, modifica e salva atomicamente lo stato live sotto `LIVE_LOCK` (evita race con `propose`/`approve`).
+pub fn with_state_mut<T>(cfg: &Path, f: impl FnOnce(&mut LiveState) -> Result<T, String>) -> Result<T, String> {
+    let _g = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = load(cfg);
+    let out = f(&mut s)?;
+    save(cfg, &s)?;
+    Ok(out)
+}
+
 pub fn save(cfg: &Path, s: &LiveState) -> Result<(), String> {
-    std::fs::write(state_path(cfg), serde_json::to_string_pretty(s).unwrap()).map_err(|e| e.to_string())
+    let dst = state_path(cfg);
+    let tmp = dst.with_extension(format!("json.{}.tmp", std::process::id()));
+    let data = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &dst).or_else(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&dst, &data)
+    }).map_err(|e| e.to_string())
 }
 
 fn now() -> i64 {
@@ -434,15 +485,25 @@ pub fn plan(
 
 /// Calcola gli ordini che porterebbero il conto vero sul portafoglio obiettivo del bot e li salva come proposte.
 pub fn propose(cfg: &Path) -> Result<LiveState, String> {
-    let mut s = load(cfg);
-    if s.broker.is_empty() {
+    let s_snap = {
+        let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load(cfg)
+    };
+    if s_snap.broker.is_empty() {
         return Err("nessun conto reale disponibile per questo mercato (Europa: nessun broker con API supportato)".into());
     }
     let rep = crate::bot::read_report(cfg).ok_or("avvia prima la simulazione che impara: il conto reale ne copia il portafoglio")?;
     if let Some(last_d) = rep["fine"].as_str() {
-        check_data_freshness(last_d, chrono::Local::now().date_naive(), s.max_data_age_days)?;
+        check_data_freshness(last_d, chrono::Local::now().date_naive(), s_snap.max_data_age_days)?;
     }
-    let acct = broker::account(&s.broker)?;
+    // Chiamate HTTP di rete eseguite FUORI da LIVE_LOCK (non bloccano mai il Kill-Switch)
+    let acct = broker::account(&s_snap.broker)?;
+    let today_s = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let start_eq = match &s_snap.day_start_equity {
+        Some((d, eq)) if d == &today_s && *eq > 0.0 => *eq,
+        _ => acct.equity,
+    };
+    let daily_breaker_err = check_daily_loss_breaker(acct.equity, start_eq, s_snap.max_daily_loss_pct).err();
     let universe: Vec<String> = rep["universo"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let goals: Vec<(String, f64, String)> = rep["obiettivi"]
         .as_array()
@@ -450,30 +511,36 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
         .flatten()
         .filter_map(|o| Some((o["titolo"].as_str()?.to_string(), o["peso"].as_f64()?, o["motivo"].as_str().unwrap_or("").to_string())))
         .collect();
-    let prices = if s.broker == "bitvavo" { broker::bitvavo_prices().unwrap_or_default() } else { Default::default() };
-    let is_bitvavo = s.broker == "bitvavo";
-    let is_ibkr = s.broker == "ibkr";
+    let prices = if s_snap.broker == "bitvavo" { broker::bitvavo_prices().unwrap_or_default() } else { Default::default() };
+    let is_bitvavo = s_snap.broker == "bitvavo";
+    let is_ibkr = s_snap.broker == "ibkr";
     let price_of = |sym: &str| -> Option<f64> {
         if is_bitvavo {
             prices.get(&broker::to_broker("bitvavo", sym)).copied()
         } else if is_ibkr {
-            // azioni europee: prezzo live convertito in euro (franchi svizzeri, sterline)
             crate::bot::live_in_base(sym, "EUR", &Default::default()).map(|x| x.0)
         } else {
             crate::bot::quote(sym).and_then(|q| q["prezzo"].as_f64())
         }
     };
-    // con commissioni minime per ordine (IBKR) gli ordini troppo piccoli non convengono
     let floor = if is_bitvavo { 5.0 } else if is_ibkr { 100.0 } else { 1.0 };
-    let mut proposte = plan(&goals, &acct.holdings, acct.cash, s.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s.broker));
-    // Fat-Finger Guard: confronta il prezzo della proposta con l'ultimo prezzo noto dal report della simulazione
-    if s.max_price_dev_pct > 0.0 {
+    let mut proposte = plan(&goals, &acct.holdings, acct.cash, s_snap.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s_snap.broker));
+    if let Some(ref why) = daily_breaker_err {
+        for p in &mut proposte {
+            if p.lato == "COMPRA" {
+                p.lato = "CIRCUIT-BREAKER".into();
+                p.motivo = why.clone();
+            }
+        }
+    }
+    if s_snap.max_price_dev_pct > 0.0 {
         let mut ref_px: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
         for arr_key in ["posizioni", "obiettivi"] {
             if let Some(arr) = rep[arr_key].as_array() {
                 for item in arr {
-                    if let (Some(sym), Some(px)) = (item["titolo"].as_str(), item["prezzo"].as_f64()) {
-                        if px > 0.0 {
+                    let px = item["ultimo"].as_f64().or_else(|| item["prezzo"].as_f64());
+                    if let (Some(sym), Some(px)) = (item["titolo"].as_str(), px) {
+                        if px.is_finite() && px > 0.0 {
                             ref_px.insert(sym.to_string(), px);
                         }
                     }
@@ -483,7 +550,7 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
         for p in &mut proposte {
             if (p.lato == "COMPRA" || p.lato == "VENDI") && p.prezzo > 0.0 {
                 if let Some(&rp) = ref_px.get(&p.titolo) {
-                    if let Err(why) = check_price_deviation(p.prezzo, rp, s.max_price_dev_pct) {
+                    if let Err(why) = check_price_deviation(p.prezzo, rp, s_snap.max_price_dev_pct) {
                         p.lato = "FAT-FINGER".into();
                         p.motivo = why;
                     }
@@ -491,8 +558,14 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
             }
         }
     }
-    s.proposte = proposte;
-    save(cfg, &s)?;
+    let s = {
+        let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = load(cfg);
+        s.day_start_equity = Some((today_s, start_eq));
+        s.proposte = proposte;
+        save(cfg, &s)?;
+        s
+    };
     if !s.proposte.is_empty() {
         let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
         crate::notify::send_event(
@@ -505,57 +578,131 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
 }
 
 /// Invia gli ordini approvati dall'utente. Richiede la modalita' reale attiva.
+/// Non mantiene `LIVE_LOCK` durante l'I/O di rete (il Kill-Switch non viene mai bloccato) e salva lo stato dopo ogni ordine.
 pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
-    let mut s = load(cfg);
-    if !s.attivo {
-        return Err("modalita' reale non attiva: attivala prima di approvare ordini".into());
-    }
-    let mut done = Vec::new();
-    let mut keep = Vec::new();
-    for p in std::mem::take(&mut s.proposte) {
-        if !ids.contains(&p.id) {
-            keep.push(p);
-            continue;
+    KILL_SIGNAL.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (s_snap, selected) = {
+        let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = load(cfg);
+        if !s.attivo {
+            return Err("modalita' reale non attiva: attivala prima di approvare ordini".into());
         }
+        let sel: Vec<Proposal> = s.proposte.iter().filter(|p| ids.contains(&p.id)).cloned().collect();
+        (s, sel)
+    };
+    let has_buy = selected.iter().any(|p| p.lato == "COMPRA");
+    // Verifica FAIL-CLOSED del Daily Loss Circuit Breaker e del capitale gia' investito nell'universo
+    let mut current_invested_univ = 0.0f64;
+    let daily_breaker_err = if has_buy && (s_snap.max_daily_loss_pct > 0.0 || s_snap.budget > 0.0) {
+        let today_s = chrono::Local::now().format("%Y-%m-%d").to_string();
+        match broker::account(&s_snap.broker) {
+            Ok(acct) => {
+                let universe: Vec<String> = crate::bot::read_report(cfg)
+                    .and_then(|r| r["universo"].as_array().cloned())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                current_invested_univ = acct
+                    .holdings
+                    .iter()
+                    .filter(|h| universe.is_empty() || universe.contains(&h.symbol))
+                    .map(|h| h.value.max(0.0))
+                    .sum();
+                let start_eq = match &s_snap.day_start_equity {
+                    Some((d, eq)) if d == &today_s && *eq > 0.0 => *eq,
+                    _ => {
+                        let _ = with_state_mut(cfg, |st| {
+                            st.day_start_equity = Some((today_s.clone(), acct.equity));
+                            Ok(())
+                        });
+                        acct.equity
+                    }
+                };
+                if s_snap.max_daily_loss_pct > 0.0 {
+                    check_daily_loss_breaker(acct.equity, start_eq, s_snap.max_daily_loss_pct).err()
+                } else {
+                    None
+                }
+            }
+            Err(e) if s_snap.max_daily_loss_pct > 0.0 => {
+                Some(format!("Daily Loss Circuit Breaker (fail-closed): impossibile verificare equity live ({e})"))
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let mut done = Vec::new();
+    let mut spent_buy = 0.0f64;
+    for p in selected {
         if p.lato != "COMPRA" && p.lato != "VENDI" {
+            let _ = with_state_mut(cfg, |st| {
+                st.proposte.retain(|x| x.id != p.id);
+                Ok(())
+            });
             continue;
         }
         let now_t = now();
-        let refuse = if s.budget > 0.0 && p.lato == "COMPRA" && p.importo > s.budget {
-            Some("importo oltre il budget".to_string())
-        } else if s.max_ordine > 0.0 && p.importo > s.max_ordine {
-            Some(format!("importo oltre il massimo per ordine ({:.2})", s.max_ordine))
-        } else if s.max_ordini_giorno > 0 && sent_today(&s.storico, &done) >= s.max_ordini_giorno as usize {
-            Some(format!("raggiunto il limite di {} ordini al giorno", s.max_ordini_giorno))
-        } else if is_duplicate_recent(&s.storico, &done, &s.broker, &p.lato, &p.titolo, now_t, s.duplicate_window_sec) {
-            Some(format!("ordine duplicato bloccato (gia' inviato negli ultimi {}s)", s.duplicate_window_sec))
+        let (st_now, refuse) = {
+            let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let st = load(cfg);
+            let why = if KILL_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) || !st.attivo {
+                Some("interrotto dal KILL-SWITCH o modalita' reale disattivata".into())
+            } else if p.creata > 0 && now_t - p.creata > PROPOSAL_TTL_SEC {
+                Some(format!("proposta scaduta (> {} min): rigenera le proposte prima di approvare", PROPOSAL_TTL_SEC / 60))
+            } else if p.lato == "COMPRA" && daily_breaker_err.is_some() {
+                daily_breaker_err.clone()
+            } else if st.budget > 0.0 && p.lato == "COMPRA" && current_invested_univ + spent_buy + p.importo > st.budget + 1e-6 {
+                Some(format!("esposizione cumulativa ({:.2}) oltre il budget ({:.2})", current_invested_univ + spent_buy + p.importo, st.budget))
+            } else if st.max_ordine > 0.0 && p.importo > st.max_ordine {
+                Some(format!("importo oltre il massimo per ordine ({:.2})", st.max_ordine))
+            } else if st.max_ordini_giorno > 0 && sent_today(&st.storico, &[]) >= st.max_ordini_giorno as usize {
+                Some(format!("raggiunto il limite di {} ordini al giorno", st.max_ordini_giorno))
+            } else if is_duplicate_recent(&st.storico, &[], &st.broker, &p.lato, &p.titolo, now_t, st.duplicate_window_sec) {
+                Some(format!("ordine duplicato bloccato (gia' inviato negli ultimi {}s)", st.duplicate_window_sec))
+            } else {
+                None
+            };
+            (st, why)
+        };
+        let rec = if let Some(why) = refuse {
+            Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: why }
         } else {
-            None
+            // Rimuove la proposta prima della chiamata di rete per evitare doppi invii in caso di crash
+            let _ = with_state_mut(cfg, |st| {
+                st.proposte.retain(|x| x.id != p.id);
+                Ok(())
+            });
+            let buy = p.lato == "COMPRA";
+            let limit_px = broker::collar_limit_price(p.prezzo, buy, st_now.limit_collar_bps);
+            let r = broker::place(&st_now.broker, &p.titolo, buy, p.importo, p.quantita, limit_px);
+            let mode_note = limit_px.map(|lp| format!(" [LMT {lp:.2}]")).unwrap_or_default();
+            let (esito, dettaglio) = match r {
+                Ok(v) => {
+                    if buy {
+                        spent_buy += p.importo;
+                    }
+                    (
+                        "INVIATO".to_string(),
+                        format!("{}{}", v["status"].as_str().map(|x| format!("stato: {x}")).unwrap_or_else(|| "accettato dal broker".into()), mode_note),
+                    )
+                }
+                Err(e) => ("ERRORE".to_string(), e),
+            };
+            Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito, dettaglio }
         };
-        if let Some(why) = refuse {
-            done.push(Record { t: now(), broker: s.broker.clone(), lato: p.lato, titolo: p.titolo, importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: why });
-            continue;
-        }
-        let buy = p.lato == "COMPRA";
-        let limit_px = broker::collar_limit_price(p.prezzo, buy, s.limit_collar_bps);
-        let r = broker::place(&s.broker, &p.titolo, buy, p.importo, p.quantita, limit_px);
-        let mode_note = limit_px.map(|lp| format!(" [LMT {lp:.2}]")).unwrap_or_default();
-        let (esito, dettaglio) = match r {
-            Ok(v) => (
-                "INVIATO".to_string(),
-                format!("{}{}", v["status"].as_str().map(|x| format!("stato: {x}")).unwrap_or_else(|| "accettato dal broker".into()), mode_note),
-            ),
-            Err(e) => ("ERRORE".to_string(), e),
-        };
-        done.push(Record { t: now(), broker: s.broker.clone(), lato: p.lato, titolo: p.titolo, importo: p.importo, quantita: p.quantita, esito, dettaglio });
+        // Persiste subito ogni singolo esito nello storico
+        let _ = with_state_mut(cfg, |st| {
+            st.proposte.retain(|x| x.id != p.id);
+            st.storico.push(rec.clone());
+            let n = st.storico.len();
+            if n > 500 {
+                st.storico.drain(0..n - 500);
+            }
+            Ok(())
+        });
+        done.push(rec);
     }
-    s.proposte = keep;
-    s.storico.extend(done.iter().cloned());
-    let n = s.storico.len();
-    if n > 500 {
-        s.storico.drain(0..n - 500);
-    }
-    save(cfg, &s)?;
     Ok(done)
 }
 
@@ -567,23 +714,26 @@ fn sent_today(storico: &[Record], done: &[Record]) -> usize {
 }
 
 pub fn reject(cfg: &Path, ids: &[String]) -> Result<(), String> {
+    let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = load(cfg);
     s.proposte.retain(|p| !ids.contains(&p.id));
     save(cfg, &s)
 }
 
-/// Kill-switch del conto reale: disattiva la modalita' reale, annulla gli ordini aperti e le proposte.
+/// Kill-switch del conto reale: disattiva subito la modalita' reale, segnala `KILL_SIGNAL` e annulla gli ordini aperti.
 pub fn kill(cfg: &Path) -> Result<String, String> {
-    let mut s = load(cfg);
-    s.attivo = false;
-    s.proposte.clear();
-    let r = if s.broker.is_empty() || !broker::has_keys(&s.broker) { Ok(()) } else { broker::cancel_all(&s.broker) };
-    save(cfg, &s)?;
+    KILL_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
+    let broker_name = with_state_mut(cfg, |s| {
+        s.attivo = false;
+        s.proposte.clear();
+        Ok(s.broker.clone())
+    })?;
+    let r = if broker_name.is_empty() || !broker::has_keys(&broker_name) { Ok(()) } else { broker::cancel_all(&broker_name) };
     let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
     crate::notify::send_event(
         crate::notify::EventKind::KillSwitch,
         stem,
-        &format!("Modalita' reale disattivata e ordini aperti annullati su {}.", s.broker),
+        &format!("Modalita' reale disattivata e ordini aperti annullati su {broker_name}."),
     );
     r.map(|_| "modalita' reale disattivata e ordini aperti annullati".to_string())
 }
@@ -633,6 +783,7 @@ pub fn status(cfg: &Path) -> Value {
         "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
         "duplicateWindowSec": s.duplicate_window_sec, "limitCollarBps": s.limit_collar_bps,
         "maxPriceDevPct": s.max_price_dev_pct, "maxDataAgeDays": s.max_data_age_days,
+        "maxDailyLossPct": s.max_daily_loss_pct,
         "giornoFestivo": giorno_festivo, "notaCalendario": nota_calendario,
         "riepilogoProposte": { "acquisti": tot_acquisti, "vendite": tot_vendite, "commissioniStimate": comm_stimate },
         "modoGenerale": crate::gui_api::mode(), "conto": account, "riconciliazione": recon, "azioniIntere": broker::whole_shares(&s.broker),
@@ -752,5 +903,12 @@ mod tests {
         assert!(market_calendar_status("aegis.toml", sat).0);
         assert!(!market_calendar_status("aegis_crypto.toml", sat).0);
         assert!(!market_calendar_status("aegis_crypto.toml", ny).0);
+    }
+
+    #[test]
+    fn daily_loss_circuit_breaker_triggers_on_drawdown() {
+        assert!(check_daily_loss_breaker(9700.0, 10_000.0, 0.05).is_ok());
+        assert!(check_daily_loss_breaker(9450.0, 10_000.0, 0.05).is_err());
+        assert!(check_daily_loss_breaker(8000.0, 10_000.0, 0.0).is_ok());
     }
 }

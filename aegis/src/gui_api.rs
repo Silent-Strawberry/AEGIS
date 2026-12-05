@@ -28,11 +28,16 @@ pub fn is_real() -> bool {
     mode() == "reale"
 }
 
+static MODE_LOCK: Mutex<()> = Mutex::new(());
+static BT_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn set_mode(m: &str) -> Result<(), String> {
     if m != "reale" && m != "simulazione" {
         return Err("modalita' non valida".into());
     }
-    std::fs::write(MODE_FILE, json!({ "modo": m, "dal": crate::bot::now_ts() }).to_string()).map_err(|e| e.to_string())
+    let _g = MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data = json!({ "modo": m, "dal": crate::bot::now_ts() }).to_string();
+    write_atomic_str(Path::new(MODE_FILE), &data)
 }
 
 // ---------------------------------------------------------------- stime per titolo
@@ -118,7 +123,7 @@ pub fn estimates(pn: &Panel, st: &Settings, syms: &[String]) -> Value {
         }
         why.push(format!("Volatilità annua {:.0}%: in un mese il prezzo resta di solito (68%) nella fascia indicata.", ss.sigma * 100.0));
         let mc = crate::analysis::masters_checklist(pn, st, s, t);
-        let ps = crate::analysis::position_sizing_guide(q(px), q(pn.atr[s][t]), st.capital, 0.01);
+        let ps = crate::analysis::position_sizing_guide(q(px), q(pn.atr[s][t]), st.capital, 0.01, st.costs.whole_shares);
         why.push(format!(
             "Checklist Maestri: Minervini Stage 2 {}/5 · Qualità Buffett/Munger {}/3 · VCP {:.2}{}.",
             mc.minervini_score,
@@ -128,9 +133,9 @@ pub fn estimates(pn: &Panel, st: &Settings, syms: &[String]) -> Value {
         ));
         if ps.shares > 0.0 {
             why.push(format!(
-                "Position Sizing (rischio 1% su {:.0}): ~{:.0} azioni (peso {:.1}%), stop 2×ATR a {:.2} (-{:.1}%).",
+                "Position Sizing (rischio 1% su {:.0}): ~{} unità (peso {:.1}%), stop 2×ATR a {:.2} (-{:.1}%).",
                 st.capital,
-                ps.shares,
+                crate::analysis::fmt_qty(ps.shares),
                 ps.weight * 100.0,
                 ps.stop_price,
                 ps.stop_dist_pct * 100.0
@@ -170,13 +175,13 @@ const INDICES: &[(&str, &str)] = &[
 static CACHE: Mutex<Option<HashMap<String, (Instant, Value)>>> = Mutex::new(None);
 
 fn cached(key: &str, max_age: Duration, fetch: impl FnOnce() -> Option<Value>) -> Option<Value> {
-    if let Some((at, v)) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(key)) {
+    if let Some((at, v)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(key)) {
         if at.elapsed() < max_age {
             return Some(v.clone());
         }
     }
     let v = fetch()?;
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), (Instant::now(), v.clone()));
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key.to_string(), (Instant::now(), v.clone()));
     Some(v)
 }
 
@@ -210,13 +215,13 @@ fn quotes_parallel(syms: &[String]) -> HashMap<String, Value> {
             sc.spawn(move || {
                 for s in chunk {
                     if let Some(q) = crate::bot::quote(s) {
-                        out.lock().unwrap().insert(s.clone(), q);
+                        out.lock().unwrap_or_else(|e| e.into_inner()).insert(s.clone(), q);
                     }
                 }
             });
         }
     });
-    out.into_inner().unwrap()
+    out.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 fn row(sym: &str, name: &str, q: Option<&Value>) -> Value {
@@ -336,9 +341,23 @@ pub fn news(file: &str) -> Result<Value, String> {
 
 // ---------------------------------------------------------------- impostazioni modificabili
 
+static TOML_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_atomic_str(path: &Path, content: &str) -> Result<(), String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 /// Cambia `chiave = valore` nella sezione indicata del file TOML (sezione "" = inizio del file),
 /// lasciando invariati commenti e resto del file. Se il file risultante non e' valido lo ripristina.
 pub fn set_toml(path: &Path, section: &str, key: &str, val: &str) -> Result<(), String> {
+    let _guard = TOML_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let old = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut lines: Vec<String> = old.lines().map(String::from).collect();
     let mut cur = String::new();
@@ -372,9 +391,9 @@ pub fn set_toml(path: &Path, section: &str, key: &str, val: &str) -> Result<(), 
     if old.ends_with('\n') {
         txt.push('\n');
     }
-    std::fs::write(path, &txt).map_err(|e| e.to_string())?;
+    write_atomic_str(path, &txt)?;
     if let Err(e) = Settings::load(path) {
-        let _ = std::fs::write(path, old);
+        let _ = write_atomic_str(path, &old);
         return Err(format!("valore rifiutato: {e}"));
     }
     Ok(())
@@ -422,7 +441,7 @@ pub fn settings_json(cfg: &Path) -> Result<Value, String> {
         "costi": { "commissionePct": st.costs.commission_pct, "commissioneMin": st.costs.commission_min, "commissioneMax": st.costs.commission_max, "slippageBps": st.costs.slippage_bps, "azioniIntere": st.costs.whole_shares },
         "tasse": { "attive": st.tax.enabled, "aliquota": st.tax.rate, "aliquotaDividendi": st.tax.dividend_rate, "anniZainetto": st.tax.loss_carry_years },
         "protezioni": protections(&st),
-        "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno, "limitCollarBps": live.limit_collar_bps, "duplicateWindowSec": live.duplicate_window_sec, "maxPriceDevPct": live.max_price_dev_pct, "maxDataAgeDays": live.max_data_age_days },
+        "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno, "limitCollarBps": live.limit_collar_bps, "duplicateWindowSec": live.duplicate_window_sec, "maxPriceDevPct": live.max_price_dev_pct, "maxDataAgeDays": live.max_data_age_days, "maxDailyLossPct": live.max_daily_loss_pct },
         "fisco": rep.map(|r| json!({ "tasse": r["tasse"], "commissioni": r["commissioni"], "zainetto": r["zainetto"], "inizio": r["inizio"], "fine": r["fine"], "valuta": r["valuta"] })),
     }))
 }
@@ -443,6 +462,9 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             let pct = num_in(v, "commissionePct", 0.0, 0.05, "Commissione percentuale")?;
             let min = num_in(v, "commissioneMin", 0.0, 100.0, "Commissione minima")?;
             let max = num_in(v, "commissioneMax", 0.0, 1000.0, "Commissione massima")?;
+            if max > 0.0 && min > max {
+                return Err(format!("Commissione minima ({min:.2}) non puo' superare la massima ({max:.2})"));
+            }
             let slip = num_in(v, "slippageBps", 0.0, 500.0, "Slippage")?;
             set_toml(cfg, "costs", "commission_pct", &format!("{pct:?}"))?;
             set_toml(cfg, "costs", "commission_min", &format!("{min:?}"))?;
@@ -462,23 +484,25 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             set_toml(cfg, "", "capital", &format!("{c:?}"))
         }
         "limiti" => {
-            let mut s = crate::live::load(cfg);
-            s.budget = num_in(v, "budget", 0.0, 1e9, "Budget massimo")?;
-            s.max_ordine = num_in(v, "maxOrdine", 0.0, 1e9, "Importo massimo per ordine")?;
-            s.max_ordini_giorno = num_in(v, "maxOrdiniGiorno", 0.0, 1000.0, "Ordini massimi al giorno")? as u32;
-            if v.get("limitCollarBps").is_some() {
-                s.limit_collar_bps = num_in(v, "limitCollarBps", 0.0, 500.0, "Collar limite (bps)")?;
-            }
-            if v.get("duplicateWindowSec").is_some() {
-                s.duplicate_window_sec = num_in(v, "duplicateWindowSec", 0.0, 86400.0, "Anti-duplicato (secondi)")? as i64;
-            }
-            if v.get("maxPriceDevPct").is_some() {
-                s.max_price_dev_pct = num_in(v, "maxPriceDevPct", 0.0, 0.5, "Guardia Fat-Finger (%)")?;
-            }
-            if v.get("maxDataAgeDays").is_some() {
-                s.max_data_age_days = num_in(v, "maxDataAgeDays", 0.0, 365.0, "Eta' massima dati (giorni)")? as i64;
-            }
-            crate::live::save(cfg, &s)
+            let budget = num_in(v, "budget", 0.0, 1e9, "Budget massimo")?;
+            let max_ordine = num_in(v, "maxOrdine", 0.0, 1e9, "Importo massimo per ordine")?;
+            let max_ordini_giorno = num_in(v, "maxOrdiniGiorno", 0.0, 1000.0, "Ordini massimi al giorno")? as u32;
+            let limit_collar_bps = if v.get("limitCollarBps").is_some() { Some(num_in(v, "limitCollarBps", 0.0, 500.0, "Collar limite (bps)")?) } else { None };
+            let duplicate_window_sec = if v.get("duplicateWindowSec").is_some() { Some(num_in(v, "duplicateWindowSec", 0.0, 86400.0, "Anti-duplicato (secondi)")? as i64) } else { None };
+            let max_price_dev_pct = if v.get("maxPriceDevPct").is_some() { Some(num_in(v, "maxPriceDevPct", 0.0, 0.5, "Guardia Fat-Finger (%)")?) } else { None };
+            let max_data_age_days = if v.get("maxDataAgeDays").is_some() { Some(num_in(v, "maxDataAgeDays", 0.0, 365.0, "Eta' massima dati (giorni)")? as i64) } else { None };
+            let max_daily_loss_pct = if v.get("maxDailyLossPct").is_some() { Some(num_in(v, "maxDailyLossPct", 0.0, 0.5, "Circuit Breaker perdita giornaliera (%)")?) } else { None };
+            crate::live::with_state_mut(cfg, |s| {
+                s.budget = budget;
+                s.max_ordine = max_ordine;
+                s.max_ordini_giorno = max_ordini_giorno;
+                if let Some(x) = limit_collar_bps { s.limit_collar_bps = x; }
+                if let Some(x) = duplicate_window_sec { s.duplicate_window_sec = x; }
+                if let Some(x) = max_price_dev_pct { s.max_price_dev_pct = x; }
+                if let Some(x) = max_data_age_days { s.max_data_age_days = x; }
+                if let Some(x) = max_daily_loss_pct { s.max_daily_loss_pct = x; }
+                Ok(())
+            })
         }
         x => Err(format!("sezione sconosciuta: {x}")),
     }
@@ -558,13 +582,16 @@ pub fn info(port: u16) -> Value {
 const BT_INDEX: &str = "risultati/backtest_storico.jsonl";
 const BT_DIR: &str = "risultati/backtest_storico";
 
-/// Salva il risultato completo di un backtest come "ultimo" e nello storico (ultimi 30).
+/// Salva il risultato completo di un backtest come "ultimo" e nello storico (ultimi 30), in modo atomico.
 pub fn save_backtest(full: &Value) {
+    let _g = BT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _ = std::fs::create_dir_all(BT_DIR);
     let txt = full.to_string();
-    let _ = std::fs::write("risultati/backtest_ultimo.json", &txt);
-    let id = full["id"].as_str().unwrap_or("x").to_string();
-    let _ = std::fs::write(Path::new(BT_DIR).join(format!("{id}.json")), &txt);
+    let _ = write_atomic_str(Path::new("risultati/backtest_ultimo.json"), &txt);
+    let raw_id = full["id"].as_str().unwrap_or("x");
+    let id: String = raw_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    let id = if id.is_empty() { "x".to_string() } else { id };
+    let _ = write_atomic_str(&Path::new(BT_DIR).join(format!("{id}.json")), &txt);
     let mut summary = full.clone();
     for k in ["curva", "operazioni", "annuali"] {
         summary.as_object_mut().map(|o| o.remove(k));
@@ -574,10 +601,12 @@ pub fn save_backtest(full: &Value) {
     while lines.len() > 30 {
         let old = lines.remove(0);
         if let Some(oid) = serde_json::from_str::<Value>(&old).ok().and_then(|v| v["id"].as_str().map(String::from)) {
-            let _ = std::fs::remove_file(Path::new(BT_DIR).join(format!("{oid}.json")));
+            if oid.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                let _ = std::fs::remove_file(Path::new(BT_DIR).join(format!("{oid}.json")));
+            }
         }
     }
-    let _ = std::fs::write(BT_INDEX, lines.join("\n") + "\n");
+    let _ = write_atomic_str(Path::new(BT_INDEX), &(lines.join("\n") + "\n"));
 }
 
 pub fn backtest_history() -> Value {

@@ -90,12 +90,25 @@ fn load_all() -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+fn atomic_write(p: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, p).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 fn save_all(v: &Value) -> Result<(), String> {
     let p = keys_path();
     std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
     let enc = protect(&serde_json::to_vec(v).unwrap(), true)?;
-    std::fs::write(&p, enc).map_err(|e| e.to_string())
+    atomic_write(&p, &enc)
 }
+
+static KEYS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn save_keys(broker: &str, key: &str, secret: &str) -> Result<(), String> {
     if info(broker).is_none() {
@@ -104,12 +117,14 @@ pub fn save_keys(broker: &str, key: &str, secret: &str) -> Result<(), String> {
     if key.trim().is_empty() || secret.trim().is_empty() {
         return Err("inserisci chiave e segreto".into());
     }
+    let _g = KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load_all();
     all[broker] = json!({ "key": key.trim(), "secret": secret.trim() });
     save_all(&all)
 }
 
 pub fn delete_keys(broker: &str) -> Result<(), String> {
+    let _g = KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load_all();
     if let Some(o) = all.as_object_mut() {
         o.remove(broker);
@@ -175,14 +190,35 @@ fn alpaca_base(broker: &str) -> &'static str {
 fn alpaca(broker: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     let (k, s) = keys(broker)?;
     let url = format!("{}{}", alpaca_base(broker), path);
-    let req = agent().request(method, &url).set("APCA-API-KEY-ID", &k).set("APCA-API-SECRET-KEY", &s).set("Accept", "application/json");
-    let resp = match body {
-        Some(b) => req.send_json(b.clone()),
-        None => req.call(),
+    let max_tries = if method == "GET" { 3 } else { 1 };
+    let mut last_err = None;
+    for attempt in 0..max_tries {
+        let req = agent().request(method, &url).set("APCA-API-KEY-ID", &k).set("APCA-API-SECRET-KEY", &s).set("Accept", "application/json");
+        let res = match body {
+            Some(b) => req.send_json(b.clone()),
+            None => req.call(),
+        };
+        match res {
+            Ok(resp) => {
+                let txt = resp.into_string().unwrap_or_default();
+                return Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) });
+            }
+            Err(e) => {
+                let retryable = match &e {
+                    ureq::Error::Status(code, _) => is_retryable_http(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                last_err = Some(api_error(e));
+                if retryable && attempt + 1 < max_tries {
+                    let delay_ms = 300u64 << attempt;
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    continue;
+                }
+                break;
+            }
+        }
     }
-    .map_err(api_error)?;
-    let txt = resp.into_string().unwrap_or_default();
-    Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) })
+    Err(last_err.unwrap_or_else(|| "errore chiamata broker".into()))
 }
 
 fn hmac_hex(secret: &str, msg: &str) -> String {
@@ -203,29 +239,76 @@ pub fn bitvavo_signature(secret: &str, ts: &str, method: &str, path: &str, body:
 
 fn bitvavo(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     let (k, s) = keys("bitvavo")?;
-    let ts = chrono::Utc::now().timestamp_millis().to_string();
     let b = body.map(|v| v.to_string()).unwrap_or_default();
-    let sig = bitvavo_signature(&s, &ts, method, path, &b);
-    let req = agent()
-        .request(method, &format!("https://api.bitvavo.com/v2{path}"))
-        .set("Bitvavo-Access-Key", &k)
-        .set("Bitvavo-Access-Signature", &sig)
-        .set("Bitvavo-Access-Timestamp", &ts)
-        .set("Bitvavo-Access-Window", "10000")
-        .set("Content-Type", "application/json");
-    let resp = if b.is_empty() { req.call() } else { req.send_string(&b) }.map_err(api_error)?;
-    let txt = resp.into_string().unwrap_or_default();
-    Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) })
+    let max_tries = if method == "GET" { 3 } else { 1 };
+    let mut last_err = None;
+    for attempt in 0..max_tries {
+        // Rigenera timestamp e firma HMAC ad ogni tentativo per restare dentro Access-Window
+        let ts = chrono::Utc::now().timestamp_millis().to_string();
+        let sig = bitvavo_signature(&s, &ts, method, path, &b);
+        let req = agent()
+            .request(method, &format!("https://api.bitvavo.com/v2{path}"))
+            .set("Bitvavo-Access-Key", &k)
+            .set("Bitvavo-Access-Signature", &sig)
+            .set("Bitvavo-Access-Timestamp", &ts)
+            .set("Bitvavo-Access-Window", "10000")
+            .set("Content-Type", "application/json");
+        let res = if b.is_empty() { req.call() } else { req.send_string(&b) };
+        match res {
+            Ok(resp) => {
+                let txt = resp.into_string().unwrap_or_default();
+                return Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) });
+            }
+            Err(e) => {
+                let retryable = match &e {
+                    ureq::Error::Status(code, _) => is_retryable_http(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                last_err = Some(api_error(e));
+                if retryable && attempt + 1 < max_tries {
+                    std::thread::sleep(Duration::from_millis(300u64 << attempt));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "errore chiamata Bitvavo".into()))
 }
 
-/// Prezzi pubblici Bitvavo in euro per mercato (nessuna chiave necessaria).
+/// Prezzi pubblici Bitvavo in euro per mercato (nessuna chiave necessaria), con retry su 429/5xx.
 pub fn bitvavo_prices() -> Result<std::collections::HashMap<String, f64>, String> {
-    let v: Value = agent().get("https://api.bitvavo.com/v2/ticker/price").call().map_err(api_error)?.into_json().map_err(|e| e.to_string())?;
-    Ok(v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| Some((x["market"].as_str()?.to_string(), x["price"].as_str()?.parse::<f64>().ok()?)))
-        .collect())
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match agent().get("https://api.bitvavo.com/v2/ticker/price").call() {
+            Ok(resp) => {
+                let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+                return Ok(v
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| {
+                        let m = x["market"].as_str()?.to_string();
+                        let px = x["price"].as_str()?.parse::<f64>().ok()?;
+                        (px.is_finite() && px > 0.0).then_some((m, px))
+                    })
+                    .collect());
+            }
+            Err(e) => {
+                let retryable = match &e {
+                    ureq::Error::Status(code, _) => is_retryable_http(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                last_err = Some(api_error(e));
+                if retryable && attempt + 1 < 3 {
+                    std::thread::sleep(Duration::from_millis(300u64 << attempt));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "errore lettura prezzi Bitvavo".into()))
 }
 
 // ---------------------------------------------------------------- Interactive Brokers (Client Portal Gateway)
@@ -298,18 +381,38 @@ fn ib(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     if !gateway_up() {
         return Err(IB_OFF.to_string());
     }
-    let req = ib_agent().request(method, &format!("{IB}{path}")).set("User-Agent", "AEGIS").set("Accept", "application/json");
-    let resp = match body {
-        Some(b) => req.send_json(b.clone()),
-        None => req.call(),
+    let max_tries = if method == "GET" { 3 } else { 1 };
+    let mut last_err = None;
+    for attempt in 0..max_tries {
+        let req = ib_agent().request(method, &format!("{IB}{path}")).set("User-Agent", "AEGIS").set("Accept", "application/json");
+        let res = match body {
+            Some(b) => req.send_json(b.clone()),
+            None => req.call(),
+        };
+        match res {
+            Ok(resp) => {
+                let txt = resp.into_string().unwrap_or_default();
+                return Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) });
+            }
+            Err(e) => {
+                let retryable = match &e {
+                    ureq::Error::Status(code, _) => is_retryable_http(*code),
+                    ureq::Error::Transport(_) => false,
+                };
+                last_err = Some(match e {
+                    ureq::Error::Transport(_) => IB_OFF.to_string(),
+                    ureq::Error::Status(401, _) => "Gateway non autenticato: apri https://localhost:5000 ed esegui l'accesso a Interactive Brokers".to_string(),
+                    other => api_error(other),
+                });
+                if retryable && attempt + 1 < max_tries {
+                    std::thread::sleep(Duration::from_millis(300u64 << attempt));
+                    continue;
+                }
+                break;
+            }
+        }
     }
-    .map_err(|e| match e {
-        ureq::Error::Transport(_) => IB_OFF.to_string(),
-        ureq::Error::Status(401, _) => "Gateway non autenticato: apri https://localhost:5000 ed esegui l'accesso a Interactive Brokers".to_string(),
-        other => api_error(other),
-    })?;
-    let txt = resp.into_string().unwrap_or_default();
-    Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) })
+    Err(last_err.unwrap_or_else(|| IB_OFF.to_string()))
 }
 
 /// Mantiene viva la sessione del Gateway (va chiamata ogni pochi minuti).
@@ -395,15 +498,22 @@ fn ib_conid(sym: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("{sym}: contratto non trovato su {ex} presso Interactive Brokers"))?;
     let c = num(&pick["conid"]).ok_or("conid non valido")?;
     cache[sym] = json!(c);
-    let _ = std::fs::write(conid_cache_path(), serde_json::to_string_pretty(&cache).unwrap());
+    let _ = atomic_write(&conid_cache_path(), serde_json::to_string_pretty(&cache).unwrap().as_bytes());
     Ok(c)
 }
 
-fn ib_fx_to_eur(cur: &str) -> f64 {
-    if cur == "EUR" || cur.is_empty() {
-        return 1.0;
+fn ib_fx_to_eur(cur: &str) -> Result<f64, String> {
+    let c = cur.trim().to_uppercase();
+    if c == "EUR" || c.is_empty() {
+        return Ok(1.0);
     }
-    crate::bot::quote(&format!("EUR{cur}=X")).and_then(|q| q["prezzo"].as_f64()).filter(|r| *r > 0.0).map(|r| 1.0 / r).unwrap_or(f64::NAN)
+    // Pence britannici (GBX / GBp su LSE) = 1/100 di GBP
+    let (lookup, scale) = if c == "GBX" || cur.trim() == "GBp" { ("GBP", 0.01) } else { (c.as_str(), 1.0) };
+    crate::bot::quote(&format!("EUR{lookup}=X"))
+        .and_then(|q| q["prezzo"].as_f64())
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| scale / r)
+        .ok_or_else(|| format!("cambio EUR/{lookup} non disponibile per Interactive Brokers"))
 }
 
 fn ib_account() -> Result<Account, String> {
@@ -422,7 +532,7 @@ fn ib_account() -> Result<Account, String> {
         let conid = p["conid"].as_i64().unwrap_or(0);
         let ticker = p["ticker"].as_str().or(p["contractDesc"].as_str()).unwrap_or("").to_string();
         let sym = by_conid(conid).or_else(|| p["listingExchange"].as_str().and_then(yahoo_suffix).map(|s| format!("{ticker}.{s}"))).unwrap_or(ticker);
-        let fx = ib_fx_to_eur(p["currency"].as_str().unwrap_or("EUR"));
+        let fx = ib_fx_to_eur(p["currency"].as_str().unwrap_or("EUR"))?;
         let price = p["mktPrice"].as_f64().unwrap_or(0.0) * fx;
         holdings.push(Holding { symbol: sym, qty, price, value: qty * price });
     }
@@ -456,8 +566,31 @@ fn trim_dec(v: f64, dec: usize) -> String {
     }
 }
 
-/// Costruisce il payload ordine per Alpaca (Market o Limit con collar).
+/// Tronca per difetto a `dec` decimali (evita vendite arrotondate per eccesso oltre la quantita' posseduta).
+pub fn floor_dec(v: f64, dec: usize) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        return "0".into();
+    }
+    let p = 10f64.powi(dec as i32);
+    let floored = (v * p).floor() / p;
+    trim_dec(floored, dec)
+}
+
+/// Genera un client_order_id univoco di idempotenza (stile NautilusTrader / LEAN) per evitare doppi fill.
+pub fn make_client_order_id(sym: &str, buy: bool) -> String {
+    let ts = chrono::Utc::now().timestamp_millis();
+    let clean: String = sym.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
+    format!("aegis-{}-{}-{}", if buy { "b" } else { "s" }, clean, ts)
+}
+
+/// Vero se un codice HTTP indica rate-limit (429) o errore transitorio lato server (5xx).
+pub fn is_retryable_http(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
+}
+
+/// Costruisce il payload ordine per Alpaca (Market o Limit con collar) con `client_order_id` di idempotenza.
 pub fn build_alpaca_order(bsym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Value {
+    let cid = make_client_order_id(bsym, buy);
     if let Some(lp) = limit_px {
         let q = if qty > 0.0 { qty } else { amount / lp };
         json!({
@@ -465,15 +598,16 @@ pub fn build_alpaca_order(bsym: &str, buy: bool, amount: f64, qty: f64, limit_px
             "side": if buy { "buy" } else { "sell" },
             "type": "limit",
             "limit_price": format!("{lp:.2}"),
-            "qty": trim_dec(q, 4),
-            "time_in_force": "day"
+            "qty": floor_dec(q, 4),
+            "time_in_force": "day",
+            "client_order_id": cid
         })
     } else {
-        let mut o = json!({ "symbol": bsym, "side": if buy { "buy" } else { "sell" }, "type": "market", "time_in_force": "day" });
+        let mut o = json!({ "symbol": bsym, "side": if buy { "buy" } else { "sell" }, "type": "market", "time_in_force": "day", "client_order_id": cid });
         if buy {
             o["notional"] = json!(format!("{amount:.2}"));
         } else {
-            o["qty"] = json!(format!("{qty:.6}"));
+            o["qty"] = json!(floor_dec(qty, 6));
         }
         o
     }
@@ -488,7 +622,7 @@ pub fn build_bitvavo_order(bsym: &str, buy: bool, amount: f64, qty: f64, limit_p
             "side": if buy { "buy" } else { "sell" },
             "orderType": "limit",
             "price": trim_dec(lp, 6),
-            "amount": trim_dec(q, 8),
+            "amount": floor_dec(q, 8),
             "timeInForce": "GTC",
             "operatorId": 1
         })
@@ -497,7 +631,7 @@ pub fn build_bitvavo_order(bsym: &str, buy: bool, amount: f64, qty: f64, limit_p
         if buy {
             o["amountQuote"] = json!(format!("{amount:.2}"));
         } else {
-            o["amount"] = json!(trim_dec(qty, 8));
+            o["amount"] = json!(floor_dec(qty, 8));
         }
         o
     }
@@ -525,10 +659,23 @@ fn ib_place(sym: &str, buy: bool, qty: f64, limit_px: Option<f64>) -> Result<Val
     if q < 1.0 {
         return Err("importo troppo piccolo per comprare o vendere un'azione intera".into());
     }
+    // Se e' un ordine Limit, riconverte `limit_px` da EUR alla valuta nativa del contratto (es. CHF su EBS)
+    let native_limit = match limit_px {
+        Some(lp_eur) => {
+            let (_, _, cur) = ib_exchange(sym);
+            let fx = ib_fx_to_eur(cur)?;
+            let lp_native = lp_eur / fx;
+            if !lp_native.is_finite() || lp_native <= 0.0 {
+                return Err(format!("{sym}: prezzo limite non valido nella valuta del contratto ({cur})"));
+            }
+            Some(lp_native)
+        }
+        None => None,
+    };
     let id = ib_account_id()?;
     let conid = ib_conid(sym)?;
-    let coid = format!("aegis-{}-{}", sym, chrono::Utc::now().timestamp_millis());
-    let order = build_ibkr_order(conid, sym, buy, q, limit_px, &coid);
+    let coid = make_client_order_id(sym, buy);
+    let order = build_ibkr_order(conid, sym, buy, q, native_limit, &coid);
     let mut r = ib("POST", &format!("/iserver/account/{id}/orders"), Some(&order))?;
     // IBKR puo' chiedere di confermare avvisi precauzionali: l'utente ha gia' approvato l'ordine in AEGIS
     let mut notes = Vec::new();
@@ -548,13 +695,19 @@ fn ib_place(sym: &str, buy: bool, qty: f64, limit_px: Option<f64>) -> Result<Val
 fn ib_cancel_all() -> Result<(), String> {
     let id = ib_account_id()?;
     let o = ib("GET", "/iserver/account/orders?force=true", None)?;
+    let mut errs = Vec::new();
     for x in o["orders"].as_array().into_iter().flatten() {
         let st = x["status"].as_str().unwrap_or("");
         if ["PreSubmitted", "Submitted", "PendingSubmit", "Inactive"].contains(&st) {
             if let Some(oid) = x["orderId"].as_i64().map(|v| v.to_string()).or(x["orderId"].as_str().map(String::from)) {
-                let _ = ib("DELETE", &format!("/iserver/account/{id}/order/{oid}"), None);
+                if let Err(e) = ib("DELETE", &format!("/iserver/account/{id}/order/{oid}"), None) {
+                    errs.push(format!("ordine {oid}: {e}"));
+                }
             }
         }
+    }
+    if !errs.is_empty() {
+        return Err(format!("impossibile annullare alcuni ordini IBKR: {}", errs.join("; ")));
     }
     Ok(())
 }
@@ -605,21 +758,28 @@ pub fn account(broker: &str) -> Result<Account, String> {
             let bal = bitvavo("GET", "/balance", None)?;
             let prices = bitvavo_prices()?;
             let mut cash = 0.0;
+            let mut locked_eur = 0.0;
             let mut holdings = Vec::new();
+            let mut locked_assets_val = 0.0;
             for b in bal.as_array().into_iter().flatten() {
                 let sym = b["symbol"].as_str().unwrap_or("");
-                let qty = f(&b["available"]) + f(&b["inOrder"]);
-                if qty <= 0.0 {
+                let avail = f(&b["available"]).max(0.0);
+                let in_ord = f(&b["inOrder"]).max(0.0);
+                if avail + in_ord <= 0.0 {
                     continue;
                 }
                 if sym == "EUR" {
-                    cash += qty;
+                    cash += avail;
+                    locked_eur += in_ord;
                     continue;
                 }
                 let px = prices.get(&format!("{sym}-EUR")).copied().unwrap_or(0.0);
-                holdings.push(Holding { symbol: format!("{sym}-USD"), qty, price: px, value: qty * px });
+                locked_assets_val += in_ord * px;
+                if avail > 0.0 {
+                    holdings.push(Holding { symbol: format!("{sym}-USD"), qty: avail, price: px, value: avail * px });
+                }
             }
-            let equity = cash + holdings.iter().map(|h| h.value).sum::<f64>();
+            let equity = cash + locked_eur + locked_assets_val + holdings.iter().map(|h| h.value).sum::<f64>();
             Ok(Account { equity, cash, currency: "EUR".into(), holdings, market_open: Some(true), status: "attivo".into() })
         }
         "ibkr" => ib_account(),
@@ -629,14 +789,31 @@ pub fn account(broker: &str) -> Result<Account, String> {
 
 /// Invia un ordine a mercato oppure limite (se `limit_px` e' `Some`, ordine Limit con collar di slippage).
 pub fn place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
+    if buy && (!amount.is_finite() || amount <= 0.0) {
+        return Err("importo ordine di acquisto non valido (<= 0)".into());
+    }
+    if !buy && (!qty.is_finite() || qty <= 0.0) {
+        return Err("quantita' ordine di vendita non valida (<= 0)".into());
+    }
+    if let Some(lp) = limit_px {
+        if !lp.is_finite() || lp <= 0.0 {
+            return Err("prezzo limite non valido (<= 0)".into());
+        }
+    }
     let bsym = to_broker(broker, sym);
     match broker {
         "alpaca_paper" | "alpaca_live" => {
             let o = build_alpaca_order(&bsym, buy, amount, qty, limit_px);
+            if o.get("qty").and_then(|v| v.as_str()) == Some("0") {
+                return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
+            }
             alpaca(broker, "POST", "/v2/orders", Some(&o))
         }
         "bitvavo" => {
             let o = build_bitvavo_order(&bsym, buy, amount, qty, limit_px);
+            if o.get("amount").and_then(|v| v.as_str()) == Some("0") {
+                return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
+            }
             bitvavo("POST", "/order", Some(&o))
         }
         "ibkr" => ib_place(sym, buy, qty, limit_px),
@@ -710,5 +887,15 @@ mod tests {
         assert_eq!(collar_limit_price(100.0, true, f64::NAN), None);
         let clamped = collar_limit_price(100.0, true, 9999.0).unwrap();
         assert!((clamped - 110.0).abs() < 1e-9);
+        assert!(a_lmt["client_order_id"].as_str().unwrap_or("").starts_with("aegis-b-AAPL-"));
+        assert!(is_retryable_http(429));
+        assert!(is_retryable_http(503));
+        assert!(!is_retryable_http(400));
+        assert!(!is_retryable_http(403));
+        // floor_dec tronca sempre per difetto (mai vendita > quantita' posseduta)
+        assert_eq!(floor_dec(0.123456789, 6), "0.123456");
+        assert_eq!(floor_dec(1.23459, 4), "1.2345");
+        assert_eq!(floor_dec(f64::NAN, 4), "0");
+        assert_eq!(floor_dec(-1.0, 4), "0");
     }
 }

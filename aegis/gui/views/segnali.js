@@ -2,9 +2,9 @@
 // e le stime statistiche per titolo (fasce di prezzo a 1 settimana e 1 mese, come le "Stime" di BotMercati).
 import { get, withMarket, marketName } from '../api.js';
 import { h, card, loadInto, table, field, textInput, btn } from '../ui.js';
-import { pct, pctSigned, num, qty, tone } from '../format.js';
+import { pct, pctSigned, num, qty, tone, parseNumber } from '../format.js';
 import { money } from '../console.js';
-import { desc, estimatesView, downloadCsv } from '../widgets.js';
+import { desc, kpi, estimatesView, downloadCsv } from '../widgets.js';
 
 export const title = 'Segnali e stime';
 
@@ -15,6 +15,13 @@ export async function mount(root, { signal } = {}) {
   const box = h('div');
   const go = () => {
     const c = capInput.value.trim();
+    if (c) {
+      const parsed = parseNumber(c);
+      if (parsed === null || !(parsed > 0)) {
+        box.replaceChildren(h('div', { class: 'error-box', text: 'Capitale non valido: inserisci un importo positivo.' }));
+        return Promise.resolve();
+      }
+    }
     try { localStorage.setItem('aegis.capitale', c); } catch { /* storage non disponibile */ }
     const q = c ? `/api/segnali?capitale=${encodeURIComponent(c)}` : '/api/segnali';
     return loadInto(box, () => get(withMarket(q), { signal }), d => render(d), { signal });
@@ -85,7 +92,8 @@ export async function mount(root, { signal } = {}) {
         text: `${x.guru} (${x.titoli.length})`,
         on: { click: () => { selId = x.id; paint(); } },
       })));
-      const cap = Number((capInput.value || '').replace(/\./g, '').replace(',', '.')) || 10000;
+      const pCap = parseNumber(capInput.value || '');
+      const cap = (pCap !== null && pCap > 0) ? pCap : 10000;
       detail.replaceChildren(
         h('p', { class: 'muted', text: `${g.stile} — ${g.regole} · Liquidità: ${pct(g.liquidita, 0)} (simulazione/studio, dati al ${d.data}).` }),
         table([
@@ -206,7 +214,31 @@ export async function mount(root, { signal } = {}) {
       ? [h('div', { class: 'banner banner-warn' }, h('span', { text: `Audit dati (${dq.totaleTitoli} titoli): ${dq.fermi?.length ? `fermi >10g: ${dq.fermi.join(', ')}` : ''}${dq.fermi?.length && dq.saltiAnomali?.length ? ' · ' : ''}${dq.saltiAnomali?.length ? `salti anomali ultimo anno: ${dq.saltiAnomali.join(', ')}` : ''}.` }))]
       : [];
 
-    out.push(...dqBanner, orders.el, pos.el, ...(healthCards.length ? [h('div', { class: 'two-col' }, ...healthCards)] : []), h('div', { class: 'two-col' }, prot.el, groups.el),
+    const fl = d.fiscoLatente;
+    const taxBox = [];
+    if (fl && fl.attivo) {
+      const tc = card(`Stima fiscale Italia & Tax-Loss Harvesting (aliquota ${pct(fl.aliquota, 0)})`);
+      tc.body.append(
+        h('div', { class: 'grid-kpi' },
+          kpi('Plusvalenze latenti', money(fl.plusLatenti, cur, 0), 'posizioni in guadagno', fl.plusLatenti > 0 ? 'gain' : ''),
+          kpi('Minusvalenze latenti', money(fl.minusLatenti, cur, 0), 'posizioni in perdita', fl.minusLatenti < 0 ? 'loss' : ''),
+          kpi('Zainetto fiscale residuo', money(fl.zainetto, cur, 0), 'compensabile entro 4 anni'),
+          kpi('Imposta stimata oggi', money(fl.impostaStimataOggi, cur, 0), 'se liquidassi tutto ora')));
+      if (Array.isArray(fl.candidatiTlh) && fl.candidatiTlh.length) {
+        tc.body.append(
+          h('h4', { class: 'sub-title', text: 'Candidati Tax-Loss Harvesting (perdita latente ≥ 5%)' }),
+          table([
+            { label: 'Titolo', value: x => x.titolo },
+            { label: 'Perdita %', num: true, value: x => h('span', { class: 'loss', text: pctSigned(x.perditaPct, 1) }) },
+            { label: 'Perdita latente', num: true, value: x => h('span', { class: 'loss', text: money(x.perditaImporto, cur, 0) }) },
+            { label: 'Credito fiscale potenziale', num: true, value: x => h('span', { class: 'gain', text: money(x.risparmioFiscale, cur, 0) }) },
+          ], fl.candidatiTlh));
+      }
+      tc.body.append(h('div', { class: 'hint', text: 'Stima indicativa (cesti fiscali separati in Italia: azioni/ETC 26%, titoli di Stato 12,5%, crypto 33% dal 2026; ETF armonizzati non compensano minusvalenze con redditi di capitale). Verificare sempre con un commercialista.' }));
+      taxBox.push(tc.el);
+    }
+
+    out.push(...dqBanner, orders.el, pos.el, ...(healthCards.length ? [h('div', { class: 'two-col' }, ...healthCards)] : []), ...taxBox, h('div', { class: 'two-col' }, prot.el, groups.el),
       h('div', { class: 'hint', text: 'Gli ordini sono quelli che il backtest eseguirebbe alla prossima apertura. Per seguirli nel tempo usa il paper trading.' }));
     return out;
   }

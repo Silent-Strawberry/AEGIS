@@ -242,6 +242,7 @@ export function periodChart({ id, points = [], cur = 'EUR', botLabel = 'Bot', be
     if (period === 'live') draw();
   }
   function setPeriod(p) {
+    if (signal?.aborted) return;
     period = p;
     try { localStorage.setItem(key, p); } catch { /* storage non disponibile */ }
     paintBar();
@@ -252,7 +253,7 @@ export function periodChart({ id, points = [], cur = 'EUR', botLabel = 'Bot', be
   signal?.addEventListener('abort', () => { clearInterval(timer); liveCtl?.abort(); }, { once: true });
   paintBar();
   const el = h('div', { class: 'period-chart' }, h('div', { class: 'period-head' }, bar, note), h('div', { class: 'chart-wrap' }, canvas));
-  queueMicrotask(() => { autoRedraw(canvas, draw, signal); setPeriod(period); });
+  queueMicrotask(() => { if (signal?.aborted) return; autoRedraw(canvas, draw, signal); setPeriod(period); });
   return {
     el,
     update(next, o = {}) {

@@ -848,10 +848,11 @@ impl<'a> Sim<'a> {
             if t > t0 {
                 for s in 0..ns {
                     let dv = pn.div[s][t];
-                    if dv > 0.0 {
+                    if dv > 0.0 && dv < 1.0 {
+                        let mut empty_pos = false;
                         if let Some(ps) = pos[s].as_mut() {
                             let prev = pn.last[s][t - 1];
-                            if prev.is_finite() {
+                            if prev.is_finite() && prev > 0.0 && ps.qty > 0.0 {
                                 let gross = dv * ps.qty * prev;
                                 ps.cost += gross;
                                 if self.tax.enabled && self.tax.dividend_rate > 0.0 {
@@ -863,14 +864,20 @@ impl<'a> Sim<'a> {
                                     cash -= from_cash;
                                     let rest = tx - from_cash;
                                     if rest > 0.0 {
-                                        let px = prev * (1.0 - dv);
+                                        let px = (prev * (1.0 - dv)).max(1e-12);
                                         let q = (rest / px).min(ps.qty);
-                                        ps.cost *= 1.0 - q / ps.qty;
+                                        ps.cost *= (1.0 - q / ps.qty).max(0.0);
                                         ps.qty -= q;
+                                        if ps.qty <= 1e-9 {
+                                            empty_pos = true;
+                                        }
                                     }
                                     res.taxes += tx;
                                 }
                             }
+                        }
+                        if empty_pos {
+                            pos[s] = None;
                         }
                     }
                 }
@@ -898,6 +905,9 @@ impl<'a> Sim<'a> {
             //         riportato al prezzo attuale; paga due commissioni e due volte lo slippage.
             if p.harvest_loss > 0.0 && self.tax.enabled && t > t0 {
                 for s in 0..ns {
+                    if pending.iter().any(|o| o.s == s && o.target_value <= 0.0) {
+                        continue;
+                    }
                     let (qty, cost) = match pos[s].as_ref() {
                         Some(ps) => (ps.qty, ps.cost),
                         None => continue,
@@ -1174,6 +1184,12 @@ impl<'a> Sim<'a> {
                         continue;
                     }
                     if p.trend_filter && !(pn.sma200[s][t].is_finite() && pn.close[s][t] > pn.sma200[s][t]) {
+                        continue;
+                    }
+                    if p.max_ext_sma200 > 0.0 && pn.feat[s][t][f::TREND200].is_finite() && pn.feat[s][t][f::TREND200] > p.max_ext_sma200 {
+                        continue;
+                    }
+                    if p.min_dollar_vol > 0.0 && !(pn.dollar_vol20[s][t].is_finite() && pn.dollar_vol20[s][t] >= p.min_dollar_vol) {
                         continue;
                     }
                     let sc = score(p, &pn.comp[s][t]);
@@ -1476,7 +1492,53 @@ pub fn hrp_weights_from_cov(cov: &[Vec<f64>]) -> Vec<f64> {
     w
 }
 
-/// Costruisce la matrice di covarianza campionaria sulle ultime `win` sedute del pannello e calcola i pesi HRP.
+/// Ledoit-Wolf Covariance Shrinkage verso target diagonale (varianze preservate, off-diagonali = 0).
+/// Restituisce `(cov_shrunk, delta_opt)` dove `delta_opt in [0, 1]` e' l'intensita' ottimale di shrinkage.
+pub fn ledoit_wolf_cov(rets: &[Vec<f64>]) -> (Vec<Vec<f64>>, f64) {
+    let n = rets.len();
+    let m = rets.first().map(|v| v.len()).unwrap_or(0);
+    if n == 0 || m < 2 {
+        return (vec![vec![1e-8; n]; n], 1.0);
+    }
+    let mf = m as f64;
+    let means: Vec<f64> = rets.iter().map(|r| r.iter().sum::<f64>() / mf).collect();
+    let mut s = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in i..n {
+            let c = (0..m).map(|k| (rets[i][k] - means[i]) * (rets[j][k] - means[j])).sum::<f64>() / mf;
+            s[i][j] = c;
+            s[j][i] = c;
+        }
+    }
+    // pi_hat (somma varianze campionarie off-diagonali) e gamma_hat (distanza Frobenius^2 dal target diagonale)
+    let mut pi_off = 0.0;
+    let mut gamma = 0.0;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let sij = s[i][j];
+            gamma += 2.0 * sij * sij;
+            let mut v = 0.0;
+            for k in 0..m {
+                let d = (rets[i][k] - means[i]) * (rets[j][k] - means[j]) - sij;
+                v += d * d;
+            }
+            pi_off += 2.0 * (v / mf);
+        }
+    }
+    let delta = if gamma > 1e-18 { (pi_off / (gamma * mf)).clamp(0.0, 1.0) } else { 1.0 };
+    let mut cov = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        cov[i][i] = s[i][i].max(1e-8);
+        for j in (i + 1)..n {
+            let c = (1.0 - delta) * s[i][j];
+            cov[i][j] = c;
+            cov[j][i] = c;
+        }
+    }
+    (cov, delta)
+}
+
+/// Costruisce la matrice di covarianza con Ledoit-Wolf shrinkage sulle ultime `win` sedute e calcola i pesi HRP.
 fn hrp_weights_panel(pn: &Panel, t: usize, syms: &[usize], win: usize) -> Vec<f64> {
     let n = syms.len();
     let start = t.saturating_sub(win).max(1);
@@ -1492,16 +1554,7 @@ fn hrp_weights_panel(pn: &Panel, t: usize, syms: &[usize], win: usize) -> Vec<f6
     if m < 15 {
         return vec![1.0 / n as f64; n];
     }
-    let means: Vec<f64> = rets.iter().map(|r| r.iter().sum::<f64>() / m as f64).collect();
-    let mut cov = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in i..n {
-            let c = (0..m).map(|k| (rets[i][k] - means[i]) * (rets[j][k] - means[j])).sum::<f64>() / (m - 1) as f64;
-            cov[i][j] = c;
-            cov[j][i] = c;
-        }
-        cov[i][i] = cov[i][i].max(1e-8);
-    }
+    let (cov, _delta) = ledoit_wolf_cov(&rets);
     hrp_weights_from_cov(&cov)
 }
 
@@ -1560,5 +1613,15 @@ mod tests {
         assert_eq!(w.len(), 2);
         assert!(w.iter().all(|x| x.is_finite() && *x > 0.0));
         assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ledoit_wolf_shrinkage_is_symmetric_and_bounded() {
+        let r0: Vec<f64> = (0..40).map(|i| if i % 2 == 0 { 0.01 } else { -0.008 }).collect();
+        let r1: Vec<f64> = (0..40).map(|i| if i % 3 == 0 { 0.015 } else { -0.005 }).collect();
+        let (cov, delta) = ledoit_wolf_cov(&[r0, r1]);
+        assert!((0.0..=1.0).contains(&delta));
+        assert!(cov[0][0] > 0.0 && cov[1][1] > 0.0);
+        assert!((cov[0][1] - cov[1][0]).abs() < 1e-15);
     }
 }
