@@ -1,15 +1,11 @@
 // Paper trading: valore, confronto con l'indice, posizioni, ordini per la prossima apertura e operazioni.
 import { get, withMarket, marketName, market } from '../api.js';
 import { h, card, loadInto, table, btn, openModal, toast } from '../ui.js';
-import { pct, pctSigned, num, qty, date, tone } from '../format.js';
+import { pct, pctSigned, num, qty, date, tone, inputNumber, parseNumber } from '../format.js';
 import { money, jobConsole } from '../console.js';
-import { desc, journal, periodChart, portfolioLive } from '../widgets.js';
+import { desc, kpi, journal, periodChart, portfolioLive } from '../widgets.js';
 
 export const title = 'Paper trading';
-
-function kpi(label, value, sub, cls = '') {
-  return h('div', { class: 'kpi' }, h('div', { class: 'kpi-label', text: label }), h('div', { class: `kpi-value ${cls}`.trim(), text: value }), sub ? h('div', { class: 'kpi-sub', text: sub }) : null);
-}
 
 export async function mount(root, { signal } = {}) {
   const box = h('div');
@@ -27,10 +23,15 @@ export async function mount(root, { signal } = {}) {
       title: `Nuovo paper trading ${marketName()}`,
       text: "Il paper trading simula il bot giorno per giorno con soldi finti, dalla data scelta in poi, con gli stessi parametri del backtest. Se ne esiste già uno per questo mercato viene sostituito.",
       fields: [
-        { name: 'capitale', label: 'Capitale iniziale', value: String(defCapital ?? 10000), autocomplete: 'off' },
+        { name: 'capitale', label: 'Capitale iniziale', value: inputNumber(defCapital ?? 10000, 2), autocomplete: 'off' },
         { name: 'da', label: 'Data di inizio (AAAA-MM-GG, vuoto = oggi)', value: '', placeholder: today },
       ],
-      validate: v => (!/^[\d.,]+$/.test(v.capitale.trim()) ? 'Capitale non valido.' : v.da && !/^\d{4}-\d{2}-\d{2}$/.test(v.da.trim()) ? 'Data non valida.' : null),
+      validate: v => {
+        const cap = parseNumber(v.capitale.trim());
+        if (cap === null || !(cap > 0)) return 'Capitale non valido (inserisci un importo positivo).';
+        if (v.da && !/^\d{4}-\d{2}-\d{2}$/.test(v.da.trim())) return 'Data non valida.';
+        return null;
+      },
       actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Avvia', kind: 'primary' }],
     });
     if (!r) return;
@@ -59,7 +60,7 @@ export async function mount(root, { signal } = {}) {
       kpi('Valore attuale', money(d.valore, cur), `capitale iniziale ${money(d.capitale, cur, 0)}`),
       kpi('Rendimento', pctSigned(d.rendimento, 2), `dal ${date(d.inizio)} al ${date(d.fine)}`, tone(d.rendimento)),
       kpi(`Indice ${d.mercato?.benchmark ?? ''}`, pctSigned(d.benchmarkRendimento, 2), diff === null ? '' : `AEGIS ${pctSigned(diff, 2)} rispetto all'indice`, tone(d.benchmarkRendimento)),
-      kpi('Liquidità', money(d.liquidita, cur), `${pct(d.liquidita / d.valore, 1)} del portafoglio`),
+      kpi('Liquidità', money(d.liquidita, cur), `${pct(d.valore > 0 ? d.liquidita / d.valore : 0, 1)} del portafoglio`),
       kpi('Calo massimo', d.maxDrawdown === null || d.maxDrawdown === undefined ? '—' : pct(d.maxDrawdown, 1), 'dal picco precedente', 'loss'),
       kpi('Costi e tasse', money(d.commissioni + d.tasse, cur), `commissioni ${money(d.commissioni, cur)} · tasse ${money(d.tasse, cur)} · zainetto ${money(d.zainetto, cur)}`)));
 
@@ -77,7 +78,7 @@ export async function mount(root, { signal } = {}) {
       { label: 'Azione', value: o => h('span', { class: o.lato === 'COMPRA' ? 'gain' : 'loss', text: o.lato }) },
       { label: 'Titolo', value: o => o.titolo },
       { label: 'Azioni', num: true, value: o => `~${qty(o.azioni)}` },
-      { label: 'Obiettivo', num: true, value: o => num(o.obiettivo, 0) },
+      { label: 'Obiettivo', num: true, value: o => qty(o.obiettivo) },
       { label: 'Valore', num: true, value: o => money(o.valore, cur) },
       { label: 'Peso', num: true, value: o => pct(o.peso, 1) },
       { label: 'Motivo', value: o => o.motivo + (o.rinviato ? ' (rinviato: manca la quotazione)' : '') },

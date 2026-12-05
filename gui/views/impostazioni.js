@@ -3,7 +3,7 @@
 // dati di mercato, calibrazione, guida dei comandi e informazioni.
 import { get, post, marketName, market, marketList, withMarket } from '../api.js';
 import { h, card, field, textInput, btn, confirmModal, loadInto, table, checkbox, toast, errorList } from '../ui.js';
-import { pct, num, date, inputNumber, parseNumber, TAX_NOTE } from '../format.js';
+import { num, date, inputNumber, parseNumber, TAX_NOTE } from '../format.js';
 import { jobConsole, money } from '../console.js';
 import { desc } from '../widgets.js';
 
@@ -32,8 +32,13 @@ export async function mount(root, { signal } = {}) {
     h('div', { class: 'two-col' }, secCard.el, autoCard.el), h('div', { class: 'two-col' }, backupCard.el, aboutCard.el), guide.el,
     h('div', { class: 'hint', text: 'AVVERTENZA: AEGIS è uno strumento di analisi statistica, non consulenza finanziaria. I rendimenti passati o simulati non garantiscono quelli futuri.' }));
 
-  const save = async (sezione, valori, okText) => {
-    try { await post('/api/impostazioni', { m: market(), sezione, valori }); toast(okText, 'success'); load(); return true; } catch { return false; }
+  const save = async (sezione, valori, okText, { reload = true } = {}) => {
+    try {
+      await post('/api/impostazioni', { m: market(), sezione, valori });
+      if (okText) toast(okText, 'success');
+      if (reload) load();
+      return true;
+    } catch { return false; }
   };
   const numOf = (el, label, errors, k = 1) => { const v = parseNumber(el.value); if (v === null) { errors.push(`${label}: valore non valido`); return 0; } return v * k; };
 
@@ -52,7 +57,9 @@ export async function mount(root, { signal } = {}) {
       const c = numOf(capital, 'Capitale', e);
       const v = { commissionePct: numOf(cPct, 'Commissione', e, 0.01), commissioneMin: numOf(cMin, 'Commissione minima', e), commissioneMax: numOf(cMax, 'Commissione massima', e), slippageBps: numOf(slip, 'Slippage', e) };
       if (e.length) { capErr.append(errorList(e)); return; }
-      if (await save('capitale', { capitale: c }, 'Capitale salvato.')) await save('costi', v, 'Costi salvati.');
+      if (await save('capitale', { capitale: c }, '', { reload: false })) {
+        await save('costi', v, 'Capitale e costi salvati.');
+      }
     };
     capCard.body.append(
       h('div', { class: 'form-grid' }, field(`Capitale predefinito (${cur})`, capital, 'Usato da backtest, segnali e nuove simulazioni se non ne indichi un altro.'),
@@ -87,7 +94,12 @@ export async function mount(root, { signal } = {}) {
       l.broker ? h('dl', { class: 'kv' },
         h('dt', { text: 'Budget massimo' }), h('dd', { text: l.budget ? money(l.budget, cur) : 'tutto il conto' }),
         h('dt', { text: 'Importo massimo per ordine' }), h('dd', { text: l.maxOrdine ? money(l.maxOrdine, cur) : 'nessun limite' }),
-        h('dt', { text: 'Ordini massimi al giorno' }), h('dd', { text: l.maxOrdiniGiorno ? String(l.maxOrdiniGiorno) : 'nessun limite' })) : h('div', { class: 'hint', text: 'Nessun conto reale per questo mercato.' }),
+        h('dt', { text: 'Ordini massimi al giorno' }), h('dd', { text: l.maxOrdiniGiorno ? String(l.maxOrdiniGiorno) : 'nessun limite' }),
+        h('dt', { text: 'Collar ordine Limit' }), h('dd', { text: l.limitCollarBps ? `±${num(l.limitCollarBps / 100, 2)}%` : 'a mercato' }),
+        h('dt', { text: 'Anti-duplicato' }), h('dd', { text: l.duplicateWindowSec ? `${l.duplicateWindowSec} s` : 'spento' }),
+        h('dt', { text: 'Guardia Fat-Finger' }), h('dd', { text: l.maxPriceDevPct ? `±${num(l.maxPriceDevPct * 100, 1)}%` : 'spenta' }),
+        h('dt', { text: 'Stale Data Guard' }), h('dd', { text: l.maxDataAgeDays ? `${l.maxDataAgeDays} giorni` : 'spenta' }),
+        h('dt', { text: 'Circuit Breaker giornaliero' }), h('dd', { text: l.maxDailyLossPct ? `-${num(l.maxDailyLossPct * 100, 1)}%` : 'spento' })) : h('div', { class: 'hint', text: 'Nessun conto reale per questo mercato.' }),
       h('div', { class: 'form-actions' }, h('a', { class: 'btn btn-ghost', attrs: { href: '#/conti' }, text: 'Cambia i limiti in Impostazioni conti' })));
     return [];
   }, { signal });
@@ -116,8 +128,18 @@ export async function mount(root, { signal } = {}) {
     h('p', { class: 'muted', text: `Cerca i parametri migliori in walk-forward (ogni finestra di test usa solo i dati precedenti) e li salva in ${market()}. Richiede da qualche minuto a molto di più: puoi continuare a usare le altre viste.` }),
     h('div', { class: 'inline-form' }, field('Prove per finestra', prove), field('Seme', seme),
       btn('Avvia la calibrazione', async () => {
+        const pVal = parseNumber(prove.value.trim());
+        const sVal = parseNumber(seme.value.trim());
+        if (pVal === null || !Number.isInteger(pVal) || pVal < 100) {
+          toast('Prove per finestra: inserisci un numero intero >= 100.', 'warn');
+          return;
+        }
+        if (sVal === null || !Number.isInteger(sVal) || sVal < 0) {
+          toast('Seme: inserisci un numero intero >= 0.', 'warn');
+          return;
+        }
         const ok = await confirmModal({ title: `Calibrare ${marketName()}?`, text: `I parametri di ${market()} verranno sostituiti da quelli nuovi. Il paper trading già avviato non cambia: usa i parametri congelati al suo avvio.`, confirmLabel: 'Calibra' });
-        if (ok) runner.run('calibra', ['--prove', prove.value.trim() || '2000', '--seme', seme.value.trim() || '1'], signal);
+        if (ok) runner.run('calibra', ['--prove', String(pVal), '--seme', String(sVal)], signal);
       }, 'btn-primary')));
 
   // ---- sicurezza, avvio automatico, backup, informazioni ----
@@ -168,5 +190,4 @@ export async function mount(root, { signal } = {}) {
   get('/api/guida', opts).then(r => { pre.textContent = r?.testo?.trim() ?? ''; }).catch(() => { pre.textContent = 'Guida non disponibile.'; });
 
   await Promise.all([load(), loadInfo()]);
-  void pct; void num;
 }

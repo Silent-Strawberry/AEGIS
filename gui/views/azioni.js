@@ -41,7 +41,7 @@ export function marketSummary(m, signal, { showOrders = true } = {}) {
         kpi('Conto del bot (simulato)', money(value, cur), live?.prezziLive ? `prezzi live su ${live.prezziLive} titoli` : `alla chiusura del ${date(rep.fine)}`),
         kpi('Rendimento annuo', pctSigned(rep.cagr, 1), `indice ${pctSigned(rep.indiceCagr, 1)} l'anno`, tone(rep.cagr - rep.indiceCagr)),
         kpi('Oggi', live?.pnlOggi === undefined || live?.pnlOggi === null ? '—' : money(live.pnlOggi, cur), 'variazione delle posizioni', tone(live?.pnlOggi)),
-        kpi('Liquidità', money(rep.liquidita, cur), `${pct(rep.liquidita / value, 0)} del conto`)));
+        kpi('Liquidità', money(rep.liquidita, cur), `${pct(value > 0 ? rep.liquidita / value : 0, 0)} del conto`)));
       const rows = live?.posizioni ?? rep.posizioni.map(p => ({ ...p, live: p.ultimo, variazioneOggi: null, inDiretta: false }));
       out.push(h('h4', { class: 'sub-title', text: `Posizioni del bot (${rows.length})` }), table([
         { label: 'Titolo', value: p => p.titolo },

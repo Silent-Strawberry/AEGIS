@@ -483,6 +483,17 @@ pub fn plan(
     out
 }
 
+fn live_price_for(broker: &str, sym: &str, bitvavo_prices: &std::collections::HashMap<String, f64>) -> Option<f64> {
+    if broker == "bitvavo" {
+        bitvavo_prices.get(&broker::to_broker("bitvavo", sym)).copied()
+    } else if broker == "ibkr" {
+        // azioni europee: prezzo live convertito in euro (franchi svizzeri, sterline)
+        crate::bot::live_in_base(sym, "EUR", &Default::default()).map(|x| x.0)
+    } else {
+        crate::bot::quote(sym).and_then(|q| q["prezzo"].as_f64())
+    }
+}
+
 /// Calcola gli ordini che porterebbero il conto vero sul portafoglio obiettivo del bot e li salva come proposte.
 pub fn propose(cfg: &Path) -> Result<LiveState, String> {
     let s_snap = {
@@ -514,15 +525,7 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
     let prices = if s_snap.broker == "bitvavo" { broker::bitvavo_prices().unwrap_or_default() } else { Default::default() };
     let is_bitvavo = s_snap.broker == "bitvavo";
     let is_ibkr = s_snap.broker == "ibkr";
-    let price_of = |sym: &str| -> Option<f64> {
-        if is_bitvavo {
-            prices.get(&broker::to_broker("bitvavo", sym)).copied()
-        } else if is_ibkr {
-            crate::bot::live_in_base(sym, "EUR", &Default::default()).map(|x| x.0)
-        } else {
-            crate::bot::quote(sym).and_then(|q| q["prezzo"].as_f64())
-        }
-    };
+    let price_of = |sym: &str| -> Option<f64> { live_price_for(&s_snap.broker, sym, &prices) };
     let floor = if is_bitvavo { 5.0 } else if is_ibkr { 100.0 } else { 1.0 };
     let mut proposte = plan(&goals, &acct.holdings, acct.cash, s_snap.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s_snap.broker));
     if let Some(ref why) = daily_breaker_err {
@@ -632,6 +635,11 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
         None
     };
 
+    let bv_prices = if s_snap.broker == "bitvavo" && s_snap.max_price_dev_pct > 0.0 {
+        broker::bitvavo_prices().unwrap_or_default()
+    } else {
+        Default::default()
+    };
     let mut done = Vec::new();
     let mut spent_buy = 0.0f64;
     for p in selected {
@@ -668,28 +676,40 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
         let rec = if let Some(why) = refuse {
             Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: why }
         } else {
-            // Rimuove la proposta prima della chiamata di rete per evitare doppi invii in caso di crash
-            let _ = with_state_mut(cfg, |st| {
-                st.proposte.retain(|x| x.id != p.id);
-                Ok(())
-            });
-            let buy = p.lato == "COMPRA";
-            let limit_px = broker::collar_limit_price(p.prezzo, buy, st_now.limit_collar_bps);
-            let r = broker::place(&st_now.broker, &p.titolo, buy, p.importo, p.quantita, limit_px);
-            let mode_note = limit_px.map(|lp| format!(" [LMT {lp:.2}]")).unwrap_or_default();
-            let (esito, dettaglio) = match r {
-                Ok(v) => {
-                    if buy {
-                        spent_buy += p.importo;
-                    }
-                    (
-                        "INVIATO".to_string(),
-                        format!("{}{}", v["status"].as_str().map(|x| format!("stato: {x}")).unwrap_or_else(|| "accettato dal broker".into()), mode_note),
-                    )
-                }
-                Err(e) => ("ERRORE".to_string(), e),
+            // Verifica Fat-Finger live al momento dell'esecuzione (FUORI da LIVE_LOCK)
+            let ff_err = if st_now.max_price_dev_pct > 0.0 && p.prezzo > 0.0 {
+                live_price_for(&st_now.broker, &p.titolo, &bv_prices)
+                    .filter(|px| px.is_finite() && *px > 0.0)
+                    .and_then(|live_px| check_price_deviation(live_px, p.prezzo, st_now.max_price_dev_pct).err())
+            } else {
+                None
             };
-            Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito, dettaglio }
+            if let Some(why) = ff_err {
+                Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: format!("Fat-Finger all'esecuzione: {why}") }
+            } else {
+                // Rimuove la proposta prima della chiamata di rete per evitare doppi invii in caso di crash
+                let _ = with_state_mut(cfg, |st| {
+                    st.proposte.retain(|x| x.id != p.id);
+                    Ok(())
+                });
+                let buy = p.lato == "COMPRA";
+                let limit_px = broker::collar_limit_price(p.prezzo, buy, st_now.limit_collar_bps);
+                let r = broker::place(&st_now.broker, &p.titolo, buy, p.importo, p.quantita, limit_px);
+                let mode_note = limit_px.map(|lp| format!(" [LMT {lp:.2}]")).unwrap_or_default();
+                let (esito, dettaglio) = match r {
+                    Ok(v) => {
+                        if buy {
+                            spent_buy += p.importo;
+                        }
+                        (
+                            "INVIATO".to_string(),
+                            format!("{}{}", v["status"].as_str().map(|x| format!("stato: {x}")).unwrap_or_else(|| "accettato dal broker".into()), mode_note),
+                        )
+                    }
+                    Err(e) => ("ERRORE".to_string(), e),
+                };
+                Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito, dettaglio }
+            }
         };
         // Persiste subito ogni singolo esito nello storico
         let _ = with_state_mut(cfg, |st| {
@@ -784,6 +804,7 @@ pub fn status(cfg: &Path) -> Value {
         "duplicateWindowSec": s.duplicate_window_sec, "limitCollarBps": s.limit_collar_bps,
         "maxPriceDevPct": s.max_price_dev_pct, "maxDataAgeDays": s.max_data_age_days,
         "maxDailyLossPct": s.max_daily_loss_pct,
+        "propostaTtlSec": PROPOSAL_TTL_SEC,
         "giornoFestivo": giorno_festivo, "notaCalendario": nota_calendario,
         "riepilogoProposte": { "acquisti": tot_acquisti, "vendite": tot_vendite, "commissioniStimate": comm_stimate },
         "modoGenerale": crate::gui_api::mode(), "conto": account, "riconciliazione": recon, "azioniIntere": broker::whole_shares(&s.broker),
