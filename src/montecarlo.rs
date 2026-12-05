@@ -60,8 +60,8 @@ pub fn simulate(rets: &[f64], days: usize, paths: usize, mean_block: usize, seed
         .collect();
     let mut r: Vec<f64> = res.iter().map(|x| x.0).collect();
     let mut d: Vec<f64> = res.iter().map(|x| x.1).collect();
-    r.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    d.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    r.sort_by(|a, b| a.total_cmp(b));
+    d.sort_by(|a, b| a.total_cmp(b));
     let years = days as f64 / 252.0;
     let med = pct(&r, 0.5);
     McStats {

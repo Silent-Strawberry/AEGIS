@@ -4,7 +4,7 @@
 import { get, marketName, market } from '../api.js';
 import { h, card, tabs, field, textInput, btn, table, loadInto, toast, checkbox } from '../ui.js';
 import { jobConsole, money } from '../console.js';
-import { num, pct, pctSigned, date, dateTime, tone } from '../format.js';
+import { num, pct, pctSigned, date, dateTime, tone, parseNumber } from '../format.js';
 import { desc, kpi, downloadCsv, periodChart, portfolioLive } from '../widgets.js';
 
 export const title = 'Backtest e verifiche';
@@ -25,14 +25,20 @@ export async function mount(root, { signal } = {}) {
   const body = h('div');
   let active = 'backtest';
   try { active = sessionStorage.getItem('aegis.sim') ?? 'backtest'; } catch { /* storage non disponibile */ }
+  let paneAbort = null;
+  signal?.addEventListener('abort', () => paneAbort?.abort(), { once: true });
   const show = id => {
+    paneAbort?.abort();
+    paneAbort = new AbortController();
+    const paneSig = AbortSignal.any([signal, paneAbort.signal].filter(Boolean));
     active = id;
     try { sessionStorage.setItem('aegis.sim', id); } catch { /* storage non disponibile */ }
-    body.replaceChildren(...PANES[id]());
+    body.replaceChildren(...PANES[id](paneSig));
   };
 
   const PANES = {
-    backtest() {
+    backtest(paneSig) {
+      const signal = paneSig;
       const da = textInput({ type: 'date', value: '' });
       const a = textInput({ type: 'date', value: '' });
       const cap = textInput({ placeholder: 'quello della configurazione', inputmode: 'decimal' });
@@ -44,11 +50,50 @@ export async function mount(root, { signal } = {}) {
       resultCard.body.append(resultBody);
       const historyCard = card('Storico');
       const historyBody = h('div');
-      historyCard.body.append(historyBody);
+      const compareBox = h('div');
+      historyCard.body.append(compareBox, historyBody);
       let gen = 0;
       let chartAbort = null;
+      let currentResult = null;
+
+      function showCompare(a, b) {
+        if (!a || !b) { compareBox.replaceChildren(); return; }
+        const sa = a.aegis ?? {}; const sb = b.aegis ?? {};
+        const curA = a.valuta ?? 'EUR';
+        const diffCell = (va, vb, fmt, higherBetter = true) => {
+          if (typeof va !== 'number' || typeof vb !== 'number') return '—';
+          const d = va - vb;
+          const cls = Math.abs(d) < 1e-9 ? '' : ((higherBetter ? d > 0 : d < 0) ? 'gain' : 'loss');
+          return h('span', { class: cls, text: `${d >= 0 ? '+' : ''}${fmt(d)}` });
+        };
+        const cmpRows = [
+          ['Rendimento annuo (CAGR)', pctSigned(sa.cagr, 1), pctSigned(sb.cagr, 1), diffCell(sa.cagr, sb.cagr, x => `${(x * 100).toFixed(1)}%`, true)],
+          ['Massimo drawdown', pct(sa.maxDrawdown, 1), pct(sb.maxDrawdown, 1), diffCell(sa.maxDrawdown, sb.maxDrawdown, x => `${(x * 100).toFixed(1)}%`, true)],
+          ['Sharpe Ratio', num(sa.sharpe, 2), num(sb.sharpe, 2), diffCell(sa.sharpe, sb.sharpe, x => x.toFixed(2), true)],
+          ['Probabilistic Sharpe (PSR)', typeof sa.psr === 'number' ? pct(sa.psr, 1) : '—', typeof sb.psr === 'number' ? pct(sb.psr, 1) : '—', diffCell(sa.psr, sb.psr, x => `${(x * 100).toFixed(1)}%`, true)],
+          ['Calmar Ratio', typeof sa.calmar === 'number' ? num(sa.calmar, 2) : '—', typeof sb.calmar === 'number' ? num(sb.calmar, 2) : '—', diffCell(sa.calmar, sb.calmar, x => x.toFixed(2), true)],
+          ['Volatilità annua', pct(sa.volatilita, 1), pct(sb.volatilita, 1), diffCell(sa.volatilita, sb.volatilita, x => `${(x * 100).toFixed(1)}%`, false)],
+          ['Tasse pagate', money(a.tasse, curA, 0), money(b.tasse, b.valuta ?? curA, 0), diffCell(a.tasse, b.tasse, x => x.toFixed(0), false)],
+          ['Operazioni chiuse', num(sa.operazioni, 0), num(sb.operazioni, 0), diffCell(sa.operazioni, sb.operazioni, x => x.toFixed(0), false)],
+        ];
+        compareBox.replaceChildren(
+          h('div', { class: 'banner' },
+            h('div', null,
+              h('strong', { text: `Confronto A vs B` }),
+              h('div', { class: 'hint', text: `A (aperto): ${a.mercato} ${date(a.da)}→${date(a.a)} (${changesText(a)})` }),
+              h('div', { class: 'hint', text: `B (storico): ${b.mercato} ${date(b.da)}→${date(b.a)} (${changesText(b)})` })),
+            btn('Chiudi confronto', () => compareBox.replaceChildren(), 'btn-ghost')),
+          table([
+            { label: 'Metrica', value: x => x[0] },
+            { label: 'A (aperto)', num: true, value: x => x[1] },
+            { label: 'B (confronto)', num: true, value: x => x[2] },
+            { label: 'Delta (A − B)', num: true, value: x => x[3] },
+          ], cmpRows));
+      }
 
       function showResult(r) {
+        currentResult = r;
+        compareBox.replaceChildren();
         chartAbort?.abort();
         chartAbort = new AbortController();
         const sig = AbortSignal.any([signal, chartAbort.signal].filter(Boolean));
@@ -64,17 +109,17 @@ export async function mount(root, { signal } = {}) {
           }) });
         const rows = [
           ['Rendimento annuo (CAGR)', x => pctSigned(x.cagr, 1)], ['Rendimento totale', x => pctSigned(x.rendimento, 1)], ['Massimo drawdown', x => pct(x.maxDrawdown, 1)],
-          ['Sharpe', x => num(x.sharpe, 2)], ['Sortino', x => num(x.sortino, 2)], ['Calmar', x => (typeof x.calmar === 'number' ? num(x.calmar, 2) : '—')],
+          ['Sharpe', x => num(x.sharpe, 2)], ['Probabilistic Sharpe (PSR > 0)', x => (typeof x.psr === 'number' ? `${pct(x.psr, 1)}${x.minTrackAnni > 0 ? ` (MinTRL ${num(x.minTrackAnni, 1)}a)` : ''}` : '—')], ['Sortino', x => num(x.sortino, 2)], ['Calmar', x => (typeof x.calmar === 'number' ? num(x.calmar, 2) : '—')],
           ['Volatilità annua', x => pct(x.volatilita, 1)],
           ['Ulcer Index (dolore drawdown)', x => (typeof x.ulcerIndex === 'number' ? pct(x.ulcerIndex, 2) : '—')],
           ['Drawdown medio / Tempo underwater', x => (typeof x.drawdownMedio === 'number' ? `${pct(x.drawdownMedio, 1)} / ${pct(x.tempoUnderwater, 0)}` : '—')],
           ['Martin Ratio (CAGR / Ulcer)', x => (typeof x.martinRatio === 'number' ? num(x.martinRatio, 2) : '—')],
-          ['Omega Ratio (soglia 0%)', x => (typeof x.omega === 'number' ? num(x.omega, 2) : '—')],
+          ['Omega Ratio (soglia 0%)', x => (x.omega === '∞' ? '∞' : typeof x.omega === 'number' ? num(x.omega, 2) : '—')],
           ['Tail Ratio (P95 / |P05|)', x => (typeof x.tailRatio === 'number' ? num(x.tailRatio, 2) : '—')],
           ['VaR / CVaR 95% (giornaliero)', x => (typeof x.var95 === 'number' ? `${pct(x.var95, 2)} / ${pct(x.cvar95, 2)}` : '—')],
           ['Recovery Factor', x => (typeof x.recoveryFactor === 'number' ? num(x.recoveryFactor, 2) : '—')],
           ['Operazioni vincenti', x => (x.operazioni ? pct(x.vincenti, 0) : '—')], ['Numero di operazioni', x => (x.operazioni ? num(x.operazioni, 0) : '—')],
-          ['Profit Factor / Payoff Ratio', x => (x.operazioni && typeof x.profitFactor === 'number' ? `${num(x.profitFactor, 2)} / ${typeof x.payoffRatio === 'number' ? num(x.payoffRatio, 2) : '—'}` : '—')],
+          ['Profit Factor / Payoff Ratio', x => (x.operazioni && (x.profitFactor === '∞' || typeof x.profitFactor === 'number') ? `${x.profitFactor === '∞' ? '∞' : num(x.profitFactor, 2)} / ${typeof x.payoffRatio === 'number' ? num(x.payoffRatio, 2) : '—'}` : '—')],
           ['Expectancy media per trade', x => (x.operazioni && typeof x.expectancy === 'number' ? pctSigned(x.expectancy, 2) : '—')],
           ['Serie max vincenti / perdenti', x => (x.operazioni && typeof x.maxConsecWins === 'number' ? `${x.maxConsecWins} / ${x.maxConsecLosses}` : '—')],
           ['Mesi positivi (miglior / peggior)', x => (typeof x.mesiPositivi === 'number' ? `${pct(x.mesiPositivi, 0)} (${pctSigned(x.migliorMese, 1)} / ${pctSigned(x.peggiorMese, 1)})` : '—')],
@@ -165,6 +210,12 @@ export async function mount(root, { signal } = {}) {
               `- Alpha annuo: ${pctSigned(vs.alpha, 1)} | Beta: ${num(vs.beta, 2)} | Correlazione: ${num(vs.correlazione, 2)}`,
               `- Information Ratio: ${num(vs.informationRatio, 2)} | Up Capture: ${pct(vs.upCapture, 0)} | Down Capture: ${pct(vs.downCapture, 0)}`);
           }
+          if (r.rolling12m && r.rolling12m.finestre > 0) {
+            const rl = r.rolling12m;
+            lines.push('', '## Consistenza Rolling 12 mesi (252 sedute)',
+              `- Finestre positive (Sharpe > 0): ${pct(rl.pctPositivi, 0)} | Sharpe > 1: ${pct(rl.pctSopra1, 0)}`,
+              `- Sharpe mediano 12m: ${num(rl.sharpeMediano, 2)} (range ${num(rl.sharpeMin, 2)} .. ${num(rl.sharpeMax, 2)}) | Volatilità media 12m: ${pct(rl.volMedia, 1)}`);
+          }
           lines.push('', `Commissioni: ${money(r.commissioni, cur)} | Tasse: ${money(r.tasse, cur)} | Ribilanciamenti: ${num(r.ribilanciamenti, 0)}`);
           const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
           const a = document.createElement('a');
@@ -173,6 +224,36 @@ export async function mount(root, { signal } = {}) {
           a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 1500);
         };
+        const rl = r.rolling12m;
+        const rollBox = rl && rl.finestre > 0
+          ? [
+            h('h4', { class: 'sub-title', text: `Consistenza Rolling 12 mesi (${num(rl.finestre, 0)} finestre mobili)` }),
+            h('div', { class: 'grid-kpi' },
+              kpi('Finestre con Sharpe > 0', pct(rl.pctPositivi, 0), 'stabilità temporale', rl.pctPositivi >= 0.7 ? 'gain' : ''),
+              kpi('Finestre con Sharpe > 1', pct(rl.pctSopra1, 0), 'fasi ad alta efficienza', rl.pctSopra1 >= 0.4 ? 'gain' : ''),
+              kpi('Sharpe mediano 12m', num(rl.sharpeMediano, 2), `min ${num(rl.sharpeMin, 2)} · max ${num(rl.sharpeMax, 2)}`),
+              kpi('Volatilità media 12m', pct(rl.volMedia, 1), 'media rolling annualizzata')),
+          ]
+          : [];
+        const attr = r.attribuzione;
+        const attrBox = attr && ((attr.migliori?.length ?? 0) > 0 || (attr.peggiori?.length ?? 0) > 0)
+          ? [
+            h('h4', { class: 'sub-title', text: 'Attribuzione P&L per titolo (Top 5 contributori vs detrattori)' }),
+            h('div', { class: 'two-col' },
+              table([
+                { label: 'Migliori titoli', value: x => x.titolo },
+                { label: 'P&L netto', num: true, value: x => h('span', { class: 'gain', text: money(x.pnl, cur, 0) }) },
+                { label: 'Trade', num: true, value: x => String(x.operazioni) },
+                { label: 'Win %', num: true, value: x => pct(x.vincenti, 0) },
+              ], attr.migliori ?? [], { emptyText: 'Nessun contributore positivo.' }),
+              table([
+                { label: 'Peggiori titoli', value: x => x.titolo },
+                { label: 'P&L netto', num: true, value: x => h('span', { class: 'loss', text: money(x.pnl, cur, 0) }) },
+                { label: 'Trade', num: true, value: x => String(x.operazioni) },
+                { label: 'Win %', num: true, value: x => pct(x.vincenti, 0) },
+              ], attr.peggiori ?? [], { emptyText: 'Nessun detrattore negativo.' })),
+          ]
+          : [];
         resultBody.replaceChildren(
           h('div', { class: 'hint', text: `${r.mercato} · dal ${date(r.da)} al ${date(r.a)} · capitale ${money(r.capitale, cur, 0)} · eseguito il ${dateTime(r.creato * 1000)}` }),
           h('div', { class: 'hint', text: changesText(r) }),
@@ -184,8 +265,10 @@ export async function mount(root, { signal } = {}) {
           h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'AEGIS (netto di costi e tasse)'), h('span', null, h('i', { class: 'l-bench' }), `${r.benchmark} compra e tieni (lordo)`)),
           table([{ label: '', value: x => x[0] }, { label: 'AEGIS', num: true, value: x => x[1](s) }, { label: `Indice ${r.benchmark}`, num: true, value: x => x[1](b) }], rows),
           ...vsBox,
+          ...rollBox,
           h('p', null, `Commissioni ${money(r.commissioni, cur)} · tasse pagate ${money(r.tasse, cur)} · ribilanciamenti ${num(r.ribilanciamenti, 0)}${typeof r.turnoverAnnuo === 'number' ? ` · turnover ${num(r.turnoverAnnuo, 1)}×/anno · attrito costi+tasse ${pct(r.attritoAnnuo, 1)}/anno` : ''}`, h('span', { class: 'hint', text: ' Stima, da verificare con un commercialista.' })),
           ...monthlyBox,
+          ...attrBox,
           h('h4', { class: 'sub-title', text: 'Rendimenti per anno' }),
           table([{ label: 'Anno', value: y => String(y.anno) }, { label: 'AEGIS', num: true, value: y => h('span', { class: tone(y.aegis), text: pctSigned(y.aegis, 1) }) },
             { label: 'Indice', num: true, value: y => (typeof y.indice === 'number' ? h('span', { class: tone(y.indice), text: pctSigned(y.indice, 1) }) : '—') },
@@ -200,6 +283,7 @@ export async function mount(root, { signal } = {}) {
           { label: 'Periodo', value: r => `${date(r.da)} → ${date(r.a)}` }, { label: 'Capitale', num: true, value: r => money(r.capitale, r.valuta, 0) },
           { label: 'CAGR', num: true, value: r => h('span', { class: tone(r.aegis?.cagr), text: pctSigned(r.aegis?.cagr, 1) }) },
           { label: 'Indice', num: true, value: r => pctSigned(r.indice?.cagr, 1) }, { label: 'Max DD', num: true, value: r => pct(r.aegis?.maxDrawdown, 1) },
+          { label: '', value: r => btn('Confronta', ev => { ev.stopPropagation(); if (!currentResult) { toast('Apri prima un backtest da confrontare.', 'error'); return; } showCompare(currentResult, r); compareBox.scrollIntoView?.({ block: 'nearest' }); }, 'btn-ghost') },
         ], rows, { emptyText: 'Nessun backtest ancora: lanciane uno qui sopra.' });
         t.querySelectorAll?.('tbody tr').forEach((tr, i) => {
           tr.classList.add('clickable'); tr.tabIndex = 0;
@@ -248,18 +332,21 @@ export async function mount(root, { signal } = {}) {
       loadHistory();
       return [form.el, resultCard.el, historyCard.el, out];
     },
-    montecarlo() {
+    montecarlo(paneSig) {
+      const signal = paneSig;
       const anni = textInput({ value: '1', inputmode: 'numeric' });
       const percorsi = textInput({ value: '5000', inputmode: 'numeric' });
       const runner = jobConsole('Distribuzione dei risultati futuri', { emptyText: "Monte Carlo a blocchi sui rendimenti FUORI CAMPIONE dell'ultima calibrazione:\nscenario cattivo (P5), mediano e buono (P95), probabilità di perdita e di cali oltre il 20% e il 35%." });
       const go = () => runner.run('montecarlo', ['--anni', anni.value.trim() || '1', '--percorsi', percorsi.value.trim() || '5000'], signal);
       return [h('div', { class: 'inline-form' }, field('Anni', anni), field('Percorsi', percorsi), btn('Simula', go, 'btn-primary')), runner.el];
     },
-    modello() {
+    modello(paneSig) {
+      const signal = paneSig;
       const runner = jobConsole('Qualità del modello probabilistico', { emptyText: "Misura fuori campione del modello: AUC, Brier, information coefficient, calibrazione per decile\ne rendimento del quintile migliore contro il peggiore." });
       return [h('div', { class: 'inline-form' }, btn('Misura il modello', () => runner.run('modello', [], signal), 'btn-primary')), runner.el];
     },
-    verifica() {
+    verifica(paneSig) {
+      const signal = paneSig;
       const runner = jobConsole('Verifiche automatiche', { emptyText: "Test su mercati sintetici: nessun look-ahead, protezioni nei crolli, nessun vantaggio fittizio sul rumore,\ninvarianti contabili e capacità di sfruttare un momentum reale." });
       return [h('div', { class: 'inline-form' }, btn('Esegui le verifiche', () => runner.run('verifica', [], signal), 'btn-primary')), runner.el];
     },
@@ -325,7 +412,10 @@ const itNum = v => String(Number(v.toFixed(4))).replace('.', ',');
 function readNum(text) {
   const s = String(text).trim().replace(/\s|%/g, '');
   if (!s) return null;
-  const n = Number(s.includes(',') ? s.replace(/\./g, '').replace(',', '.') : s);
+  const p = parseNumber(s);
+  if (p !== null) return p;
+  // Fallback per formato decimale con punto (es. "2.5")
+  const n = Number(s);
   return Number.isFinite(n) ? n : NaN;
 }
 function showValue(type, v) {

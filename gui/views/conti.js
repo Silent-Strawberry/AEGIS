@@ -3,7 +3,7 @@
 // e partono solo quelli che approvi, e solo in modalita' REALE. Le chiavi API restano su questo PC, cifrate.
 import { get, post, marketList, market, isReal } from '../api.js';
 import { h, card, loadInto, table, field, textInput, select, btn, openModal, confirmModal, toast, tabs } from '../ui.js';
-import { num, dateTime, pct } from '../format.js';
+import { num, dateTime, pct, parseNumber, inputNumber } from '../format.js';
 import { money } from '../console.js';
 import { desc } from '../widgets.js';
 
@@ -46,6 +46,10 @@ export async function mount(root, { signal } = {}) {
   root.append(tabs(files.map(m => ({ id: m.file, label: `${m.nome.toUpperCase()}` })), active, id => { active = id; show(); }), body);
   const show = () => {
     const m = files.find(x => x.file === active);
+    if (!m) {
+      body.replaceChildren(h('div', { class: 'empty', text: 'Nessun mercato configurato.' }));
+      return;
+    }
     body.replaceChildren(h('div', { class: 'hint', text: MARKET_TEXT[keyOf(active)] ?? '' }), marketAccounts(m));
   };
 
@@ -142,14 +146,15 @@ export async function mount(root, { signal } = {}) {
 
       // ---- budget e limiti ----
       const lim = card('Budget, limiti di rischio ed esecuzione');
-      const budget = textInput({ value: d.budget ? String(d.budget) : '', placeholder: 'tutto il conto', inputmode: 'decimal' });
-      const maxOrd = textInput({ value: d.maxOrdine ? String(d.maxOrdine) : '', placeholder: 'nessun limite', inputmode: 'decimal' });
+      const budget = textInput({ value: d.budget ? inputNumber(d.budget, 2) : '', placeholder: 'tutto il conto', inputmode: 'decimal' });
+      const maxOrd = textInput({ value: d.maxOrdine ? inputNumber(d.maxOrdine, 2) : '', placeholder: 'nessun limite', inputmode: 'decimal' });
       const maxDay = textInput({ value: d.maxOrdiniGiorno ? String(d.maxOrdiniGiorno) : '', placeholder: 'nessun limite', inputmode: 'numeric' });
-      const collar = textInput({ value: d.limitCollarBps ? String(d.limitCollarBps) : '', placeholder: '0 = mercato (es. 35 = ±0,35%)', inputmode: 'decimal' });
+      const collar = textInput({ value: d.limitCollarBps ? inputNumber(d.limitCollarBps, 2) : '', placeholder: '0 = mercato (es. 35 = ±0,35%)', inputmode: 'decimal' });
       const dupWin = textInput({ value: d.duplicateWindowSec !== undefined ? String(d.duplicateWindowSec) : '300', placeholder: '300s (0 = spento)', inputmode: 'numeric' });
-      const fatFinger = textInput({ value: d.maxPriceDevPct !== undefined ? String(Math.round(d.maxPriceDevPct * 1000) / 10) : '8', placeholder: '8% (0 = spento)', inputmode: 'decimal' });
+      const fatFinger = textInput({ value: d.maxPriceDevPct !== undefined ? inputNumber(Math.round(d.maxPriceDevPct * 1000) / 10, 2) : '8', placeholder: '8% (0 = spento)', inputmode: 'decimal' });
       const staleDays = textInput({ value: d.maxDataAgeDays !== undefined ? String(d.maxDataAgeDays) : '5', placeholder: '5 giorni (0 = spento)', inputmode: 'numeric' });
-      const n = el => { const t = el.value.trim(); return t ? Number(t.replace(/\./g, '').replace(',', '.')) : 0; };
+      const dailyLoss = textInput({ value: d.maxDailyLossPct !== undefined ? inputNumber(Math.round(d.maxDailyLossPct * 1000) / 10, 2) : '5', placeholder: '5% (0 = spento)', inputmode: 'decimal' });
+      const n = el => { const t = el.value.trim(); if (!t) return 0; const v = parseNumber(t); return v === null ? Number.NaN : v; };
       lim.body.append(
         h('div', { class: 'form-grid' },
           field(`Budget massimo per il bot (${cur})`, budget, 'Il bot non userà mai più di questo importo sul conto.'),
@@ -158,10 +163,11 @@ export async function mount(root, { signal } = {}) {
           field('Collar ordine Limit (punti base)', collar, '0 = ordine a mercato. Es. 35 = ordine Limit ±0,35% dal prezzo di riferimento (protegge dallo slippage).'),
           field('Anti-duplicato ordini (secondi)', dupWin, 'Blocca l\'invio duplicato dello stesso ordine entro N secondi (default 300s).'),
           field('Guardia Fat-Finger (deviazione max %)', fatFinger, 'Blocca una proposta se il prezzo broker diverge oltre ±X% dal riferimento (default 8%, 0 = spento).'),
-          field('Stale Data Guard (età max dati, giorni)', staleDays, 'Blocca nuove proposte se l\'ultimo dato storico è più vecchio di N giorni (default 5g, 0 = spento).')),
+          field('Stale Data Guard (età max dati, giorni)', staleDays, 'Blocca nuove proposte se l\'ultimo dato storico è più vecchio di N giorni (default 5g, 0 = spento).'),
+          field('Circuit Breaker perdita giornaliera (%)', dailyLoss, 'Blocca nuovi acquisti se il conto perde oltre -X% nella giornata (default 5%, 0 = spento).')),
         h('div', { class: 'form-actions' }, btn('Salva i limiti', async () => {
-          const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay), limitCollarBps: n(collar), duplicateWindowSec: n(dupWin), maxPriceDevPct: n(fatFinger) / 100, maxDataAgeDays: n(staleDays) };
-          if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec, v.maxPriceDevPct, v.maxDataAgeDays].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
+          const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay), limitCollarBps: n(collar), duplicateWindowSec: n(dupWin), maxPriceDevPct: n(fatFinger) / 100, maxDataAgeDays: n(staleDays), maxDailyLossPct: n(dailyLoss) / 100 };
+          if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec, v.maxPriceDevPct, v.maxDataAgeDays, v.maxDailyLossPct].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
           try { await post('/api/impostazioni', { m: file, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
         }, 'btn-primary')));
       out.push(lim.el);
@@ -248,7 +254,7 @@ export async function mount(root, { signal } = {}) {
       const checks = new Map();
       prop.body.append(table([
         { label: '', value: o => { const c = h('input', { attrs: { type: 'checkbox', 'aria-label': `Seleziona ${o.titolo}` } }); c.checked = o.lato === 'COMPRA' || o.lato === 'VENDI'; c.disabled = !(o.lato === 'COMPRA' || o.lato === 'VENDI'); checks.set(o.id, c); return c; } },
-        { label: 'Azione', value: o => h('span', { class: o.lato === 'COMPRA' ? 'gain' : o.lato === 'VENDI' ? 'loss' : 'warn', text: o.lato }) },
+        { label: 'Azione', value: o => h('span', { class: o.lato === 'COMPRA' ? 'gain' : (o.lato === 'VENDI' || o.lato === 'FAT-FINGER' || o.lato === 'CIRCUIT-BREAKER') ? 'loss' : 'warn', text: o.lato }) },
         { label: 'Titolo', value: o => o.titolo },
         { label: 'Importo', num: true, value: o => money(o.importo, cur) },
         { label: 'Quantità', num: true, value: o => num(o.quantita, o.quantita < 10 ? 6 : 2) },

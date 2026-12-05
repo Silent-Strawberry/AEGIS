@@ -265,13 +265,16 @@ export async function mount(root, { signal } = {}) {
   }
 
   await Promise.all([loadBot(), loadRep(), loadMkt()]);
+  if (signal?.aborted) return;
   loadLive(); loadNews(); loadReal();
   let lastCycle = bot?.ultimoCiclo;
   const t1 = setInterval(async () => {
+    if (signal?.aborted) return;
     await loadBot();
-    if (bot?.ultimoCiclo !== lastCycle) { lastCycle = bot?.ultimoCiclo; await loadRep(); loadLive(); }
+    if (signal?.aborted) return;
+    if (bot?.ultimoCiclo !== lastCycle) { lastCycle = bot?.ultimoCiclo; await loadRep(); if (!signal?.aborted) loadLive(); }
   }, 5000);
-  const t2 = setInterval(loadLive, 60000);
-  const t3 = setInterval(() => { if (!document.hidden) loadNews(); }, 300000);
+  const t2 = setInterval(() => { if (!signal?.aborted) loadLive(); }, 60000);
+  const t3 = setInterval(() => { if (!signal?.aborted && !document.hidden) loadNews(); }, 300000);
   signal?.addEventListener('abort', () => { clearInterval(t1); clearInterval(t2); clearInterval(t3); }, { once: true });
 }

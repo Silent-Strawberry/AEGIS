@@ -32,10 +32,19 @@ pub fn frozen_settings(path: &Path) -> Option<Settings> {
 }
 
 pub fn start(path: &Path, pn: &Panel, st: &Settings, capital: f64, date: Option<String>) -> Result<(), String> {
-    let start = date.unwrap_or_else(|| day_to_date(*pn.days.last().unwrap()));
+    if !capital.is_finite() || capital <= 0.0 {
+        return Err("capitale non valido (deve essere > 0)".into());
+    }
+    let last_day = *pn.days.last().ok_or("nessun dato disponibile per avviare il paper trading")?;
+    let start = date.unwrap_or_else(|| day_to_date(last_day));
     date_to_day(&start).ok_or("data non valida (usa AAAA-MM-GG)")?;
     let ps = PaperState { start: start.clone(), capital, params: st.params.clone(), ensemble: st.ensemble.clone(), settings: Some(st.clone()) };
-    std::fs::write(path, serde_json::to_string_pretty(&ps).unwrap()).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&ps).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     println!("Paper trading avviato dal {start} con capitale {:.2}. Parametri congelati in {}.", capital, path.display());
     println!("Esegui `aegis paper stato` ogni giorno dopo la chiusura per vedere posizioni e ordini.");
     Ok(())
@@ -58,11 +67,13 @@ pub fn status(path: &Path, pn: &Panel, st: &Settings) -> Result<(), String> {
     let sim = Sim { pn, p: &p, ens: &ens, excl: &[], liquidate: false, costs: &st.costs, tax: &st.tax };
     let r = sim.run(t0, pn.n_days(), ps.capital);
     let t = pn.n_days() - 1;
-    let eq = *r.equity.last().unwrap();
+    let eq = r.equity.last().copied().unwrap_or(ps.capital);
+    let cap_safe = ps.capital.max(1e-9);
+    let eq_safe = eq.max(1e-9);
     println!("\n=== AEGIS paper trading: dal {} al {} ===", ps.start, day_to_date(pn.days[t]));
-    println!("Capitale iniziale {:.2} -> valore attuale {:.2} ({})", ps.capital, eq, pct(eq / ps.capital - 1.0));
+    println!("Capitale iniziale {:.2} -> valore attuale {:.2} ({})", ps.capital, eq, pct(eq / cap_safe - 1.0));
     if let Some(b) = r.bench.last() {
-        println!("Benchmark {} nello stesso periodo: {}", st.universe.benchmark, pct(b / ps.capital - 1.0));
+        println!("Benchmark {} nello stesso periodo: {}", st.universe.benchmark, pct(b / cap_safe - 1.0));
     }
     if r.equity.len() > 5 {
         let m = metrics::of_result(&r, &pn.days);
@@ -117,7 +128,7 @@ pub fn status(path: &Path, pn: &Panel, st: &Settings) -> Result<(), String> {
             let f = pn.adj(s, t);
             let last = pn.last[s][t] / f;
             let cur = r.final_positions.iter().find(|x| x.0 == s).map(|x| x.1.qty * f).unwrap_or(0.0);
-            let target_q = if o.target_value <= 0.0 { 0.0 } else { st.costs.shown_qty(o.target_value / last) };
+            let target_q = if o.target_value <= 0.0 || !last.is_finite() || last <= 0.0 { 0.0 } else { st.costs.shown_qty(o.target_value / last) };
             let d = target_q - cur;
             if d.abs() < 1e-9 {
                 continue;
@@ -129,7 +140,7 @@ pub fn status(path: &Path, pn: &Panel, st: &Settings) -> Result<(), String> {
                 crate::analysis::fmt_qty(st.costs.shown_qty(d.abs())),
                 crate::analysis::fmt_qty(target_q),
                 o.target_value,
-                pctu(o.target_value / eq),
+                pctu(o.target_value / eq_safe),
                 if o.age > 0 || !pn.has_bar(s, t) {
                     "  [rinviato: nessuna quotazione valida nell'ultima seduta]"
                 } else {

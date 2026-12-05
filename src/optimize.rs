@@ -265,6 +265,9 @@ fn score_result(pn: &Panel, r: &BtResult, t0: usize, obj: &Objective) -> (f64, M
     if m.n_trades < 10 {
         score -= 1.0; // strategia che non opera: scartata
     }
+    if !score.is_finite() {
+        return (f64::NEG_INFINITY, m);
+    }
     (score, m)
 }
 
@@ -369,7 +372,9 @@ pub fn search(pn: &Panel, st: &Settings, t0: usize, t1: usize, n: usize, seed: u
     let mut best = smoothed;
     best.sort_by(|a, b| b.0.total_cmp(&a.0));
     if verbose {
-        eprintln!("    miglior obiettivo (media vicini): {:.4}", best[0].0);
+        if let Some(first) = best.first() {
+            eprintln!("    miglior obiettivo (media vicini): {:.4}", first.0);
+        }
     }
     best
 }
@@ -401,6 +406,9 @@ fn chain(dst: &mut Vec<f64>, src: &[f64], capital: f64) {
 
 pub fn walk_forward(pn: &Panel, st: &Settings, start: usize, first_test: usize, test_len: usize, n: usize, obj: &Objective, seed: u64, k_ens: usize) -> WalkForward {
     let mut wf = WalkForward { folds: vec![], oos_equity: vec![], oos_bench: vec![], oos_bench_basis: None, oos_default: vec![], oos_days: vec![] };
+    let first_test = first_test.max(1);
+    let test_len = test_len.max(1);
+    let n = n.max(1);
     let end = pn.n_days();
     // Benchmark: compra e tieni CONTINUO su tutto il periodo fuori campione (tassato una sola
     // volta alla fine da `after_tax_cagr`). AEGIS invece viene liquidato a fine di ogni finestra:

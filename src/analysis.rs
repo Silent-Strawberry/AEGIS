@@ -394,9 +394,9 @@ pub struct PositionSizeGuide {
     pub weight: f64,
 }
 
-/// Calcola quante azioni comprare per rischiare al massimo `risk_pct` (es. 0.01 = 1%) con stop a 2*ATR14,
-/// limitando comunque il peso massimo al 25% del capitale.
-pub fn position_sizing_guide(price: f64, atr: f64, capital: f64, risk_pct: f64) -> PositionSizeGuide {
+/// Calcola quante azioni/quote comprare per rischiare al massimo `risk_pct` (es. 0.01 = 1%) con stop a 2*ATR14,
+/// limitando comunque il peso massimo al 25% del capitale. Supporta sia azioni intere sia quote frazionarie (crypto).
+pub fn position_sizing_guide(price: f64, atr: f64, capital: f64, risk_pct: f64, whole_shares: bool) -> PositionSizeGuide {
     if !(price.is_finite() && price > 0.0 && atr.is_finite() && atr > 0.0 && capital > 0.0 && risk_pct > 0.0) {
         return PositionSizeGuide::default();
     }
@@ -406,7 +406,7 @@ pub fn position_sizing_guide(price: f64, atr: f64, capital: f64, risk_pct: f64) 
     let risk_budget = capital * risk_pct;
     let max_notional = capital * 0.25;
     let raw_shares = (risk_budget / risk_per_share).min(max_notional / price);
-    let shares = raw_shares.floor();
+    let shares = if whole_shares { raw_shares.floor() } else { (raw_shares * 1e6).floor() / 1e6 };
     let notional = shares * price;
     let weight = notional / capital;
     PositionSizeGuide { stop_price, stop_dist_pct, shares, notional, weight }
@@ -543,16 +543,7 @@ pub fn copy_trader_portfolios(pn: &Panel, st: &Settings, t: usize) -> Vec<GuruPo
         }
         let m = rets.first().map(|v| v.len()).unwrap_or(0);
         if m >= 15 {
-            let means: Vec<f64> = rets.iter().map(|r| r.iter().sum::<f64>() / m as f64).collect();
-            let mut cov = vec![vec![0.0; n]; n];
-            for i in 0..n {
-                for j in i..n {
-                    let c = (0..m).map(|k| (rets[i][k] - means[i]) * (rets[j][k] - means[j])).sum::<f64>() / (m - 1) as f64;
-                    cov[i][j] = c;
-                    cov[j][i] = c;
-                }
-                cov[i][i] = cov[i][i].max(1e-8);
-            }
+            let (cov, _delta) = crate::engine::ledoit_wolf_cov(&rets);
             crate::engine::hrp_weights_from_cov(&cov)
         } else {
             vec![1.0 / n as f64; n]
@@ -619,9 +610,10 @@ pub fn copy_trader_portfolios(pn: &Panel, st: &Settings, t: usize) -> Vec<GuruPo
 
 /// Correlazione di Pearson tra due serie giornaliere (mappa giorno -> rendimento) sulle date comuni.
 pub fn series_corr_on_common_days(a: &[(i64, f64)], b: &[(i64, f64)], max_days: usize) -> Option<(f64, usize)> {
-    let map_b: std::collections::HashMap<i64, f64> = b.iter().copied().collect();
+    let map_b: std::collections::HashMap<i64, f64> = b.iter().copied().filter(|x| x.1.is_finite()).collect();
     let mut pairs: Vec<(f64, f64)> = a
         .iter()
+        .filter(|x| x.1.is_finite())
         .filter_map(|&(d, ra)| map_b.get(&d).map(|&rb| (ra, rb)))
         .collect();
     if pairs.len() > max_days {
@@ -641,10 +633,11 @@ pub fn series_corr_on_common_days(a: &[(i64, f64)], b: &[(i64, f64)], max_days: 
         va += (x - ma).powi(2);
         vb += (y - mb).powi(2);
     }
-    if va <= 1e-18 || vb <= 1e-18 {
+    if !(va.is_finite() && vb.is_finite() && va > 1e-18 && vb > 1e-18) {
         return None;
     }
-    Some(((cov / (va * vb).sqrt()).clamp(-1.0, 1.0), n))
+    let c = (cov / (va * vb).sqrt()).clamp(-1.0, 1.0);
+    c.is_finite().then_some((c, n))
 }
 
 /// Audit qualita' dati del pannello (stile QuantConnect LEAN): rileva titoli fermi/sospesi
@@ -743,12 +736,12 @@ pub fn analyze(pn: &Panel, st: &Settings, sym: &str) -> Result<(), String> {
     println!("  Buffett/Munger Qualita': {}/3  (R2 trend >= 0.40, volatilita' <= 35%, drawdown 52s >= -25%)", mc.buffett_quality);
     println!("  Paul Tudor Jones SMA200: {}", if mc.tudor_above_sma200 { "OK (sopra SMA200)" } else { "DIFESA (sotto SMA200)" });
     println!("  Minervini VCP (vol 10g/60g): {:.2}{}", mc.vcp_ratio, if mc.vcp_ready { "  [SETUP VCP PRONTO]" } else { "" });
-    let ps = position_sizing_guide(pn.quoted(s, t, px), pn.quoted(s, t, pn.atr[s][t]), st.capital, 0.01);
+    let ps = position_sizing_guide(pn.quoted(s, t, px), pn.quoted(s, t, pn.atr[s][t]), st.capital, 0.01, st.costs.whole_shares);
     if ps.shares > 0.0 {
         println!(
-            "  Position Sizing (rischio 1% su {:.0}): ~{:.0} azioni ({:.0}, peso {:.1}%), stop 2xATR a {:.2} (-{:.1}%)",
+            "  Position Sizing (rischio 1% su {:.0}): ~{} azioni ({:.0}, peso {:.1}%), stop 2xATR a {:.2} (-{:.1}%)",
             st.capital,
-            ps.shares,
+            fmt_qty(ps.shares),
             ps.notional,
             ps.weight * 100.0,
             ps.stop_price,
@@ -771,7 +764,7 @@ pub fn analyze(pn: &Panel, st: &Settings, sym: &str) -> Result<(), String> {
         .collect();
     if rets.len() > 50 {
         let mut r = rets.clone();
-        r.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        r.sort_by(|a, b| a.total_cmp(b));
         let k = (r.len() as f64 * 0.05) as usize;
         let var = r[k];
         let cvar = r[..=k].iter().sum::<f64>() / (k + 1) as f64;
@@ -1088,19 +1081,23 @@ mod tests {
     #[test]
     fn position_sizer_caps_risk_at_one_percent_and_max_weight() {
         // Capitale 10.000, prezzo 100, ATR 2.5 -> stop 2*ATR = 5 (stop a 95), rischio 1% = 100 -> 20 azioni = 2.000 (20%)
-        let g = position_sizing_guide(100.0, 2.5, 10_000.0, 0.01);
+        let g = position_sizing_guide(100.0, 2.5, 10_000.0, 0.01, true);
         assert_eq!(g.shares, 20.0);
         assert!((g.stop_price - 95.0).abs() < 1e-9);
         assert!((g.notional - 2000.0).abs() < 1e-9);
         // ATR piccolissimo (0.1): deve comunque rispettare il cap del 25% del capitale (max 25 azioni)
-        let g2 = position_sizing_guide(100.0, 0.1, 10_000.0, 0.01);
+        let g2 = position_sizing_guide(100.0, 0.1, 10_000.0, 0.01, true);
         assert_eq!(g2.shares, 25.0);
         assert!((g2.weight - 0.25).abs() < 1e-9);
+        // Crypto / quote frazionarie (BTC a 80.000, ATR 2.000, capitale 10.000): non deve restituire 0
+        let g3 = position_sizing_guide(80_000.0, 2_000.0, 10_000.0, 0.01, false);
+        assert!(g3.shares > 0.02 && g3.notional > 1500.0);
     }
 
     #[test]
     fn cross_market_corr_detects_positive_and_negative_links() {
-        let a: Vec<(i64, f64)> = (0..30).map(|i| (i, if i % 2 == 0 { 0.02 } else { -0.01 })).collect();
+        let mut a: Vec<(i64, f64)> = (0..30).map(|i| (i, if i % 2 == 0 { 0.02 } else { -0.01 })).collect();
+        a.push((99, f64::NAN)); // NaN deve essere filtrato senza avvelenare la correlazione
         let b_pos = a.clone();
         let b_neg: Vec<(i64, f64)> = a.iter().map(|&(d, r)| (d, -r)).collect();
         let (cp, n1) = series_corr_on_common_days(&a, &b_pos, 60).unwrap();

@@ -57,6 +57,11 @@ pub struct Metrics {
     pub skewness: f64,
     /// Curtosi in eccesso (excess kurtosis) dei rendimenti giornalieri (code grasse > 0).
     pub kurtosis: f64,
+    /// Probabilistic Sharpe Ratio (Bailey & Lopez de Prado): probabilita' che il vero Sharpe sia > 0,
+    /// corretta per lunghezza campione, asimmetria e code grasse.
+    pub psr: f64,
+    /// Minimum Track Record Length (anni) per confidenza al 95% che il vero Sharpe sia > 0.
+    pub min_track_years: f64,
     /// Payoff Ratio: guadagno medio % / |perdita media %| per operazione.
     pub payoff_ratio: f64,
     /// Expectancy: valore atteso medio % per operazione chiusa.
@@ -91,20 +96,25 @@ pub fn daily_returns(eq: &[f64]) -> Vec<f64> {
 }
 
 pub fn max_drawdown(eq: &[f64]) -> (f64, usize) {
-    let mut peak = f64::MIN;
+    let mut peak = 0.0f64;
     let mut mdd = 0.0;
     let mut peak_i = 0;
     let mut longest = 0;
     for (i, &v) in eq.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
         if v > peak {
             peak = v;
             peak_i = i;
         }
-        let dd = v / peak - 1.0;
-        if dd < mdd {
-            mdd = dd;
+        if peak > 0.0 {
+            let dd = v / peak - 1.0;
+            if dd < mdd {
+                mdd = dd;
+            }
+            longest = longest.max(i - peak_i);
         }
-        longest = longest.max(i - peak_i);
     }
     (mdd, longest)
 }
@@ -116,6 +126,9 @@ pub fn drawdown_episodes(eq: &[f64], min_dd: f64) -> Vec<(usize, usize, Option<u
     let mut trough_i = 0usize;
     let mut depth = 0.0f64;
     for i in 0..eq.len() {
+        if !eq[i].is_finite() {
+            continue;
+        }
         if eq[i] >= eq[peak_i] {
             if depth <= -min_dd {
                 out.push((peak_i, trough_i, Some(i), depth));
@@ -123,7 +136,7 @@ pub fn drawdown_episodes(eq: &[f64], min_dd: f64) -> Vec<(usize, usize, Option<u
             peak_i = i;
             trough_i = i;
             depth = 0.0;
-        } else {
+        } else if eq[peak_i] > 0.0 {
             let d = eq[i] / eq[peak_i] - 1.0;
             if d < depth {
                 depth = d;
@@ -134,7 +147,7 @@ pub fn drawdown_episodes(eq: &[f64], min_dd: f64) -> Vec<(usize, usize, Option<u
     if depth <= -min_dd {
         out.push((peak_i, trough_i, None, depth));
     }
-    out.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| a.3.total_cmp(&b.3));
     out
 }
 
@@ -146,8 +159,8 @@ pub fn from_equity(eq: &[f64], days: &[i64]) -> Metrics {
     let first = eq[0];
     let last = *eq.last().unwrap();
     m.years = ((days[days.len() - 1] - days[0]) as f64 / 365.25).max(1.0 / 252.0);
-    m.total_return = last / first - 1.0;
-    m.cagr = if last > 0.0 { (last / first).powf(1.0 / m.years) - 1.0 } else { -1.0 };
+    m.total_return = if first > 0.0 { last / first - 1.0 } else { 0.0 };
+    m.cagr = if first > 0.0 && last > 0.0 { (last / first).powf(1.0 / m.years) - 1.0 } else { -1.0 };
     let r = daily_returns(eq);
     let n = r.len() as f64;
     let mean = r.iter().sum::<f64>() / n;
@@ -185,6 +198,17 @@ pub fn from_equity(eq: &[f64], days: &[i64]) -> Metrics {
             let m4 = r.iter().map(|&x| ((x - mean) / sd).powi(4)).sum::<f64>() / n;
             m.skewness = m3;
             m.kurtosis = m4 - 3.0;
+            // Probabilistic Sharpe Ratio (PSR, Bailey & Lopez de Prado 2012) con SR giornaliero non annualizzato
+            let sr_1d = mean / sd;
+            let denom_sq = (1.0 - m.skewness * sr_1d + ((m4 - 1.0) / 4.0) * sr_1d * sr_1d).max(1e-9);
+            let z = sr_1d * (n - 1.0).max(1.0).sqrt() / denom_sq.sqrt();
+            m.psr = crate::prob::norm_cdf(z);
+            // Minimum Track Record Length (anni) al 95% (z_95 = 1.64485)
+            if sr_1d > 1e-6 {
+                let z95 = 1.6448536269514722;
+                let min_obs = 1.0 + denom_sq * (z95 / sr_1d).powi(2);
+                m.min_track_years = (min_obs / 252.0).min(99.9);
+            }
         }
     }
     // rendimenti per anno solare
@@ -194,15 +218,21 @@ pub fn from_equity(eq: &[f64], days: &[i64]) -> Metrics {
     for i in 1..eq.len() {
         let y = crate::engine::year_of(days[i]);
         if y != cur_y {
-            yearly.push((cur_y, eq[i - 1] / start_v - 1.0));
+            if start_v > 0.0 {
+                yearly.push((cur_y, eq[i - 1] / start_v - 1.0));
+            }
             start_v = eq[i - 1];
             cur_y = y;
         }
     }
-    yearly.push((cur_y, last / start_v - 1.0));
-    m.worst_year = yearly.iter().map(|x| x.1).fold(f64::MAX, f64::min);
-    m.best_year = yearly.iter().map(|x| x.1).fold(f64::MIN, f64::max);
-    m.pct_pos_years = yearly.iter().filter(|x| x.1 > 0.0).count() as f64 / yearly.len() as f64;
+    if start_v > 0.0 {
+        yearly.push((cur_y, last / start_v - 1.0));
+    }
+    if !yearly.is_empty() {
+        m.worst_year = yearly.iter().map(|x| x.1).fold(f64::MAX, f64::min);
+        m.best_year = yearly.iter().map(|x| x.1).fold(f64::MIN, f64::max);
+        m.pct_pos_years = yearly.iter().filter(|x| x.1 > 0.0).count() as f64 / yearly.len() as f64;
+    }
     m.yearly = yearly;
     // rendimenti per mese solare (anno, mese 1..=12)
     let mut monthly: Vec<(i32, u32, f64)> = Vec::new();
@@ -287,6 +317,62 @@ pub fn ulcer_index(eq: &[f64]) -> f64 {
     (sum_sq / eq.len() as f64).sqrt()
 }
 
+/// Statistiche Rolling a finestra mobile (es. 252 sedute = 12 mesi, stile QuantStats/PyFolio).
+#[derive(Default, Clone, Debug)]
+pub struct RollingStats {
+    pub n_windows: usize,
+    pub pct_pos_sharpe: f64,
+    pub pct_sharpe_above_1: f64,
+    pub median_sharpe: f64,
+    pub min_sharpe: f64,
+    pub max_sharpe: f64,
+    pub avg_vol: f64,
+}
+
+/// Calcola la distribuzione dello Sharpe Ratio e della volatilita' su finestre mobili di `win` sedute
+/// (campionate ogni `step` sedute per efficienza, es. win=252, step=5).
+pub fn rolling_sharpe_stats(eq: &[f64], win: usize, step: usize) -> Option<RollingStats> {
+    let win = win.max(20);
+    let step = step.max(1);
+    if eq.len() <= win + 1 {
+        return None;
+    }
+    let rets: Vec<f64> = eq.windows(2).map(|w| if w[0] > 0.0 { w[1] / w[0] - 1.0 } else { 0.0 }).collect();
+    if rets.len() < win {
+        return None;
+    }
+    let mut sharpes = Vec::new();
+    let mut vols = Vec::new();
+    let mut i = win;
+    while i <= rets.len() {
+        let sl = &rets[i - win..i];
+        let n = sl.len() as f64;
+        let mean = sl.iter().sum::<f64>() / n;
+        let var = sl.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+        let sd = var.sqrt();
+        if sd > 1e-12 && mean.is_finite() {
+            sharpes.push((mean / sd) * 252f64.sqrt());
+            vols.push(sd * 252f64.sqrt());
+        }
+        i += step;
+    }
+    if sharpes.is_empty() {
+        return None;
+    }
+    sharpes.sort_by(|a, b| a.total_cmp(b));
+    let n = sharpes.len();
+    let median = if n % 2 == 0 { 0.5 * (sharpes[n / 2 - 1] + sharpes[n / 2]) } else { sharpes[n / 2] };
+    Some(RollingStats {
+        n_windows: n,
+        pct_pos_sharpe: sharpes.iter().filter(|&&x| x > 0.0).count() as f64 / n as f64,
+        pct_sharpe_above_1: sharpes.iter().filter(|&&x| x > 1.0).count() as f64 / n as f64,
+        median_sharpe: median,
+        min_sharpe: sharpes[0],
+        max_sharpe: sharpes[n - 1],
+        avg_vol: vols.iter().sum::<f64>() / vols.len() as f64,
+    })
+}
+
 /// Drawdown medio e frazione di sedute passate sotto il picco storico (Time Underwater).
 pub fn underwater_stats(eq: &[f64]) -> (f64, f64) {
     if eq.len() < 2 {
@@ -334,17 +420,20 @@ pub fn vs_benchmark(eq: &[f64], bench: &[f64]) -> BenchmarkStats {
     let mut var_b = 0.0;
     let mut act = Vec::with_capacity(rp.len());
     let (mut up_p, mut up_b, mut dn_p, mut dn_b) = (1.0f64, 1.0f64, 1.0f64, 1.0f64);
+    let (mut n_up, mut n_dn) = (0usize, 0usize);
     for (&p, &b) in rp.iter().zip(rb.iter()) {
         cov += (p - mp) * (b - mb);
         var_p += (p - mp).powi(2);
         var_b += (b - mb).powi(2);
         act.push(p - b);
         if b > 0.0 {
-            up_p *= 1.0 + p;
-            up_b *= 1.0 + b;
+            up_p *= (1.0 + p).max(1e-6);
+            up_b *= (1.0 + b).max(1e-6);
+            n_up += 1;
         } else if b < 0.0 {
-            dn_p *= 1.0 + p;
-            dn_b *= 1.0 + b;
+            dn_p *= (1.0 + p).max(1e-6);
+            dn_b *= (1.0 + b).max(1e-6);
+            n_dn += 1;
         }
     }
     let beta = if var_b > 1e-18 { cov / var_b } else { 0.0 };
@@ -354,8 +443,20 @@ pub fn vs_benchmark(eq: &[f64], bench: &[f64]) -> BenchmarkStats {
     let act_sd = (act.iter().map(|x| (x - act_mean).powi(2)).sum::<f64>() / (m - 1.0).max(1.0)).sqrt();
     let tracking_error = act_sd * 252f64.sqrt();
     let info_ratio = if tracking_error > 1e-12 { (act_mean * 252.0) / tracking_error } else { 0.0 };
-    let up_capture = if (up_b - 1.0).abs() > 1e-9 { (up_p - 1.0) / (up_b - 1.0) } else { 0.0 };
-    let down_capture = if (dn_b - 1.0).abs() > 1e-9 { (dn_p - 1.0) / (dn_b - 1.0) } else { 0.0 };
+    let up_capture = if n_up > 0 {
+        let gp = up_p.powf(252.0 / n_up as f64) - 1.0;
+        let gb = up_b.powf(252.0 / n_up as f64) - 1.0;
+        if gb.abs() > 1e-9 { gp / gb } else { 0.0 }
+    } else {
+        0.0
+    };
+    let down_capture = if n_dn > 0 {
+        let gp = dn_p.powf(252.0 / n_dn as f64) - 1.0;
+        let gb = dn_b.powf(252.0 / n_dn as f64) - 1.0;
+        if gb.abs() > 1e-9 { gp / gb } else { 0.0 }
+    } else {
+        0.0
+    };
     BenchmarkStats { beta, alpha_ann, corr, tracking_error, info_ratio, up_capture, down_capture }
 }
 
@@ -412,5 +513,22 @@ mod tests {
         assert!(bs.down_capture < 1.0);
         assert!(!m.monthly.is_empty());
         assert!(m.avg_dd < 0.0 && m.time_underwater_pct > 0.0 && m.time_underwater_pct < 1.0);
+        assert!(m.psr > 0.5 && m.psr <= 1.0);
+    }
+
+    #[test]
+    fn rolling_sharpe_consistent_uptrend() {
+        let mut eq = Vec::with_capacity(400);
+        let mut v = 100.0;
+        for i in 0..400 {
+            v *= 1.0 + if i % 3 == 0 { -0.002 } else { 0.004 };
+            eq.push(v);
+        }
+        let rs = rolling_sharpe_stats(&eq, 100, 5).unwrap();
+        assert!(rs.n_windows >= 50);
+        assert!(rs.pct_pos_sharpe > 0.99);
+        assert!(rs.median_sharpe > 1.0);
+        assert!(rs.min_sharpe <= rs.median_sharpe && rs.median_sharpe <= rs.max_sharpe);
+        assert!(rolling_sharpe_stats(&eq[..10], 100, 5).is_none());
     }
 }

@@ -81,6 +81,11 @@ fn panel_key(st: &Settings) -> String {
 
 type Shared = Arc<Mutex<State>>;
 
+/// Acquisisce il lock sullo stato condiviso recuperando da eventuale poison di un thread isolato.
+fn lock_state(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Codice segreto della sessione: scritto nella pagina servita e richiesto a ogni comando che cambia
 /// qualcosa. Una pagina web di un altro sito aperta nel browser non puo' leggerlo, quindi non puo'
 /// comandare AEGIS (protezione contro le richieste incrociate verso 127.0.0.1).
@@ -105,7 +110,12 @@ fn read_body(req: &mut Request) -> Value {
 const ALLOWED: &[&str] = &["aggiorna", "backtest", "montecarlo", "modello", "verifica", "analizza", "calibra", "paper", "simula"];
 
 fn safe_arg(a: &str) -> bool {
-    !a.is_empty() && a.len() <= 40 && a.chars().all(|c| c.is_ascii_alphanumeric() || "-._^=,:".contains(c))
+    !a.is_empty()
+        && a.len() <= 40
+        && a != "--config"
+        && a != "-c"
+        && !a.starts_with("--config=")
+        && a.chars().all(|c| c.is_ascii_alphanumeric() || "-._^=,:".contains(c))
 }
 
 fn start_job(state: &Shared, file: &str, cmd: &str, args: &[String]) -> Result<u64, String> {
@@ -118,13 +128,29 @@ fn start_job(state: &Shared, file: &str, cmd: &str, args: &[String]) -> Result<u
     if cmd == "paper" && args.first().map(|s| s.as_str()) != Some("avvia") {
         return Err("dalla pagina si puo' solo avviare un nuovo paper trading".into());
     }
-    {
-        let st = state.lock().unwrap();
+    let label = std::iter::once(cmd.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
+    // Prenota atomicamente lo slot del lavoro prima di spawnare il processo (evita avvii doppi concorrenti)
+    let id = {
+        let mut st = lock_state(&state);
         if let Some(j) = st.jobs.iter().find(|j| j.running) {
             return Err(format!("e' gia' in corso: {} (attendi la fine o interrompilo)", j.label));
         }
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        st.next_id += 1;
+        let id = st.next_id;
+        st.jobs.push(Job { id, market: file.to_string(), label: label.clone(), output: String::new(), running: true, code: None, started: Instant::now(), ended: None, child: None });
+        let n = st.jobs.len();
+        if n > 20 {
+            st.jobs.drain(0..n - 20);
+        }
+        id
+    };
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            lock_state(&state).jobs.retain(|j| j.id != id);
+            return Err(e.to_string());
+        }
+    };
     let mut c = Command::new(exe);
     c.arg(cmd).args(args).arg("--config").arg(file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -132,27 +158,26 @@ fn start_job(state: &Shared, file: &str, cmd: &str, args: &[String]) -> Result<u
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = c.spawn().map_err(|e| format!("avvio non riuscito: {e}"))?;
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => {
+            lock_state(&state).jobs.retain(|j| j.id != id);
+            return Err(format!("avvio non riuscito: {e}"));
+        }
+    };
     let out = child.stdout.take();
     let err = child.stderr.take();
-    let label = std::iter::once(cmd.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
-    let id = {
-        let mut st = state.lock().unwrap();
-        st.next_id += 1;
-        let id = st.next_id;
-        st.jobs.push(Job { id, market: file.to_string(), label, output: String::new(), running: true, code: None, started: Instant::now(), ended: None, child: Some(child) });
-        // tiene solo gli ultimi 20 lavori
-        let n = st.jobs.len();
-        if n > 20 {
-            st.jobs.drain(0..n - 20);
+    {
+        let mut st = lock_state(&state);
+        if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
+            j.child = Some(child);
         }
-        id
-    };
+    }
     let pump = |r: Option<Box<dyn Read + Send>>, state: Shared| {
         std::thread::spawn(move || {
             if let Some(r) = r {
                 for line in BufReader::new(r).lines().map_while(Result::ok) {
-                    let mut st = state.lock().unwrap();
+                    let mut st = lock_state(&state);
                     if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
                         if j.output.len() < 2_000_000 {
                             j.output.push_str(&line);
@@ -169,7 +194,7 @@ fn start_job(state: &Shared, file: &str, cmd: &str, args: &[String]) -> Result<u
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(200));
-            let mut st = state2.lock().unwrap();
+            let mut st = lock_state(&state2);
             let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else { return };
             let done = match j.child.as_mut().map(|c| c.try_wait()) {
                 Some(Ok(Some(status))) => Some(status.code().unwrap_or(-1)),
@@ -181,7 +206,7 @@ fn start_job(state: &Shared, file: &str, cmd: &str, args: &[String]) -> Result<u
                 drop(st);
                 let _ = h1.join();
                 let _ = h2.join();
-                let mut st = state2.lock().unwrap();
+                let mut st = lock_state(&state2);
                 if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
                     j.running = false;
                     j.code = Some(code);
@@ -200,7 +225,7 @@ fn start_job(state: &Shared, file: &str, cmd: &str, args: &[String]) -> Result<u
 fn wait_job(state: &Shared, id: u64) -> Option<i32> {
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let st = state.lock().unwrap();
+        let st = lock_state(&state);
         match st.jobs.iter().find(|j| j.id == id) {
             Some(j) if j.running => {}
             Some(j) => return j.code,
@@ -223,11 +248,11 @@ fn run_job_blocking(state: &Shared, file: &str, cmd: &str, args: &[String]) -> R
 
 /// Un giro del bot: per ogni mercato gestito aggiorna i dati e fa avanzare la simulazione che impara.
 fn bot_cycle(state: &Shared) {
-    let markets = state.lock().unwrap().bot.markets.clone();
-    state.lock().unwrap().bot.log("ciclo", "", format!("Ciclo del bot: aggiorno {} mercati", markets.len()));
+    let markets = lock_state(&state).bot.markets.clone();
+    lock_state(&state).bot.log("ciclo", "", format!("Ciclo del bot: aggiorno {} mercati", markets.len()));
     for m in markets {
         {
-            let st = state.lock().unwrap();
+            let st = lock_state(&state);
             if !st.bot.running && !st.bot.run_now {
                 break;
             }
@@ -236,21 +261,21 @@ fn bot_cycle(state: &Shared) {
         let before = crate::bot::read_report(&cfg);
         match run_job_blocking(state, &m, "aggiorna", &[]) {
             Ok(0) => {}
-            Ok(c) => state.lock().unwrap().bot.log("errore", &m, format!("aggiornamento dei dati terminato con codice {c}")),
+            Ok(c) => lock_state(&state).bot.log("errore", &m, format!("aggiornamento dei dati terminato con codice {c}")),
             Err(e) => {
-                state.lock().unwrap().bot.log("errore", &m, format!("aggiornamento dei dati: {e}"));
+                lock_state(&state).bot.log("errore", &m, format!("aggiornamento dei dati: {e}"));
                 continue;
             }
         }
         if crate::learn::load_state(&cfg).is_none() {
-            state.lock().unwrap().bot.log("info", &m, "nessuna simulazione avviata per questo mercato: avviala dalla vista Simulazione");
+            lock_state(&state).bot.log("info", &m, "nessuna simulazione avviata per questo mercato: avviala dalla vista Simulazione");
             continue;
         }
         match run_job_blocking(state, &m, "simula", &["--continua".to_string()]) {
             Ok(0) => {
                 if let Some(after) = crate::bot::read_report(&cfg) {
                     let evs = crate::bot::diff_events(before.as_ref(), &after);
-                    let mut st = state.lock().unwrap();
+                    let mut st = lock_state(&state);
                     if evs.is_empty() {
                         st.bot.log("info", &m, format!("nessuna nuova operazione; valore {:.2} {}", after["valore"].as_f64().unwrap_or(0.0), after["valuta"].as_str().unwrap_or("")));
                     }
@@ -259,17 +284,17 @@ fn bot_cycle(state: &Shared) {
                     }
                 }
             }
-            Ok(c) => state.lock().unwrap().bot.log("errore", &m, format!("simulazione terminata con codice {c}")),
-            Err(e) => state.lock().unwrap().bot.log("errore", &m, format!("simulazione: {e}")),
+            Ok(c) => lock_state(&state).bot.log("errore", &m, format!("simulazione terminata con codice {c}")),
+            Err(e) => lock_state(&state).bot.log("errore", &m, format!("simulazione: {e}")),
         }
         // conto reale: prepara gli ordini, che partono solo dopo l'approvazione dell'utente
         if crate::live::load(&cfg).attivo && !crate::gui_api::is_real() {
-            state.lock().unwrap().bot.log("info", &m, "conto reale attivo ma AEGIS e' in SIMULAZIONE: nessun ordine preparato");
+            lock_state(&state).bot.log("info", &m, "conto reale attivo ma AEGIS e' in SIMULAZIONE: nessun ordine preparato");
         } else if crate::live::load(&cfg).attivo {
             match crate::live::propose(&cfg) {
-                Ok(s) if !s.proposte.is_empty() => state.lock().unwrap().bot.log("reale", &m, format!("{} ordini da approvare nella vista Conto reale", s.proposte.len())),
-                Ok(_) => state.lock().unwrap().bot.log("reale", &m, "conto reale gia' allineato al bot: nessun ordine"),
-                Err(e) => state.lock().unwrap().bot.log("errore", &m, format!("conto reale: {e}")),
+                Ok(s) if !s.proposte.is_empty() => lock_state(&state).bot.log("reale", &m, format!("{} ordini da approvare nella vista Conto reale", s.proposte.len())),
+                Ok(_) => lock_state(&state).bot.log("reale", &m, "conto reale gia' allineato al bot: nessun ordine"),
+                Err(e) => lock_state(&state).bot.log("errore", &m, format!("conto reale: {e}")),
             }
         }
     }
@@ -287,7 +312,7 @@ fn bot_loop(state: Shared) {
             }
         }
         let due = {
-            let mut st = state.lock().unwrap();
+            let mut st = lock_state(&state);
             let b = &mut st.bot;
             let due = !b.in_cycle && (b.run_now || (b.running && b.next_cycle.map(|n| Instant::now() >= n).unwrap_or(true)));
             if due {
@@ -299,7 +324,7 @@ fn bot_loop(state: Shared) {
             continue;
         }
         bot_cycle(&state);
-        let mut st = state.lock().unwrap();
+        let mut st = lock_state(&state);
         let b = &mut st.bot;
         b.in_cycle = false;
         b.run_now = false;
@@ -309,7 +334,7 @@ fn bot_loop(state: Shared) {
 }
 
 fn bot_status(state: &Shared) -> Value {
-    let st = state.lock().unwrap();
+    let st = lock_state(&state);
     let mut v = st.bot.to_json();
     v["tuttiMercati"] = json!(crate::markets()
         .into_iter()
@@ -341,8 +366,11 @@ fn live_json(file: &str) -> Result<Value, String> {
         tot += qty * px;
         tot_prev += qty * prev;
         tot_sim += qty * sim_px;
-        rows.push(json!({ "titolo": sym, "azioni": qty, "prezzoMedio": p["prezzoMedio"], "chiusura": sim_px, "live": px, "variazioneOggi": px / prev - 1.0,
-            "valore": qty * px, "pnl": px / p["prezzoMedio"].as_f64().unwrap_or(px) - 1.0, "inDiretta": live.is_some() }));
+        let avg_px = p["prezzoMedio"].as_f64().filter(|x| x.is_finite() && *x > 0.0).unwrap_or(px);
+        let var_oggi = if prev.is_finite() && prev > 0.0 { px / prev - 1.0 } else { 0.0 };
+        let pnl_pct = if avg_px.is_finite() && avg_px > 0.0 { px / avg_px - 1.0 } else { 0.0 };
+        rows.push(json!({ "titolo": sym, "azioni": qty, "prezzoMedio": p["prezzoMedio"], "chiusura": sim_px, "live": px, "variazioneOggi": var_oggi,
+            "valore": qty * px, "pnl": pnl_pct, "inDiretta": live.is_some() }));
     }
     let cash = rep["liquidita"].as_f64().unwrap_or(0.0);
     Ok(json!({ "posizioni": rows, "valoreLive": cash + tot, "valoreChiusura": cash + tot_sim, "pnlOggi": tot - tot_prev, "liquidita": cash,
@@ -371,7 +399,7 @@ fn panel_for(state: &Shared, file: &str, frozen: bool) -> Result<(Arc<Panel>, Se
     }
     let key = panel_key(&st);
     let cached = |state: &Shared| -> Option<Arc<Panel>> {
-        let s = state.lock().unwrap();
+        let s = lock_state(&state);
         s.cache.get(&key).filter(|(at, _)| at.elapsed() < Duration::from_secs(600)).map(|(_, pn)| pn.clone())
     };
     if let Some(pn) = cached(state) {
@@ -382,7 +410,7 @@ fn panel_for(state: &Shared, file: &str, frozen: bool) -> Result<(Arc<Panel>, Se
         return Ok((pn, st)); // preparato da un'altra richiesta mentre si aspettava
     }
     let pn = Arc::new(crate::prepare(&st, false)?);
-    state.lock().unwrap().cache.insert(key, (Instant::now(), pn.clone()));
+    lock_state(&state).cache.insert(key, (Instant::now(), pn.clone()));
     Ok((pn, st))
 }
 
@@ -424,6 +452,8 @@ fn paper_json(state: &Shared, file: &str) -> Result<Value, String> {
     let r = Sim { pn, p: &p, ens: &ens, excl: &[], liquidate: false, costs: &st.costs, tax: &st.tax }.run(t0, pn.n_days(), ps.capital);
     let t = pn.n_days() - 1;
     let eq = *r.equity.last().unwrap_or(&ps.capital);
+    let eq_safe = eq.max(1e-9);
+    let cap_safe = ps.capital.max(1e-9);
     let bench = r.bench.last().copied();
     let m = (r.equity.len() > 5).then(|| metrics::of_result(&r, &pn.days));
     let mut pos: Vec<Value> = r
@@ -432,10 +462,10 @@ fn paper_json(state: &Shared, file: &str) -> Result<Value, String> {
         .map(|(s, q)| {
             let fa = pn.adj(*s, t);
             let last = pn.last[*s][t];
-            let avg = q.cost / q.qty;
+            let avg = q.cost / q.qty.max(1e-12);
             json!({
                 "titolo": pn.syms[*s], "azioni": q.qty * fa, "prezzoMedio": avg / fa, "ultimo": last / fa,
-                "valore": q.qty * last, "pnl": last / avg - 1.0, "peso": q.qty * last / eq,
+                "valore": q.qty * last, "pnl": if avg > 0.0 { last / avg - 1.0 } else { 0.0 }, "peso": q.qty * last / eq_safe,
                 "stop": if q.stop > 0.0 { Some(q.stop / fa) } else { None },
             })
         })
@@ -447,14 +477,14 @@ fn paper_json(state: &Shared, file: &str) -> Result<Value, String> {
         let fa = pn.adj(s, t);
         let last = pn.last[s][t] / fa;
         let cur = r.final_positions.iter().find(|x| x.0 == s).map(|x| x.1.qty * fa).unwrap_or(0.0);
-        let target_q = if o.target_value <= 0.0 { 0.0 } else { st.costs.shown_qty(o.target_value / last) };
+        let target_q = if o.target_value <= 0.0 || !last.is_finite() || last <= 0.0 { 0.0 } else { st.costs.shown_qty(o.target_value / last) };
         let d = target_q - cur;
         if d.abs() < 1e-9 {
             continue;
         }
         orders.push(json!({
             "lato": if d > 0.0 { "COMPRA" } else { "VENDI" }, "titolo": pn.syms[s], "azioni": d.abs(),
-            "obiettivo": target_q, "valore": o.target_value, "peso": o.target_value / eq, "motivo": o.reason.name(),
+            "obiettivo": target_q, "valore": o.target_value, "peso": o.target_value / eq_safe, "motivo": o.reason.name(),
             "rinviato": o.age > 0 || !pn.has_bar(s, t),
         }));
     }
@@ -477,7 +507,7 @@ fn paper_json(state: &Shared, file: &str) -> Result<Value, String> {
     let sells: Vec<_> = r.trades.iter().filter(|x| !x.buy).collect();
     Ok(json!({
         "attivo": true, "inizio": ps.start, "fine": day_to_date(pn.days[t]), "capitale": ps.capital, "valore": eq,
-        "rendimento": eq / ps.capital - 1.0, "benchmarkRendimento": bench.map(|b| b / ps.capital - 1.0),
+        "rendimento": eq / cap_safe - 1.0, "benchmarkRendimento": bench.map(|b| b / cap_safe - 1.0),
         "liquidita": r.final_cash, "commissioni": r.fees, "tasse": r.taxes, "zainetto": r.loss_carry.max(0.0),
         "maxDrawdown": m.as_ref().map(|m| m.max_dd), "vendite": sells.len(), "venditeInProfitto": sells.iter().filter(|x| x.pnl > 0.0).count(),
         "posizioni": pos, "ordini": orders, "operazioni": trades, "curva": curve, "mercato": market_json(pn, &st),
@@ -493,7 +523,8 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
     let t0 = pn.day_index(date_to_day(&st.backtest_start).unwrap_or(0)).min(t);
     let r = Sim { pn, p, ens: &st.ensemble, excl: &[], liquidate: false, costs: &st.costs, tax: &st.tax }.run(t0, pn.n_days(), st.capital);
     let eq = *r.equity.last().unwrap_or(&st.capital);
-    let k = capital / eq.max(1e-9);
+    let eq_safe = eq.max(1e-9);
+    let k = capital / eq_safe;
     let mut rows: Vec<(usize, f64)> = r.final_positions.iter().map(|(s, q)| (*s, q.qty * pn.last[*s][t])).collect();
     rows.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut invested = 0.0;
@@ -503,11 +534,12 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
             let q = &r.final_positions.iter().find(|x| x.0 == *s).unwrap().1;
             let fa = pn.adj(*s, t);
             let px = pn.last[*s][t];
+            let avg = q.cost / q.qty.max(1e-12);
             let ss = sym_stats(pn, &st, *s, t);
             invested += v;
             json!({
-                "titolo": pn.syms[*s], "peso": v / eq, "valore": v * k, "azioni": st.costs.shown_qty(q.qty * fa * k), "prezzo": px / fa,
-                "stop": if q.stop > 0.0 { Some(q.stop / fa) } else { None }, "guadagno": px / (q.cost / q.qty) - 1.0,
+                "titolo": pn.syms[*s], "peso": v / eq_safe, "valore": v * k, "azioni": st.costs.shown_qty(q.qty * fa * k), "prezzo": px / fa,
+                "stop": if q.stop > 0.0 { Some(q.stop / fa) } else { None }, "guadagno": if avg > 0.0 { px / avg - 1.0 } else { 0.0 },
                 "pSu": ss.p_abs, "pRel": ss.p_rel, "conferme": crate::engine::n_confirm(pn, *s, t), "confermeMax": crate::engine::N_CONFIRM,
             })
         })
@@ -516,14 +548,15 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
     for o in &r.pending {
         let s = o.s;
         let px = pn.last[s][t];
+        let qpx = px / pn.adj(s, t);
         let cur_v = r.final_positions.iter().find(|x| x.0 == s).map(|x| x.1.qty * px).unwrap_or(0.0);
         let delta = (o.target_value - cur_v) * k;
-        if delta.abs() < 1e-6 {
+        if delta.abs() < 1e-6 || !qpx.is_finite() || qpx <= 0.0 {
             continue;
         }
         orders.push(json!({
-            "lato": if delta > 0.0 { "COMPRA" } else { "VENDI" }, "titolo": pn.syms[s], "azioni": st.costs.shown_qty(delta.abs() / (px / pn.adj(s, t))),
-            "valore": delta.abs(), "pesoObiettivo": o.target_value / eq, "motivo": o.reason.name(), "rinviato": o.age > 0 || !pn.has_bar(s, t),
+            "lato": if delta > 0.0 { "COMPRA" } else { "VENDI" }, "titolo": pn.syms[s], "azioni": st.costs.shown_qty(delta.abs() / qpx),
+            "valore": delta.abs(), "pesoObiettivo": o.target_value / eq_safe, "motivo": o.reason.name(), "rinviato": o.age > 0 || !pn.has_bar(s, t),
         }));
     }
     let ens_score = |o: usize| -> f64 {
@@ -561,23 +594,54 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
     let ph = crate::analysis::portfolio_health(pn, t, &pw);
     let inv_frac = invested / eq.max(1e-9);
     let stress = crate::analysis::portfolio_stress_scenarios(ph.beta_bench, inv_frac, capital);
-    // Open Risk (Tudor Jones / Minervini): perdita stimata se tutte le posizioni con stop toccassero lo stop oggi
+    // Open Risk (Tudor Jones / Minervini) + Stima fiscale latente & Tax-Loss Harvesting Italia
     let mut stop_risk_amt = 0.0;
     let mut stop_count = 0usize;
+    let mut unrl_gain = 0.0;
+    let mut unrl_loss = 0.0;
+    let mut tlh_candidates: Vec<Value> = Vec::new();
+    let tax_rate = if st.tax.enabled { st.tax.rate } else { 0.0 };
     for &(s, v) in &rows {
         if let Some((_, q)) = r.final_positions.iter().find(|x| x.0 == s) {
             if q.stop > 0.0 && pn.last[s][t] > q.stop {
                 stop_risk_amt += ((pn.last[s][t] - q.stop) / pn.last[s][t]) * (v * k);
                 stop_count += 1;
             }
+            let pnl_amt = (v - q.cost) * k;
+            let pnl_pct = if q.cost > 1e-9 { v / q.cost - 1.0 } else { 0.0 };
+            if pnl_amt >= 0.0 {
+                unrl_gain += pnl_amt;
+            } else {
+                unrl_loss += pnl_amt;
+                if pnl_pct <= -0.05 && pnl_amt.abs() >= 25.0 {
+                    tlh_candidates.push(json!({
+                        "titolo": pn.syms[s],
+                        "perditaPct": pnl_pct,
+                        "perditaImporto": pnl_amt,
+                        "risparmioFiscale": pnl_amt.abs() * tax_rate,
+                    }));
+                }
+            }
         }
     }
+    let zainetto_scaled = r.loss_carry.max(0.0) * k;
+    let imponibile_oggi = (unrl_gain + unrl_loss - zainetto_scaled).max(0.0);
+    let imposta_stimata = imponibile_oggi * tax_rate;
     let dq = crate::analysis::data_quality_audit(pn, st.weekdays_only);
     Ok(json!({
         "capitale": capital, "posizioni": pos, "ordini": orders, "gruppi": groups, "protezioni": prot,
         "investito": inv_frac, "liquidita": 1.0 - inv_frac, "prossimoRibilanciamento": next,
         "ensemble": st.ensemble.len() + 1, "orizzonte": st.model_horizon, "mercato": market_json(pn, &st),
         "auditDati": { "totaleTitoli": dq.n_symbols, "fermi": dq.stale_symbols, "saltiAnomali": dq.spike_symbols },
+        "fiscoLatente": {
+            "attivo": st.tax.enabled,
+            "aliquota": tax_rate,
+            "plusLatenti": unrl_gain,
+            "minusLatenti": unrl_loss,
+            "zainetto": zainetto_scaled,
+            "impostaStimataOggi": imposta_stimata,
+            "candidatiTlh": tlh_candidates,
+        },
         "saluteMercato": {
             "attivi": mi.n_active, "sopraSma200": mi.pct_above_sma200, "vicinoMax52s": mi.pct_near_high,
             "drawdownForte": mi.pct_deep_dd, "stage2": mi.pct_stage2, "fallingKnife": mi.pct_falling_knife,
@@ -650,7 +714,10 @@ fn reply_json(req: Request, code: u16, v: &Value) {
     let resp = Response::from_string(body)
         .with_status_code(code)
         .with_header(header("Content-Type", "application/json; charset=utf-8"))
-        .with_header(header("Cache-Control", "no-store"));
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header("Referrer-Policy", "no-referrer"));
     let _ = req.respond(resp);
 }
 
@@ -673,16 +740,26 @@ fn handle(mut req: Request, state: Shared) {
     let path = url.split('?').next().unwrap_or("/").to_string();
     let q = query(&url);
     let method = req.method().clone();
-    // solo richieste dirette a questo PC (blocca il "DNS rebinding")
-    let host_ok = req.headers().iter().find(|h| h.field.equiv("Host")).map(|h| {
-        let v = h.value.as_str();
-        v.starts_with("127.0.0.1:") || v.starts_with("localhost:") || v == "127.0.0.1" || v == "localhost"
-    });
-    if host_ok == Some(false) {
+    // solo richieste dirette a questo PC (blocca il "DNS rebinding" e richieste prive di Host)
+    let expected_port = *PORT.get().unwrap_or(&0);
+    let host_ok = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Host"))
+        .map(|h| {
+            let v = h.value.as_str();
+            if expected_port > 0 {
+                v == format!("127.0.0.1:{expected_port}") || v == format!("localhost:{expected_port}") || v == "127.0.0.1" || v == "localhost"
+            } else {
+                v.starts_with("127.0.0.1:") || v.starts_with("localhost:") || v == "127.0.0.1" || v == "localhost"
+            }
+        })
+        .unwrap_or(false);
+    if !host_ok {
         let _ = req.respond(Response::from_string("host non ammesso").with_status_code(403));
         return;
     }
-    if method == Method::Post {
+    if method != Method::Get && method != Method::Head {
         let tok = req.headers().iter().find(|h| h.field.equiv("X-AEGIS-Token")).map(|h| h.value.as_str().to_string());
         if tok.as_deref() != Some(token()) {
             reply_err(req, 403, "richiesta non autorizzata: ricarica la pagina di AEGIS");
@@ -696,6 +773,9 @@ fn handle(mut req: Request, state: Shared) {
                 let resp = Response::from_string(body)
                     .with_header(header("Content-Type", ct))
                     .with_header(header("Cache-Control", "no-store"))
+                    .with_header(header("X-Content-Type-Options", "nosniff"))
+                    .with_header(header("X-Frame-Options", "DENY"))
+                    .with_header(header("Referrer-Policy", "no-referrer"))
                     .with_header(header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"));
                 let _ = req.respond(resp);
             }
@@ -711,10 +791,13 @@ fn handle(mut req: Request, state: Shared) {
         (Method::Get, "/api/guida") => Ok(json!({ "testo": crate::HELP })),
         (Method::Get, "/api/mercato") => market_file(&q).and_then(|m| panel_for(&state, &m, false).map(|(pn, st)| market_json(&pn, &st))),
         (Method::Get, "/api/paper") => market_file(&q).and_then(|m| paper_json(&state, &m)),
-        (Method::Get, "/api/segnali") => market_file(&q).and_then(|m| signals_json(&state, &m, q.get("capitale").and_then(|c| crate::parse_num(c)))),
+        (Method::Get, "/api/segnali") => market_file(&q).and_then(|m| signals_json(&state, &m, q.get("capitale").and_then(|c| crate::parse_num(c)).filter(|c| c.is_finite() && *c > 0.0))),
         (Method::Get, "/api/screener") => market_file(&q).and_then(|m| {
             let (pn, st) = panel_for(&state, &m, false)?;
-            let t = pn.n_days().saturating_sub(1);
+            if pn.n_days() == 0 {
+                return Err("nessun dato disponibile per questo mercato".into());
+            }
+            let t = pn.n_days() - 1;
             let (leaders, trapped) = crate::analysis::universe_screener(&pn, &st, t);
             let map_row = |r: crate::analysis::ScreenerRow| {
                 json!({
@@ -731,7 +814,10 @@ fn handle(mut req: Request, state: Shared) {
         }),
         (Method::Get, "/api/maestri") => market_file(&q).and_then(|m| {
             let (pn, st) = panel_for(&state, &m, false)?;
-            let t = pn.n_days().saturating_sub(1);
+            if pn.n_days() == 0 {
+                return Err("nessun dato disponibile per questo mercato".into());
+            }
+            let t = pn.n_days() - 1;
             let list = crate::analysis::copy_trader_portfolios(&pn, &st, t);
             Ok(json!({
                 "valuta": if st.base_currency.is_empty() { "USD" } else { st.base_currency.as_str() },
@@ -752,7 +838,10 @@ fn handle(mut req: Request, state: Shared) {
                     continue;
                 }
                 if let Ok((pn, st)) = panel_for(&state, file, false) {
-                    let t = pn.n_days().saturating_sub(1);
+                    if pn.n_days() == 0 || pn.n_sym() == 0 {
+                        continue;
+                    }
+                    let t = pn.n_days() - 1;
                     if vix_now.is_nan() && pn.vix[t].is_finite() {
                         vix_now = pn.vix[t];
                     }
@@ -816,7 +905,7 @@ fn handle(mut req: Request, state: Shared) {
             let v = read_body(&mut req);
             let m = v["modo"].as_str().unwrap_or("").to_string();
             crate::gui_api::set_mode(&m).map(|_| {
-                state.lock().unwrap().bot.log("modo", "", if m == "reale" { "Passato a REALE: gli ordini dei conti attivi possono essere approvati e inviati" } else { "Passato a SIMULAZIONE: nessun ordine reale" });
+                lock_state(&state).bot.log("modo", "", if m == "reale" { "Passato a REALE: gli ordini dei conti attivi possono essere approvati e inviati" } else { "Passato a SIMULAZIONE: nessun ordine reale" });
                 json!({ "ok": true, "modo": m })
             })
         }
@@ -853,7 +942,7 @@ fn handle(mut req: Request, state: Shared) {
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             market_file(&mq).and_then(|m| {
                 crate::gui_api::save_settings(Path::new(&m), &v)?;
-                state.lock().unwrap().bot.log("config", &m, format!("impostazioni salvate: {}", v["sezione"].as_str().unwrap_or("")));
+                lock_state(&state).bot.log("config", &m, format!("impostazioni salvate: {}", v["sezione"].as_str().unwrap_or("")));
                 Ok(json!({ "ok": true }))
             })
         }
@@ -876,7 +965,10 @@ fn handle(mut req: Request, state: Shared) {
                     continue;
                 }
                 if let Ok((pn, st)) = panel_for(&state, file, false) {
-                    let t = pn.n_days().saturating_sub(1);
+                    if pn.n_days() == 0 {
+                        continue;
+                    }
+                    let t = pn.n_days() - 1;
                     let mi = crate::analysis::market_internals(&pn, &st, t);
                     let (leaders, _) = crate::analysis::universe_screener(&pn, &st, t);
                     let top: Vec<String> = leaders.iter().take(3).map(|r| format!("{}{}", r.symbol, if r.vcp_ready { "*" } else { "" })).collect();
@@ -899,7 +991,7 @@ fn handle(mut req: Request, state: Shared) {
             let v = read_body(&mut req);
             let b = v["broker"].as_str().unwrap_or("").to_string();
             crate::broker::save_keys(&b, v["chiave"].as_str().unwrap_or(""), v["segreto"].as_str().unwrap_or("")).and_then(|_| {
-                state.lock().unwrap().bot.log("reale", "", format!("chiavi API salvate per {b} (cifrate su questo PC)"));
+                lock_state(&state).bot.log("reale", "", format!("chiavi API salvate per {b} (cifrate su questo PC)"));
                 crate::broker::account(&b).map(|a| json!({ "ok": true, "valore": a.equity, "valuta": a.currency })).or_else(|e| Ok(json!({ "ok": false, "errore": e })))
             })
         }
@@ -912,18 +1004,19 @@ fn handle(mut req: Request, state: Shared) {
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             market_file(&mq).and_then(|m| {
                 let cfg = PathBuf::from(&m);
-                let mut s = crate::live::load(&cfg);
-                if let Some(b) = v["broker"].as_str() {
-                    if crate::broker::brokers_for(&m).contains(&b) && b != s.broker {
-                        s.broker = b.to_string();
-                        s.attivo = false; // cambiando conto la modalita' reale va riattivata
-                        s.proposte.clear();
+                crate::live::with_state_mut(&cfg, |s| {
+                    if let Some(b) = v["broker"].as_str() {
+                        if crate::broker::brokers_for(&m).contains(&b) && b != s.broker {
+                            s.broker = b.to_string();
+                            s.attivo = false; // cambiando conto la modalita' reale va riattivata
+                            s.proposte.clear();
+                        }
                     }
-                }
-                if let Some(x) = v["budget"].as_f64() {
-                    s.budget = x.max(0.0);
-                }
-                crate::live::save(&cfg, &s).map(|_| json!({ "ok": true }))
+                    if let Some(x) = v["budget"].as_f64().filter(|x| x.is_finite()) {
+                        s.budget = x.max(0.0);
+                    }
+                    Ok(json!({ "ok": true }))
+                })
             })
         }
         (Method::Post, "/api/reale/modalita") => {
@@ -931,22 +1024,26 @@ fn handle(mut req: Request, state: Shared) {
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             market_file(&mq).and_then(|m| {
                 let cfg = PathBuf::from(&m);
-                let mut s = crate::live::load(&cfg);
                 let on = v["attivo"].as_bool().unwrap_or(false);
-                let real = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
-                if on && real && v["conferma"].as_str() != Some("ATTIVA") {
-                    return Err("per usare soldi veri scrivi ATTIVA in maiuscolo".into());
-                }
-                if on && !crate::broker::has_keys(&s.broker) {
-                    return Err("inserisci prima le chiavi API del conto".into());
-                }
-                s.attivo = on;
-                if !on {
-                    s.proposte.clear();
-                }
-                crate::live::save(&cfg, &s)?;
-                let msg = if on { format!("modalita' REALE attivata su {} ({})", s.broker, if real { "soldi veri" } else { "conto di prova" }) } else { "modalita' reale disattivata".to_string() };
-                state.lock().unwrap().bot.log("reale", &m, msg);
+                let msg = crate::live::with_state_mut(&cfg, |s| {
+                    let real = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
+                    if on && real && v["conferma"].as_str() != Some("ATTIVA") {
+                        return Err("per usare soldi veri scrivi ATTIVA in maiuscolo".into());
+                    }
+                    if on && !crate::broker::has_keys(&s.broker) {
+                        return Err("inserisci prima le chiavi API del conto".into());
+                    }
+                    s.attivo = on;
+                    if !on {
+                        s.proposte.clear();
+                    }
+                    Ok(if on {
+                        format!("modalita' REALE attivata su {} ({})", s.broker, if real { "soldi veri" } else { "conto di prova" })
+                    } else {
+                        "modalita' reale disattivata".to_string()
+                    })
+                })?;
+                lock_state(&state).bot.log("reale", &m, msg);
                 Ok(json!({ "ok": true }))
             })
         }
@@ -966,7 +1063,7 @@ fn handle(mut req: Request, state: Shared) {
                         return Err("AEGIS e' in SIMULAZIONE: passa a REALE con l'interruttore in alto per inviare ordini".to_string());
                     }
                     let done = crate::live::approve(Path::new(&m), &ids)?;
-                    let mut st = state.lock().unwrap();
+                    let mut st = lock_state(&state);
                     for r in &done {
                         st.bot.log(if r.esito == "INVIATO" { "reale" } else { "errore" }, &m, format!("ordine {} {} {} ({:.2}): {} {}", r.lato, r.titolo, r.broker, r.importo, r.esito, r.dettaglio));
                     }
@@ -981,7 +1078,7 @@ fn handle(mut req: Request, state: Shared) {
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             market_file(&mq).and_then(|m| {
                 let r = crate::live::kill(Path::new(&m));
-                state.lock().unwrap().bot.log("kill", &m, format!("KILL-SWITCH del conto reale: {}", r.clone().unwrap_or_else(|e| e)));
+                lock_state(&state).bot.log("kill", &m, format!("KILL-SWITCH del conto reale: {}", r.clone().unwrap_or_else(|e| e)));
                 r.map(|x| json!({ "ok": true, "messaggio": x }))
             })
         }
@@ -992,7 +1089,7 @@ fn handle(mut req: Request, state: Shared) {
             let all: Vec<String> = crate::markets().into_iter().map(|x| x.1).collect();
             let chosen: Vec<String> = v["mercati"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).filter(|m| all.contains(m)).collect()).unwrap_or_default();
             let with_sim = markets_with_sim();
-            let mut st = state.lock().unwrap();
+            let mut st = lock_state(&state);
             let b = &mut st.bot;
             if !chosen.is_empty() {
                 b.markets = chosen;
@@ -1014,14 +1111,14 @@ fn handle(mut req: Request, state: Shared) {
             }
         }
         (Method::Post, "/api/bot/pausa") => {
-            let mut st = state.lock().unwrap();
+            let mut st = lock_state(&state);
             st.bot.running = false;
             st.bot.log("pausa", "", "Bot in pausa: nessun nuovo ciclo finche' non lo riavvii");
             Ok(json!({ "ok": true }))
         }
         (Method::Post, "/api/bot/ciclo") => {
             let with_sim = markets_with_sim();
-            let mut st = state.lock().unwrap();
+            let mut st = lock_state(&state);
             if st.bot.markets.is_empty() {
                 st.bot.markets = with_sim;
             }
@@ -1029,7 +1126,7 @@ fn handle(mut req: Request, state: Shared) {
             Ok(json!({ "ok": true }))
         }
         (Method::Post, "/api/bot/kill") => {
-            let mut st = state.lock().unwrap();
+            let mut st = lock_state(&state);
             st.bot.running = false;
             st.bot.run_now = false;
             for j in st.jobs.iter_mut().filter(|j| j.running) {
@@ -1040,22 +1137,24 @@ fn handle(mut req: Request, state: Shared) {
             }
             st.bot.log("kill", "", "KILL-SWITCH: bot fermato e comandi in corso interrotti");
             drop(st);
+            let _ = crate::gui_api::set_mode("simulazione");
             for (_, m) in crate::markets() {
                 let cfg = PathBuf::from(&m);
-                if crate::live::load(&cfg).attivo {
+                let ls = crate::live::load(&cfg);
+                if ls.attivo || (!ls.broker.is_empty() && crate::broker::has_keys(&ls.broker)) {
                     let r = crate::live::kill(&cfg);
-                    state.lock().unwrap().bot.log("kill", &m, format!("conto reale: {}", r.unwrap_or_else(|e| e)));
+                    lock_state(&state).bot.log("kill", &m, format!("conto reale: {}", r.unwrap_or_else(|e| e)));
                 }
             }
             Ok(json!({ "ok": true }))
         }
         (Method::Get, "/api/lavori") => {
-            let st = state.lock().unwrap();
+            let st = lock_state(&state);
             Ok(json!({ "lavori": st.jobs.iter().rev().map(|j| { let mut v = job_json(j); v["output"] = json!(""); v }).collect::<Vec<_>>() }))
         }
         (Method::Get, "/api/lavoro") => {
             let id: u64 = q.get("id").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let st = state.lock().unwrap();
+            let st = lock_state(&state);
             st.jobs.iter().find(|j| j.id == id).map(job_json).ok_or_else(|| "lavoro non trovato".to_string())
         }
         (Method::Post, "/api/lavoro") => {
@@ -1068,7 +1167,7 @@ fn handle(mut req: Request, state: Shared) {
         }
         (Method::Post, "/api/lavoro/stop") => {
             let id: u64 = q.get("id").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let mut st = state.lock().unwrap();
+            let mut st = lock_state(&state);
             match st.jobs.iter_mut().find(|j| j.id == id) {
                 Some(j) => {
                     if let Some(c) = j.child.as_mut() {
@@ -1109,9 +1208,43 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
         let s = state.clone();
         std::thread::spawn(move || bot_loop(s));
     }
-    for req in server.incoming_requests() {
+    // Pool fisso di 16 worker thread (evita DoS da thread exhaustion su raffiche HTTP)
+    let (tx, rx) = std::sync::mpsc::channel::<Request>();
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..16 {
+        let rx = rx.clone();
         let st = state.clone();
-        std::thread::spawn(move || handle(req, st));
+        std::thread::spawn(move || loop {
+            let req = {
+                let g = rx.lock().unwrap_or_else(|e| e.into_inner());
+                g.recv()
+            };
+            match req {
+                Ok(r) => handle(r, st.clone()),
+                Err(_) => break,
+            }
+        });
+    }
+    for req in server.incoming_requests() {
+        if tx.send(req).is_err() {
+            break;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_arg_blocks_config_override_and_shell_chars() {
+        assert!(safe_arg("--continua"));
+        assert!(safe_arg("2024-01-01"));
+        assert!(!safe_arg("--config"));
+        assert!(!safe_arg("-c"));
+        assert!(!safe_arg("--config=evil.toml"));
+        assert!(!safe_arg("a;rm -rf"));
+        assert!(!safe_arg(""));
+    }
 }
