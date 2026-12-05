@@ -1,0 +1,135 @@
+/* AEGIS: aggiunte allo stile di BotMercati (app.css e' copiato invariato). */
+
+/* due colonne; la colonna "Mercato live" si apre e chiude con il tasto MERCATO in alto a destra */
+.app { grid-template-columns: var(--rail-w) minmax(0,1fr); }
+.live { display: none; }
+body.live-open .live { display: block; }
+@media (min-width: 1100px) { body.live-open .app { grid-template-columns: var(--rail-w) minmax(0,1fr) var(--live-w); } }
+
+/* colori della modalita' anche sulla radice: i grafici leggono le variabili da <html> */
+html.mode-paper { --accent:#f97316; --accent-light:#fb923c; --accent-soft:rgb(249 115 22 / .14); }
+html.mode-live { --accent:#8b5cf6; --accent-light:#a78bfa; --accent-soft:rgb(139 92 246 / .16); }
+.topbar .spacer { margin-left: auto; }
+.btn-market { font-weight: 700; letter-spacing: .05em; }
+.btn-market.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.mode-switch { font-family: var(--font-ui); }
+.watermark { z-index: 1; }
+
+/* colonna mercato live */
+.live-section { margin-bottom: 18px; }
+.live-head { display: flex; align-items: center; justify-content: space-between; }
+.live-row .dot { display: inline-block; margin-right: 6px; vertical-align: middle; }
+.live-time { font-size: 11px; color: var(--text-3); margin-top: 8px; }
+.fg-bar { position: relative; height: 8px; border-radius: 999px; margin: 8px 0 4px; background: linear-gradient(90deg, var(--loss), var(--warn), var(--gain)); }
+.fg-knob { position: absolute; top: -3px; width: 4px; height: 14px; border-radius: 2px; background: var(--text); }
+.fg-knob.p0 { left: 0; } .fg-knob.p10 { left: 10%; } .fg-knob.p20 { left: 20%; } .fg-knob.p30 { left: 30%; } .fg-knob.p40 { left: 40%; } .fg-knob.p50 { left: 50%; }
+.fg-knob.p60 { left: 60%; } .fg-knob.p70 { left: 70%; } .fg-knob.p80 { left: 80%; } .fg-knob.p90 { left: 90%; } .fg-knob.p100 { left: calc(100% - 4px); }
+
+/* riquadro descrittivo in cima alle pagine */
+.desc { border: 1px solid var(--border); border-left: 3px solid var(--accent); background: var(--bg-2); padding: 14px 18px; border-radius: var(--r-lg); margin-bottom: 16px; color: var(--text-2); }
+.desc h2 { font-size: 16px; color: var(--text); margin-bottom: 6px; }
+.desc p { margin: 6px 0; }
+.desc ul { margin: 6px 0 0; padding-left: 18px; }
+.desc li { margin: 3px 0; }
+.desc b { color: var(--text); }
+
+/* notizie e avvisi */
+.news-list { list-style: none; margin: 0; padding: 0; max-height: 460px; overflow-y: auto; }
+.news-item { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.news-item a { color: var(--text); text-decoration: none; font-weight: 600; }
+.news-item a:hover { color: var(--accent-light); text-decoration: underline; }
+.news-meta { font-size: 12px; color: var(--text-3); margin-top: 2px; }
+.alert-row { display: flex; gap: 10px; align-items: flex-start; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.alert-row .icon { margin-top: 2px; }
+.alert-row.loss .icon { color: var(--loss); } .alert-row.warn .icon { color: var(--warn); } .alert-row.gain .icon { color: var(--gain); } .alert-row.info .icon { color: var(--accent-light); }
+.alert-text { color: var(--text-2); }
+.alert-time { font-size: 12px; color: var(--text-3); }
+
+/* diario */
+.journal-details summary { cursor: pointer; color: var(--text-3); font-size: 12px; }
+.journal-data { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--text-3); }
+.filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.filters .field { min-width: 150px; margin: 0; }
+
+/* pagine dei mercati */
+.market-card .card-head .pill { margin-left: 8px; }
+.quote-table td.num, .quote-table th.num { white-space: nowrap; }
+.section-title { font-size: 13px; letter-spacing: .08em; color: var(--text-3); font-weight: 700; margin: 8px 0 10px; text-transform: uppercase; }
+.broker-card .card-title { display: flex; align-items: center; gap: 8px; }
+.steps { margin: 6px 0; padding-left: 20px; color: var(--text-2); }
+.steps li { margin: 4px 0; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; font-size: 13px; }
+.kv dt { color: var(--text-3); } .kv dd { margin: 0; }
+
+/* cambio mercato nella barra in alto */
+.market-switch { display: inline-flex; padding: 2px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--bg-3); }
+.market-switch button { border: 0; background: transparent; padding: 4px 14px; border-radius: 999px; color: var(--text-3); font-size: 12px; font-weight: 700; letter-spacing: .03em; cursor: pointer; transition: background var(--t-fast), color var(--t-fast); }
+.market-switch button:hover { color: var(--text); }
+.market-switch button.active { background: var(--accent); color: #fff; }
+
+/* output dei comandi */
+.console { margin: 0; padding: 12px; background: var(--bg-0); border: 1px solid var(--border); border-radius: var(--r-md); font-family: var(--font-num); font-size: 12px; line-height: 1.45; color: var(--text-2); white-space: pre; overflow: auto; max-height: 62vh; min-height: 80px; }
+.job-status { display: flex; align-items: center; gap: 8px; min-height: 22px; color: var(--text-3); font-size: 12px; margin-bottom: 8px; }
+
+/* moduli in riga */
+.inline-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-bottom: 12px; }
+.inline-form .field { min-width: 170px; margin: 0; }
+.inline-form input { width: 100%; }
+
+.chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.chip.gain { color: var(--gain); border-color: rgb(16 185 129 / .4); }
+.chip.loss { color: var(--loss); border-color: rgb(244 63 94 / .4); }
+.chip.warn { color: var(--warn); border-color: rgb(245 158 11 / .4); }
+.plain-list { margin: 0; padding-left: 18px; color: var(--text-2); }
+.plain-list li { margin: 4px 0; }
+.two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+.two-col .card { margin-bottom: 0; }
+.legend { display: flex; gap: 16px; font-size: 12px; color: var(--text-3); margin-top: 6px; }
+.legend i { display: inline-block; width: 18px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+.legend .l-aegis { background: var(--accent); } .legend .l-bench { background: var(--text-3); }
+.big-empty { padding: 32px; text-align: center; color: var(--text-2); }
+.big-empty p { color: var(--text-3); max-width: 560px; margin: 8px auto 16px; }
+.job-list .log-line { padding: 4px 0; border-bottom: 1px solid var(--border); }
+
+/* controllo del bot (stile dashboard di aegis-trader) */
+.control-bar { padding: 12px 16px; }
+.control-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+.control-actions { display: flex; gap: 8px; margin-left: auto; }
+.pill-run { color: var(--gain); background: rgb(16 185 129 / .12); border-color: rgb(16 185 129 / .4); }
+.activity-log { max-height: 520px; overflow-y: auto; font-size: 12px; }
+.act-row { display: grid; grid-template-columns: 118px 92px 64px minmax(0,1fr); gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border); align-items: baseline; }
+.act-time { color: var(--text-3); }
+.act-kind { font-weight: 700; letter-spacing: .03em; }
+.act-market { color: var(--text-3); }
+.act-msg { color: var(--text-2); }
+.rail-sep { width: 28px; height: 1px; background: var(--border-strong); margin: 6px 0; }
+
+/* conto reale */
+.view > .banner-danger, .view > .banner-warn { border-radius: var(--r-md); margin-bottom: 12px; }
+
+/* barra in alto compatta: niente a capo, titolo accorciato e data nascosta quando manca spazio */
+.topbar .btn { white-space: nowrap; flex: none; }
+.topbar h1 { min-width: 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.topbar .mode-switch, .topbar .market-switch, .topbar .pill { flex: none; }
+@media (max-width: 1700px) { body.live-open .topbar .last-update { display: none; } }
+@media (max-width: 1400px) { .topbar .last-update { display: none; } body.live-open .topbar h1 { max-width: 150px; } }
+
+/* ---- grafici: pulsanti LIVE / D / W / M / Y ---- */
+.period-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.period-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.period-switch button { background: transparent; border: 0; color: var(--text-2); font: inherit; font-size: 12px; font-weight: 600; padding: 5px 11px; cursor: pointer; letter-spacing: .04em; }
+.period-switch button + button { border-left: 1px solid var(--border); }
+.period-switch button:hover { color: var(--text); background: var(--surface-2, rgba(255,255,255,.04)); }
+.period-switch button.active { background: var(--accent); color: #fff; }
+.period-switch button.p-live::before { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--loss, #e5484d); margin-right: 6px; vertical-align: 1px; }
+.period-switch button.p-live.active::before { background: #fff; animation: live-pulse 1.6s ease-in-out infinite; }
+@keyframes live-pulse { 50% { opacity: .3; } }
+.chart-note { margin: 0; }
+
+/* ---- backtest: impostazioni del test ---- */
+.test-settings { margin: 12px 0; border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
+.test-settings > summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.test-settings[open] > summary { margin-bottom: 8px; }
+.settings-group { border-top: 1px solid var(--border); padding: 8px 0; }
+.settings-group > summary { cursor: pointer; font-weight: 600; }
+.settings-group .muted { margin: 4px 0 8px; }

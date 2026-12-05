@@ -1,0 +1,35 @@
+# build Rust
+/target
+
+# dati di mercato scaricati (si rigenerano con `aegis aggiorna`)
+/data
+
+# output di backtest e calibrazioni
+/risultati
+
+# stato personale del paper trading
+paper.json
+paper_*.json
+# stato personale della simulazione che impara
+simulazione_*.json
+# stato del conto reale (ordini proposti e storico; le chiavi sono cifrate fuori dal progetto)
+reale_*.json
+# contratti Interactive Brokers gia' cercati (cache locale)
+ibkr_conid.json
+aegis_vecchio*.exe
+
+# eseguibile copiato nella cartella (si ricompila con `cargo build --release`)
+/aegis.exe
+
+*.log
+
+# interfaccia grafica compilata (dotnet publish in app/)
+app/
+desktop/bin/
+desktop/obj/
+
+# modalita SIMULAZIONE/REALE scelta nella pagina e backup locali
+aegis_modo.json
+# configurazione locale notifiche esterne (puo' contenere webhook/token Telegram)
+notifiche_aegis.json
+/backup

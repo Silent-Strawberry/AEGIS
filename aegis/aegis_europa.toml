@@ -1,0 +1,430 @@
+# Configurazione AEGIS. I parametri in [params] sono quelli calibrati da `aegis calibra`.
+
+capital = 10000.0
+data_dir = "data"
+cache_hours = 12
+model_horizon = 63
+model_lr = 0.001
+model_l2 = 0.0001
+backtest_start = "2009-07-01"
+base_currency = "EUR"
+training_years = 4
+ensemble_size = 5
+
+[universe]
+symbols = [
+    "EXSA.DE",
+    "ETFMIB.MI",
+    "A2A.MI",
+    "AMP.MI",
+    "AZM.MI",
+    "BAMI.MI",
+    "BMED.MI",
+    "BPE.MI",
+    "BMPS.MI",
+    "CPR.MI",
+    "DIA.MI",
+    "ENEL.MI",
+    "ENI.MI",
+    "ERG.MI",
+    "RACE.MI",
+    "FBK.MI",
+    "G.MI",
+    "HER.MI",
+    "IP.MI",
+    "ISP.MI",
+    "INW.MI",
+    "IG.MI",
+    "LDO.MI",
+    "MB.MI",
+    "MONC.MI",
+    "NEXI.MI",
+    "PIRC.MI",
+    "PST.MI",
+    "PRY.MI",
+    "REC.MI",
+    "SPM.MI",
+    "SRG.MI",
+    "STLAM.MI",
+    "STMMI.MI",
+    "TIT.MI",
+    "TEN.MI",
+    "TRN.MI",
+    "UCG.MI",
+    "UNI.MI",
+    "BZU.MI",
+    "ASML.AS",
+    "SAP.DE",
+    "MC.PA",
+    "SIE.DE",
+    "ALV.DE",
+    "TTE.PA",
+    "SAN.PA",
+    "OR.PA",
+    "AIR.PA",
+    "BNP.PA",
+    "SAN.MC",
+    "IBE.MC",
+    "ITX.MC",
+    "DTE.DE",
+    "BAS.DE",
+    "BAYN.DE",
+    "VOW3.DE",
+    "ENGI.PA",
+    "NOKIA.HE",
+    "ADS.DE",
+    "DBK.DE",
+    "INGA.AS",
+    "PHIA.AS",
+    "AD.AS",
+    "MUV2.DE",
+    "SU.PA",
+    "AI.PA",
+    "BBVA.MC",
+    "KER.PA",
+    "RMS.PA",
+    "RHM.DE",
+    "NESN.SW",
+    "NOVN.SW",
+    "UBSG.SW",
+    "ABBN.SW",
+]
+etf = [
+    "EXSA.DE",
+    "ETFMIB.MI",
+    "EXHA.DE",
+    "IBGM.MI",
+]
+safe_haven = [
+    "EXHA.DE",
+    "IBGM.MI",
+    "4GLD.DE",
+]
+benchmark = "EXSA.DE"
+vix = "^VIX"
+sectors = []
+
+[universe.currencies]
+
+[costs]
+commission_pct = 0.0019
+commission_min = 1.5
+commission_max = 18.0
+slippage_bps = 5.0
+whole_shares = true
+
+[tax]
+enabled = true
+rate = 0.26
+loss_carry_years = 4
+dividend_rate = 0.26
+
+[params]
+top_n = 11
+rebalance_days = 42
+hold_buffer = 3.926536876495073
+w_mom_12_1 = 0.8677121364919278
+w_mom_6 = 0.22478672746423878
+w_mom_3 = 0.2925810949517673
+w_rev_1m = 0.1375145852875972
+w_quality = 0.7121194385871885
+w_low_vol = 0.03490112665692746
+w_model = 0.6208561470317755
+w_ind = 0.0
+w_high = 0.0
+trend_filter = false
+min_score = -0.42651010503077624
+vol_power = 1.1447283831124595
+score_power = 1.2607453829909665
+max_weight = 0.11331743318176067
+target_vol = 0.1910909900595949
+max_exposure = 1.0
+use_regime = false
+exp_neutral = 0.9013885774309478
+exp_risk_off = 0.5699626848332402
+exp_crisis = 0.4997458406067121
+regime_trigger = true
+atr_stop_mult = 0.0
+dd_brake = 0.0
+safe_haven = true
+safe_haven_max = 0.5400087160488918
+regime_slow = true
+core_fill = 0.0
+core_weight = 0.0
+resize_held = false
+tax_hold = 0.0
+cluster_corr = 0.6717095107483296
+cluster_cap_base = 0.6383535036440646
+cluster_cap_mom = 1.9224818151800886
+cluster_cap_sent = 0.40921069629133155
+min_confirm = 0
+conv_k = 1.142140548896691
+cat_stop = 0.0
+lock_trigger = 0.0
+lock_trail = 0.38239643090048525
+dd_daily = true
+pyr_trigger = 0.0
+pyr_boost = 0.28752128178700403
+harvest_loss = 0.0
+eq_curve_ma = 0
+eq_curve_cut = 0.3680531456159191
+fast_entry = false
+fast_breakout = 55
+fast_relvol = 1.481970949355183
+fast_w = 0.1832497441458671
+fast_max = 1
+crash_guard = true
+crash_drop = 0.12
+crash_vix = 99.0
+crash_expo = 0.2
+rel_lookback = 0
+rel_core = 0.5
+min_trade_frac = 0.06724162369742766
+
+[[ensemble]]
+top_n = 12
+rebalance_days = 63
+hold_buffer = 3.0016256769810665
+w_mom_12_1 = 1.1792216601659442
+w_mom_6 = 0.3831704580443487
+w_mom_3 = 0.8745509498921789
+w_rev_1m = -0.25792954813960056
+w_quality = 0.05285005950993016
+w_low_vol = 0.26061877144562673
+w_model = 0.27978174836996317
+w_ind = 0.0
+w_high = 0.0
+trend_filter = true
+min_score = -0.4716861982027325
+vol_power = 0.2107520978816435
+score_power = 0.0009672628014575357
+max_weight = 0.2891147863802801
+target_vol = 0.2872669725427138
+max_exposure = 1.0
+use_regime = true
+exp_neutral = 0.7047510757185805
+exp_risk_off = 0.22103986513238585
+exp_crisis = 0.22103986513238585
+regime_trigger = false
+atr_stop_mult = 0.0
+dd_brake = 0.0
+safe_haven = true
+safe_haven_max = 0.7046790851902693
+regime_slow = true
+core_fill = 0.0
+core_weight = 0.0
+resize_held = true
+tax_hold = 0.30810171560984567
+cluster_corr = 0.7
+cluster_cap_base = 0.4
+cluster_cap_mom = 0.8
+cluster_cap_sent = 0.5
+min_confirm = 0
+conv_k = 0.0
+cat_stop = 0.0
+lock_trigger = 0.0
+lock_trail = 0.25
+dd_daily = false
+pyr_trigger = 0.0
+pyr_boost = 0.5
+harvest_loss = 0.0
+eq_curve_ma = 0
+eq_curve_cut = 0.6
+fast_entry = false
+fast_breakout = 55
+fast_relvol = 1.3
+fast_w = 0.1
+fast_max = 2
+crash_guard = true
+crash_drop = 0.12
+crash_vix = 99.0
+crash_expo = 0.2
+rel_lookback = 0
+rel_core = 0.5
+min_trade_frac = 0.022648302681287216
+
+[[ensemble]]
+top_n = 6
+rebalance_days = 63
+hold_buffer = 2.802605836972223
+w_mom_12_1 = 1.0634967520730114
+w_mom_6 = 1.0385256999211898
+w_mom_3 = 0.6622195742354982
+w_rev_1m = -0.38875317440105955
+w_quality = 0.6907783847085822
+w_low_vol = 0.6177898580829146
+w_model = 0.37755199385795946
+w_ind = 0.0
+w_high = 0.0
+trend_filter = true
+min_score = -0.22508470520358914
+vol_power = 1.4209521635877995
+score_power = 0.8752038443633572
+max_weight = 0.39765331197193
+target_vol = 0.0
+max_exposure = 1.0
+use_regime = false
+exp_neutral = 0.6836997609306983
+exp_risk_off = 0.23529721902438344
+exp_crisis = 0.23529721902438344
+regime_trigger = true
+atr_stop_mult = 0.0
+dd_brake = 0.0
+safe_haven = false
+safe_haven_max = 0.492911458353769
+regime_slow = true
+core_fill = 0.7120650481294544
+core_weight = 0.0
+resize_held = false
+tax_hold = 0.0
+cluster_corr = 0.7
+cluster_cap_base = 0.4
+cluster_cap_mom = 0.8
+cluster_cap_sent = 0.5
+min_confirm = 0
+conv_k = 0.0
+cat_stop = 0.0
+lock_trigger = 0.0
+lock_trail = 0.25
+dd_daily = false
+pyr_trigger = 0.0
+pyr_boost = 0.5
+harvest_loss = 0.0
+eq_curve_ma = 0
+eq_curve_cut = 0.6
+fast_entry = false
+fast_breakout = 55
+fast_relvol = 1.3
+fast_w = 0.1
+fast_max = 2
+crash_guard = true
+crash_drop = 0.12
+crash_vix = 99.0
+crash_expo = 0.2
+rel_lookback = 0
+rel_core = 0.5
+min_trade_frac = 0.0062987425106247885
+
+[[ensemble]]
+top_n = 7
+rebalance_days = 15
+hold_buffer = 3.348241651271733
+w_mom_12_1 = 0.7611380483252645
+w_mom_6 = 1.2585994086663792
+w_mom_3 = 0.21349831631963956
+w_rev_1m = 0.30290434124296084
+w_quality = 0.14225833117119957
+w_low_vol = -0.23810041097248563
+w_model = 1.0310440462317518
+w_ind = 0.0
+w_high = 0.0
+trend_filter = true
+min_score = 0.2756068233954194
+vol_power = 1.2464731672076654
+score_power = 0.886121378974611
+max_weight = 0.30050046364264793
+target_vol = 0.0
+max_exposure = 1.0
+use_regime = false
+exp_neutral = 0.6339315624719957
+exp_risk_off = 0.3568282335395573
+exp_crisis = 0.3568282335395573
+regime_trigger = false
+atr_stop_mult = 0.0
+dd_brake = 0.0
+safe_haven = false
+safe_haven_max = 0.7113199024925319
+regime_slow = false
+core_fill = 0.0
+core_weight = 0.0
+resize_held = true
+tax_hold = 0.0
+cluster_corr = 0.6465593550065962
+cluster_cap_base = 0.4575502885061943
+cluster_cap_mom = 1.064560360095848
+cluster_cap_sent = 0.1358237306652177
+min_confirm = 2
+conv_k = 0.0
+cat_stop = 0.41528910892486853
+lock_trigger = 1.0829328545248216
+lock_trail = 0.36273892877191816
+dd_daily = false
+pyr_trigger = 0.0
+pyr_boost = 0.8987512376299223
+harvest_loss = 0.0
+eq_curve_ma = 0
+eq_curve_cut = 0.7943614476051719
+fast_entry = true
+fast_breakout = 20
+fast_relvol = 1.626879344301834
+fast_w = 0.22539556538603756
+fast_max = 3
+crash_guard = true
+crash_drop = 0.12
+crash_vix = 99.0
+crash_expo = 0.2
+rel_lookback = 0
+rel_core = 0.5
+min_trade_frac = 0.09000053172170988
+
+[[ensemble]]
+top_n = 5
+rebalance_days = 63
+hold_buffer = 2.5484620619530656
+w_mom_12_1 = 1.005072523228415
+w_mom_6 = 0.17144644454141655
+w_mom_3 = 0.8404019439722066
+w_rev_1m = -0.7925065554068834
+w_quality = 0.6548095262928799
+w_low_vol = -0.027480444709698293
+w_model = 1.057879259793327
+w_ind = 0.0
+w_high = 0.0
+trend_filter = true
+min_score = 0.13521553364097327
+vol_power = 0.7716146577485209
+score_power = 0.9303827537246403
+max_weight = 0.2672656706491437
+target_vol = 0.0
+max_exposure = 1.0
+use_regime = false
+exp_neutral = 0.895286245104866
+exp_risk_off = 0.38963439824028206
+exp_crisis = 0.0369686997290688
+regime_trigger = true
+atr_stop_mult = 0.0
+dd_brake = 0.0
+safe_haven = false
+safe_haven_max = 0.8306880807147259
+regime_slow = true
+core_fill = 0.0
+core_weight = 0.0
+resize_held = false
+tax_hold = 0.0
+cluster_corr = 0.7
+cluster_cap_base = 0.4
+cluster_cap_mom = 0.8
+cluster_cap_sent = 0.5
+min_confirm = 0
+conv_k = 0.0
+cat_stop = 0.0
+lock_trigger = 0.0
+lock_trail = 0.25
+dd_daily = false
+pyr_trigger = 0.0
+pyr_boost = 0.5
+harvest_loss = 0.0
+eq_curve_ma = 0
+eq_curve_cut = 0.6
+fast_entry = false
+fast_breakout = 55
+fast_relvol = 1.3
+fast_w = 0.1
+fast_max = 2
+crash_guard = true
+crash_drop = 0.12
+crash_vix = 99.0
+crash_expo = 0.2
+rel_lookback = 0
+rel_core = 0.5
+min_trade_frac = 0.06935535606673167

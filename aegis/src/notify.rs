@@ -1,0 +1,216 @@
+//! Modulo notifiche esterne opt-in (ispirato a Freqtrade / OctoBot / Hummingbot).
+//! Supporta Webhook HTTP POST JSON (generico o Discord) e Telegram Bot API.
+//!
+//! Sicurezza e comportamento:
+//! - Disattivato di default: si abilita solo creando/configurando `notifiche_aegis.json`
+//!   (file locale ignorato da git; mai committare webhook URL o token Telegram).
+//! - Non bloccante e tollerante ai guasti: timeout breve (4s), rate-limit anti-spam,
+//!   un eventuale errore di rete non interrompe mai il ciclo del bot né gli ordini.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const NOTIFY_FILE: &str = "notifiche_aegis.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotifyConfig {
+    /// Abilita l'invio delle notifiche esterne (default: false).
+    pub enabled: bool,
+    /// URL Webhook generico JSON o Discord (se contiene `discord.com/api/webhooks` usa formato embed/content).
+    pub webhook_url: String,
+    /// Token bot Telegram (opzionale; usare solo in file locale non versionato).
+    pub telegram_token: String,
+    /// Chat ID Telegram destinatario.
+    pub telegram_chat_id: String,
+    /// Intervallo minimo in secondi tra due notifiche dello stesso tipo (anti-spam).
+    pub min_interval_sec: u64,
+    /// Invia avviso quando il bot prepara nuove proposte di ordini reali.
+    pub on_proposals: bool,
+    /// Invia avviso critico all'attivazione del Kill-Switch.
+    pub on_kill_switch: bool,
+    /// Invia avviso quando scatta il Crash Guard.
+    pub on_crash_guard: bool,
+    /// Invia avviso su errori operativi del ciclo/broker.
+    pub on_errors: bool,
+    /// Invia avviso al completamento di un nuovo studio (`aegis simula`).
+    pub on_study: bool,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url: String::new(),
+            telegram_token: String::new(),
+            telegram_chat_id: String::new(),
+            min_interval_sec: 60,
+            on_proposals: true,
+            on_kill_switch: true,
+            on_crash_guard: true,
+            on_errors: true,
+            on_study: false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Proposals,
+    KillSwitch,
+    CrashGuard,
+    Error,
+    Study,
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventKind::Proposals => "proposte",
+            EventKind::KillSwitch => "kill_switch",
+            EventKind::CrashGuard => "crash_guard",
+            EventKind::Error => "errore",
+            EventKind::Study => "studio",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EventKind::Proposals => "Nuove proposte ordini",
+            EventKind::KillSwitch => "KILL-SWITCH ATTIVATO",
+            EventKind::CrashGuard => "CRASH GUARD ATTIVATO",
+            EventKind::Error => "Errore operativo",
+            EventKind::Study => "Nuovo studio completato",
+        }
+    }
+}
+
+static LAST_SENT: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+
+pub fn load_config() -> NotifyConfig {
+    let p = Path::new(NOTIFY_FILE);
+    std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn should_send(cfg: &NotifyConfig, kind: EventKind) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    match kind {
+        EventKind::Proposals => cfg.on_proposals,
+        EventKind::KillSwitch => cfg.on_kill_switch,
+        EventKind::CrashGuard => cfg.on_crash_guard,
+        EventKind::Error => cfg.on_errors,
+        EventKind::Study => cfg.on_study,
+    }
+}
+
+pub fn format_webhook_payload(webhook_url: &str, kind: EventKind, market: &str, msg: &str) -> Value {
+    let title = format!("[AEGIS | {}] {}", market.to_uppercase(), kind.label());
+    if webhook_url.contains("discord.com/api/webhooks") || webhook_url.contains("discordapp.com/api/webhooks") {
+        let color = match kind {
+            EventKind::KillSwitch | EventKind::Error => 0xE53935,
+            EventKind::CrashGuard => 0xFB8C00,
+            EventKind::Proposals => 0x8E24AA,
+            EventKind::Study => 0x1E88E5,
+        };
+        json!({
+            "content": format!("**{}**", title),
+            "embeds": [{
+                "title": title,
+                "description": msg,
+                "color": color
+            }]
+        })
+    } else {
+        json!({
+            "source": "AEGIS",
+            "event": kind.as_str(),
+            "title": title,
+            "market": market,
+            "message": msg,
+            "timestamp": crate::bot::now_ts()
+        })
+    }
+}
+
+pub fn format_telegram_payload(chat_id: &str, kind: EventKind, market: &str, msg: &str) -> Value {
+    json!({
+        "chat_id": chat_id,
+        "text": format!("[AEGIS | {}] {}\n{}", market.to_uppercase(), kind.label(), msg),
+        "disable_web_page_preview": true
+    })
+}
+
+/// Invia una notifica esterna se abilitata e non bloccata dal rate-limit.
+/// Il Kill-Switch bypassa sempre il rate-limit per garantire consegna immediata.
+pub fn send_event(kind: EventKind, market: &str, msg: &str) {
+    let cfg = load_config();
+    if !should_send(&cfg, kind) {
+        return;
+    }
+    if kind != EventKind::KillSwitch && cfg.min_interval_sec > 0 {
+        let map = LAST_SENT.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = map.lock() {
+            let key = format!("{}:{}", kind.as_str(), market);
+            let now = Instant::now();
+            if let Some(prev) = guard.get(&key) {
+                if now.duration_since(*prev) < Duration::from_secs(cfg.min_interval_sec) {
+                    return;
+                }
+            }
+            guard.insert(key, now);
+        }
+    }
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).build();
+    if !cfg.webhook_url.trim().is_empty() {
+        let payload = format_webhook_payload(&cfg.webhook_url, kind, market, msg);
+        let _ = agent.post(cfg.webhook_url.trim()).send_json(payload);
+    }
+    if !cfg.telegram_token.trim().is_empty() && !cfg.telegram_chat_id.trim().is_empty() {
+        let url = format!("https://api.telegram.org/bot{}/sendMessage", cfg.telegram_token.trim());
+        let payload = format_telegram_payload(cfg.telegram_chat_id.trim(), kind, market, msg);
+        let _ = agent.post(&url).send_json(payload);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_disabled() {
+        let cfg = NotifyConfig::default();
+        assert!(!cfg.enabled);
+        assert!(!should_send(&cfg, EventKind::KillSwitch));
+    }
+
+    #[test]
+    fn discord_and_generic_payloads_format_cleanly() {
+        let d = format_webhook_payload(
+            "https://discord.com/api/webhooks/123/abc",
+            EventKind::KillSwitch,
+            "europa",
+            "Ordini annullati",
+        );
+        assert!(d["embeds"].is_array());
+        assert_eq!(d["embeds"][0]["description"], "Ordini annullati");
+
+        let g = format_webhook_payload("https://example.local/hook", EventKind::Proposals, "usa", "2 proposte pronte");
+        assert_eq!(g["source"], "AEGIS");
+        assert_eq!(g["event"], "proposte");
+        assert_eq!(g["market"], "usa");
+    }
+
+    #[test]
+    fn telegram_payload_contains_chat_and_text() {
+        let t = format_telegram_payload("99999", EventKind::CrashGuard, "europa", "Esposizione al 20%");
+        assert_eq!(t["chat_id"], "99999");
+        assert!(t["text"].as_str().unwrap().contains("CRASH GUARD"));
+    }
+}
