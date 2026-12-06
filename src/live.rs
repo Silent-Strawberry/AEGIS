@@ -501,7 +501,7 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
         load(cfg)
     };
     if s_snap.broker.is_empty() {
-        return Err("nessun conto reale disponibile per questo mercato (Europa: nessun broker con API supportato)".into());
+        return Err("nessun conto reale configurato per questo mercato: scegli un broker in Impostazioni conti".into());
     }
     let rep = crate::bot::read_report(cfg).ok_or("avvia prima la simulazione che impara: il conto reale ne copia il portafoglio")?;
     if let Some(last_d) = rep["fine"].as_str() {
@@ -626,8 +626,8 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
                     None
                 }
             }
-            Err(e) if s_snap.max_daily_loss_pct > 0.0 => {
-                Some(format!("Daily Loss Circuit Breaker (fail-closed): impossibile verificare equity live ({e})"))
+            Err(e) if s_snap.max_daily_loss_pct > 0.0 || s_snap.budget > 0.0 => {
+                Some(format!("Controllo live (fail-closed): impossibile verificare equity/budget ({e})"))
             }
             Err(_) => None,
         }

@@ -41,6 +41,8 @@ pub struct NotifyConfig {
     pub on_study: bool,
     /// Invia avviso su spike di mercato o notizie critiche rilevate dal Radar.
     pub on_market_spikes: bool,
+    /// Invia avviso quando KAIRA AI segnala un cambio bearish o un veto operativo.
+    pub on_ai_alerts: bool,
 }
 
 impl Default for NotifyConfig {
@@ -57,6 +59,7 @@ impl Default for NotifyConfig {
             on_errors: true,
             on_study: false,
             on_market_spikes: true,
+            on_ai_alerts: true,
         }
     }
 }
@@ -70,6 +73,7 @@ pub enum EventKind {
     Error,
     Study,
     MarketSpike,
+    AiAlert,
 }
 
 impl EventKind {
@@ -81,6 +85,7 @@ impl EventKind {
             EventKind::Error => "errore",
             EventKind::Study => "studio",
             EventKind::MarketSpike => "spike",
+            EventKind::AiAlert => "ai_alert",
         }
     }
 
@@ -92,6 +97,7 @@ impl EventKind {
             EventKind::Error => "Errore operativo",
             EventKind::Study => "Nuovo studio completato",
             EventKind::MarketSpike => "SPIKE DI MERCATO / NEWS CRITICA",
+            EventKind::AiAlert => "ALLERTA KAIRA AI",
         }
     }
 }
@@ -114,6 +120,7 @@ pub fn should_send(cfg: &NotifyConfig, kind: EventKind) -> bool {
         EventKind::Error => cfg.on_errors,
         EventKind::Study => cfg.on_study,
         EventKind::MarketSpike => cfg.on_market_spikes,
+        EventKind::AiAlert => cfg.on_ai_alerts,
     }
 }
 
@@ -125,6 +132,7 @@ pub fn format_webhook_payload(webhook_url: &str, kind: EventKind, market: &str, 
             EventKind::CrashGuard | EventKind::MarketSpike => 0xFB8C00,
             EventKind::Proposals => 0x8E24AA,
             EventKind::Study => 0x1E88E5,
+            EventKind::AiAlert => 0x8B5CF6,
         };
         json!({
             "content": format!("**{}**", title),

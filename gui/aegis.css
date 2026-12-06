@@ -152,3 +152,18 @@ html.mode-live { --accent:#8b5cf6; --accent-light:#a78bfa; --accent-soft:rgb(139
 .tag-earn { color: #38bdf8; border-color: rgb(56 189 248 / .45); background: rgb(56 189 248 / .10); }
 .tag-rally { color: var(--gain); border-color: rgb(16 185 129 / .45); background: rgb(16 185 129 / .10); }
 .tag-muted { color: var(--text-3); }
+
+/* ---- KAIRA AI Mind ---- */
+.kaira-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.kaira-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--text-3); margin-bottom: 8px; }
+.kaira-briefing { padding: 12px 14px; border-radius: var(--r-md); background: var(--bg-3); border-left: 3px solid var(--accent); color: var(--text); margin-bottom: 12px; line-height: 1.5; }
+.kaira-sym-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 10px 0; }
+.kaira-sym-card { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-2); }
+.kaira-sym-card.veto { border-color: rgb(244 63 94 / .65); background: rgb(244 63 94 / .06); }
+.kaira-sym-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; font-weight: 700; }
+.kaira-sources { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.kaira-source-link { font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-2); text-decoration: none; }
+.kaira-source-link:hover { border-color: var(--accent); color: var(--accent-light); }
+.pill-ai { cursor: pointer; }
+.pill-ai.gain { color: var(--gain); border-color: rgb(16 185 129 / .45); }
+.pill-ai.warn { color: var(--warn); border-color: rgb(245 158 11 / .45); }

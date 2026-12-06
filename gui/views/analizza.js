@@ -1,6 +1,7 @@
-// Analisi statistica e probabilistica di un titolo (comando `aegis analizza`).
-import { h, field, textInput, btn } from '../ui.js';
-import { get, withMarket, market } from '../api.js';
+// Analisi statistica e probabilistica di un titolo (comando `aegis analizza`) + KAIRA AI Mind (Web Search).
+import { h, card, field, textInput, btn, toast } from '../ui.js';
+import { get, post, withMarket, market } from '../api.js';
+import { num, pctSigned } from '../format.js';
 import { jobConsole } from '../console.js';
 import { desc } from '../widgets.js';
 
@@ -11,10 +12,43 @@ const EXAMPLES = { 'aegis.toml': ['AAPL', 'MSFT', 'NVDA', 'SPY'], 'aegis_europa.
 export async function mount(root, { signal } = {}) {
   const input = textInput({ placeholder: 'es. AAPL, ENI.MI, ASML.AS' });
   const runner = jobConsole('Analisi', { emptyText: "Scrivi il simbolo Yahoo Finance di un titolo e premi Analizza.\n\nVedrai: trend e momentum, Checklist dei Maestri (Minervini Stage 2, Buffett/Munger, VCP, Position Sizing 1% Risk, Trappole),\nvolatilità, VaR e CVaR, P(su), drift e Kelly, intervalli di prezzo previsti e probabilità target contro stop." });
+  const kairaBox = h('div');
   const go = () => {
     const s = input.value.trim().toUpperCase();
     if (!s) { input.focus(); return; }
     runner.run('analizza', [s], signal);
+  };
+  const askKaira = async () => {
+    const s = input.value.trim().toUpperCase();
+    if (!s) { input.focus(); toast('Inserisci prima un simbolo.', 'warn'); return; }
+    kairaBox.replaceChildren(card(`KAIRA AI Mind · ${s}`).el);
+    kairaBox.firstChild.querySelector('.card-body').replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), `Ricerca web e analisi KAIRA su ${s}…`));
+    try {
+      const res = await post('/api/kaira/analyze', { m: market(), simbolo: s, web: true }, { signal, timeoutMs: 180000 });
+      if (signal?.aborted) return;
+      if (!res?.ok) {
+        kairaBox.replaceChildren(h('div', { class: 'error-box', text: res?.error || 'KAIRA non disponibile.' }));
+        return;
+      }
+      const ins = res.insight;
+      const symCard = (ins.symbol_insights ?? []).find(x => x.symbol === s) ?? (ins.symbol_insights ?? [])[0];
+      const safeSources = (ins.sources ?? []).filter(src => /^https?:\/\//i.test(src.url ?? ''));
+      const c = card(`KAIRA AI Mind · ${s} (${ins.market_stance ?? 'NEUTRAL'} · ${Math.round((ins.confidence ?? 0.5) * 100)}%)`);
+      c.body.append(
+        h('div', { class: 'kaira-briefing', text: ins.executive_briefing ?? '' }),
+        symCard ? h('div', { class: `kaira-sym-card ${symCard.veto_buy ? 'veto' : ''}` },
+          h('div', { class: 'kaira-sym-head' },
+            h('span', { text: `${symCard.symbol} · ${symCard.bias}${symCard.veto_buy ? ' (VETO BUY)' : ''}` }),
+            h('span', { class: `num ${symCard.score >= 0 ? 'gain' : 'loss'}`, text: pctSigned(symCard.score, 2) })),
+          h('div', { text: symCard.thesis || '—' })) : null,
+        safeSources.length ? h('div', { class: 'kaira-sources' }, safeSources.map(src =>
+          h('a', { class: 'kaira-source-link', attrs: { href: src.url, target: '_blank', rel: 'noopener noreferrer' }, text: src.title || src.url }))) : null,
+        h('div', { class: 'hint', text: `Modello: ${ins.model || 'KAIRA'} · ${num(ins.elapsed_s ?? 0, 1)} s` }),
+      );
+      kairaBox.replaceChildren(c.el);
+    } catch (e) {
+      if (e?.code !== 'aborted') kairaBox.replaceChildren(h('div', { class: 'error-box', text: e.message || 'Errore KAIRA.' }));
+    }
   };
   input.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
   const ex = EXAMPLES[market()] ?? [];
@@ -44,12 +78,14 @@ export async function mount(root, { signal } = {}) {
       'Modello probabilistico: probabilità di rialzo a 63 sedute e di fare meglio della metà dei titoli, misurate fuori campione; drift prudente e frazione di Kelly come tetto teorico.',
       'Intervalli di prezzo: dove potrebbe trovarsi il prezzo tra 1 settimana, 1 mese, 3 mesi e 1 anno (percentili 5, 25, 50, 75 e 95).',
       'Target contro stop: la probabilità di toccare prima un obiettivo di guadagno o lo stop di protezione, per rapporti rischio/rendimento 1, 2 e 3.',
+      'KAIRA AI Mind (Web): interroga il tuo modello AI locale con ricerca web live su catalizzatori, trimestrali, news e rischi del titolo.',
       'Sono stime sul passato con un modello lognormale: non sono previsioni né consigli di investimento.',
     ]),
-    h('div', { class: 'inline-form' }, field('Titolo', input), btn('Analizza', go, 'btn-primary'),
+    h('div', { class: 'inline-form' }, field('Titolo', input), btn('Analizza', go, 'btn-primary'), btn('Chiedi a KAIRA (Web)', askKaira, 'btn-ghost'),
       ex.length ? h('div', { class: 'chip-row' }, ex.map(s => h('button', { class: 'chip', attrs: { type: 'button' }, text: s, on: { click: () => { input.value = s; go(); } } }))) : null),
     leadersRow,
     runner.el,
+    kairaBox,
     h('div', { class: 'hint', text: "Un titolo fuori dall'universo del mercato viene scaricato e aggiunto solo per questa analisi." }));
   input.focus();
 }
