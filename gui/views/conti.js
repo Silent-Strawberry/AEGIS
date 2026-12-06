@@ -223,16 +223,15 @@ export async function mount(root, { signal } = {}) {
         d.attivo
           ? btn('Disattiva il conto', async () => { try { await post('/api/reale/modalita', { m: file, attivo: false }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')
           : btn(d.soldiVeri ? 'Attiva il conto (SOLDI VERI)' : 'Attiva il conto di prova', async () => {
-            let conferma = '';
+            let conferma = false;
             if (d.soldiVeri) {
               const r = await openModal({
-                title: 'Attivare il conto con soldi veri?', text: `Gli ordini che approverai su ${b.nome} useranno soldi veri, fino al budget impostato. Puoi perdere denaro: i risultati passati e simulati non garantiscono quelli futuri. Scrivi ATTIVA per confermare.`,
-                fields: [{ name: 'conferma', label: 'Scrivi ATTIVA', autocomplete: 'off' }],
-                validate: v => (v.conferma !== 'ATTIVA' ? 'Scrivi ATTIVA in maiuscolo.' : null),
-                actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Attiva', kind: 'danger' }],
+                title: 'Sei sicuro?',
+                text: `Vuoi attivare il conto con soldi veri su ${b.nome}? Gli ordini che approverai useranno soldi veri fino al budget impostato. I risultati passati e simulati non garantiscono quelli futuri.`,
+                actions: [{ id: 'cancel', label: 'No', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Sì', kind: 'danger' }],
               });
               if (!r) return;
-              conferma = r.values.conferma;
+              conferma = true;
             }
             try { await post('/api/reale/modalita', { m: file, attivo: true, conferma }); toast('Conto attivato.', 'warn'); load(); } catch { /* errore mostrato */ }
           }, d.soldiVeri ? 'btn-danger' : 'btn-primary'),
