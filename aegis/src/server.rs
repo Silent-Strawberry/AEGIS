@@ -1154,8 +1154,10 @@ fn handle(mut req: Request, state: Shared) {
                 let on = v["attivo"].as_bool().unwrap_or(false);
                 let msg = crate::live::with_state_mut(&cfg, |s| {
                     let real = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
-                    if on && real && v["conferma"].as_str() != Some("ATTIVA") {
-                        return Err("per usare soldi veri scrivi ATTIVA in maiuscolo".into());
+                    let confirmed = v["conferma"].as_bool() == Some(true)
+                        || matches!(v["conferma"].as_str(), Some("SI") | Some("ATTIVA"));
+                    if on && real && !confirmed {
+                        return Err("conferma richiesta per attivare il conto con soldi veri".into());
                     }
                     if on && !crate::broker::has_keys(&s.broker) {
                         return Err("inserisci prima le chiavi API del conto".into());
