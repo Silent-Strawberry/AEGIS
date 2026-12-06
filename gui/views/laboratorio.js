@@ -386,6 +386,8 @@ const TEST_GROUPS = [
     ['p.', 'crash_expo', 'Esposizione durante il crollo', 'pct', ''],
     ['p.', 'atr_stop_mult', 'Trailing stop (multipli di ATR)', 'num', 'Vende se il prezzo scende di k volte la volatilità dal massimo (0 = spento).'],
     ['p.', 'cat_stop', 'Stop anti-catastrofe', 'pct', 'Vende se il titolo perde questa quota sotto il prezzo medio (0 = spento).'],
+    ['p.', 'breakeven_trigger', 'Trailing Breakeven Stop (soglia guadagno)', 'pct', 'Quando un titolo raggiunge +X%, alza lo stop almeno in pari (0 = spento).'],
+    ['p.', 'vol_spike_cut', 'Freno Spike Volatilità (vol 10g / 60g)', 'num', 'Se la volatilità a 10g dell\'indice supera K× quella a 60g dimezza l\'esposizione (0 = spento).'],
     ['p.', 'stop_cooldown_days', 'Cooldown post-stop (sedute)', 'int', 'Blocca il riacquisto di un titolo uscito per stop per N sedute (stile Freqtrade, 0 = solo il giorno dello stop).'],
     ['p.', 'stoploss_guard_n', 'StoplossGuard globale (stop in 20 sedute)', 'int', 'Se scattano almeno N stop in 20 sedute, dimezza l\'esposizione per 10 sedute (stile Freqtrade, 0 = spento).'],
     ['p.', 'dd_brake', 'Freno sul calo del conto', 'pct', 'Oltre questo calo dal massimo l\'esposizione si dimezza (0 = spento).'],

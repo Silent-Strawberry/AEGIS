@@ -15,6 +15,7 @@ mod live;
 mod metrics;
 mod model;
 mod montecarlo;
+mod news_radar;
 mod notify;
 mod optimize;
 mod panel;

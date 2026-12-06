@@ -5,7 +5,7 @@ import { h, card, table, btn, openModal, confirmModal, toast } from '../ui.js';
 import { pct, pctSigned, num, date, dateTime, tone, qty } from '../format.js';
 import { icon } from '../icons.js';
 import { money } from '../console.js';
-import { desc, css, journal, botEntries, BOT_KINDS, periodChart, portfolioLive, simPortfolio, downloadCsv } from '../widgets.js';
+import { desc, journal, botEntries, BOT_KINDS, periodChart, portfolioLive, simPortfolio, downloadCsv } from '../widgets.js';
 
 export const title = 'Panoramica';
 
@@ -42,7 +42,7 @@ export async function mount(root, { signal } = {}) {
   const alertsCard = card('Avvisi', { actions: [icon('bell', 16)] });
   const alertsBox = h('div');
   alertsCard.body.append(alertsBox);
-  const newsCard = card(`Notizie in tempo reale · ${marketName()}`, { actions: [btn('Aggiorna', () => loadNews(), 'btn-ghost')] });
+  const newsCard = card(`Radar News & Spike di Mercato · ${marketName()}`, { actions: [btn('Aggiorna', () => loadNews(), 'btn-ghost')] });
   const newsBox = h('div');
   newsCard.body.append(newsBox);
 
@@ -112,7 +112,7 @@ export async function mount(root, { signal } = {}) {
   const diary = journal('Diario del mercato: tutte le azioni del bot', [], { kinds: BOT_KINDS.map(x => [x[0], x[1]]), filename: 'diario-bot-aegis.csv', emptyText: 'Nessuna azione registrata: avvia il bot.' });
   root.append(control, realBox, globalCard.el, ccCard.el, h('div', { class: 'two-col' }, alertsCard.el, newsCard.el), empty, kpis, chartCard.el, posCard.el, diary.el);
 
-  let rep = null; let bot = null; let liveData = null; let mkt = null; let realState = null;
+  let rep = null; let bot = null; let liveData = null; let mkt = null; let realState = null; let radarData = null;
 
   function paintBot() {
     if (!bot) return;
@@ -149,6 +149,10 @@ export async function mount(root, { signal } = {}) {
     }
     if (realState?.proposte?.length) add('warn', 'wallet', `${realState.proposte.length} ordini del conto reale aspettano la tua approvazione in Impostazioni conti.`);
     if (real && realState && !realState.attivo) add('info', 'wallet', `Modalità REALE, ma il conto reale di ${marketName()} non è attivo: nessun ordine verrà preparato.`);
+    if (radarData?.tensione >= 50) add('loss', 'alert-triangle', `Radar ${radarData.stato} (${radarData.tensione}/100): ${radarData.suggerimento}`);
+    for (const sp of (radarData?.spike ?? []).slice(0, 3)) {
+      add(sp.severita === 'CRITICA' ? 'loss' : 'warn', 'line-chart', `${sp.verdetto}${sp.newsCorrelata ? ` — "${sp.newsCorrelata}"` : ''}`);
+    }
     const order = { loss: 0, warn: 1, gain: 2, info: 3 };
     list.sort((a, b) => order[a.cls] - order[b.cls]);
     alertsBox.replaceChildren(...(list.length ? list.map(a => h('div', { class: `alert-row ${a.cls}` }, icon(a.ic, 16),
@@ -156,16 +160,63 @@ export async function mount(root, { signal } = {}) {
       : [h('div', { class: 'empty', text: 'Nessun avviso: tutto tranquillo.' })]));
   }
 
+  let newsFilter = 'all';
   async function loadNews() {
-    newsBox.replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Caricamento…'));
+    newsBox.replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Scansione radar e notizie…'));
     try {
-      const d = await get(withMarket('/api/news'), { quiet: true, signal, timeoutMs: 30000 });
-      const items = (d.notizie ?? []).map(n => ({ ...n, ts: Date.parse(n.data ?? '') || 0 })).sort((a, b) => b.ts - a.ts).slice(0, 25);
-      newsBox.replaceChildren(items.length ? h('ul', { class: 'news-list' }, items.map(n => h('li', { class: 'news-item' },
-        h('a', { attrs: { href: n.link, target: '_blank', rel: 'noopener noreferrer' }, text: n.titolo }),
-        h('div', { class: 'news-meta', text: `${n.fonte || 'fonte sconosciuta'}${n.ts ? ' · ' + dateTime(n.ts) : ''}` }))))
-        : h('div', { class: 'empty', text: 'Nessuna notizia recente.' }),
-      h('div', { class: 'hint', text: `Fonte: Google News, ricerca "${d.ricerca}". Aggiornate ogni 5 minuti.` }));
+      const d = await get(withMarket('/api/news-radar'), { quiet: true, signal, timeoutMs: 30000 }).catch(async () => {
+        const fb = await get(withMarket('/api/news'), { quiet: true, signal, timeoutMs: 30000 });
+        return { tensione: 0, stato: 'CALMO', sentimentMedio: 0, suggerimento: '', spike: [], notizie: fb.notizie ?? [] };
+      });
+      if (signal?.aborted) return;
+      radarData = d;
+      paintAlerts();
+      const allItems = (d.notizie ?? []).map(n => ({ ...n, ts: Date.parse(n.data ?? '') || 0 })).sort((a, b) => b.ts - a.ts);
+      const ten = d.tensione ?? 0;
+      const tCls = ten >= 75 ? 't-crit' : ten >= 50 ? 't-high' : ten >= 25 ? 't-warn' : 't-calm';
+      const stCls = ten >= 75 ? 'loss' : ten >= 50 ? 'warn' : ten >= 25 ? 'warn' : 'gain';
+      const head = h('div', { class: 'radar-head' },
+        h('span', { class: `pill ${stCls}`, text: `${d.stato ?? 'CALMO'} · ${ten}/100` }),
+        h('div', { class: 'tension-wrap' },
+          h('div', { class: 'tension-bar' }, h('div', { class: `tension-fill ${tCls}`, attrs: { style: `width:${Math.min(100, Math.max(4, ten))}%` } })),
+          h('span', { class: 'hint num', text: `Sentiment ${pctSigned(d.sentimentMedio ?? 0, 0)}` })));
+      const hintBar = d.suggerimento ? h('div', { class: `hint ${ten >= 50 ? 'warn' : ''}`, text: d.suggerimento }) : null;
+      const spikeBlock = (d.spike?.length) ? table([
+        { label: 'Titolo', value: s => s.nome ?? s.titolo },
+        { label: 'Oggi', num: true, value: s => h('span', { class: tone(s.variazioneOggi), text: pctSigned(s.variazioneOggi, 1) }) },
+        { label: 'Allerta', value: s => h('span', { class: s.severita === 'CRITICA' ? 'loss' : 'warn', text: s.severita }) },
+        { label: 'Possibile causa', value: s => (s.newsCorrelata && s.newsLink ? h('a', { attrs: { href: s.newsLink, target: '_blank', rel: 'noopener noreferrer' }, text: s.newsCorrelata }) : s.verdetto) },
+      ], d.spike) : null;
+
+      const CAT_LABELS = { SHOCK_CRASH: ['SHOCK', 'tag-crit'], MACRO_TASSI: ['MACRO', 'tag-macro'], UTILI_EARNINGS: ['UTILI', 'tag-earn'], M_AND_A: ['M&A', 'tag-earn'], RALLY_SPIKE: ['RALLY', 'tag-rally'], GENERALE: ['NEWS', 'tag-muted'] };
+      const FILTERS = [['all', 'Tutte'], ['crit', 'Critiche/Alte'], ['macro', 'Macro/Tassi'], ['earn', 'Utili & M&A'], ['rally', 'Rally']];
+      const chips = h('div', { class: 'chip-row' });
+      const listWrap = h('div');
+      const paintFeed = () => {
+        chips.replaceChildren(...FILTERS.map(([id, lab]) => h('button', {
+          class: `chip ${newsFilter === id ? 'gain' : ''}`, attrs: { type: 'button' }, text: lab,
+          on: { click: () => { newsFilter = id; paintFeed(); } },
+        })));
+        const filtered = allItems.filter(n => {
+          if (newsFilter === 'crit') return n.severita === 'CRITICA' || n.severita === 'ALTA';
+          if (newsFilter === 'macro') return n.categoria === 'MACRO_TASSI';
+          if (newsFilter === 'earn') return n.categoria === 'UTILI_EARNINGS' || n.categoria === 'M_AND_A';
+          if (newsFilter === 'rally') return n.categoria === 'RALLY_SPIKE';
+          return true;
+        }).slice(0, 25);
+        listWrap.replaceChildren(filtered.length ? h('ul', { class: 'news-list' }, filtered.map(n => {
+          const [cLab, cCls] = CAT_LABELS[n.categoria] ?? ['NEWS', 'tag-muted'];
+          const sevTag = (n.severita === 'CRITICA' || n.severita === 'ALTA') ? h('span', { class: `tag ${n.severita === 'CRITICA' ? 'tag-crit' : 'tag-high'}`, text: n.severita }) : null;
+          const symTags = (n.titoliCorrelati ?? []).slice(0, 2).map(s => h('span', { class: 'tag', text: s }));
+          return h('li', { class: 'news-item' },
+            h('div', { class: 'news-head' },
+              h('a', { attrs: { href: n.link, target: '_blank', rel: 'noopener noreferrer' }, text: n.titolo }),
+              h('div', { class: 'news-tags' }, h('span', { class: `tag ${cCls}`, text: cLab }), sevTag, ...symTags)),
+            h('div', { class: 'news-meta', text: `${n.fonte || 'fonte sconosciuta'}${n.ts ? ' · ' + dateTime(n.ts) : ''}` }));
+        })) : h('div', { class: 'empty', text: 'Nessuna notizia per questo filtro.' }));
+      };
+      paintFeed();
+      newsBox.replaceChildren(...[head, hintBar, spikeBlock, chips, listWrap, h('div', { class: 'hint', text: 'Radar News & Spike (Google News + quote live). Aggiornamento automatico ogni 5 minuti.' })].filter(Boolean));
     } catch (e) {
       if (e?.code === 'aborted') return;
       newsBox.replaceChildren(h('div', { class: 'empty', text: `Notizie non disponibili: ${e.message}` }));

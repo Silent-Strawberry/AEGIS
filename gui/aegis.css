@@ -133,3 +133,22 @@ html.mode-live { --accent:#8b5cf6; --accent-light:#a78bfa; --accent-soft:rgb(139
 .settings-group { border-top: 1px solid var(--border); padding: 8px 0; }
 .settings-group > summary { cursor: pointer; font-weight: 600; }
 .settings-group .muted { margin: 4px 0 8px; }
+
+/* ---- Radar News & Spike di Mercato ---- */
+.radar-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px; }
+.tension-wrap { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 180px; }
+.tension-bar { flex: 1; height: 8px; border-radius: 999px; background: var(--bg-3); overflow: hidden; border: 1px solid var(--border); }
+.tension-fill { height: 100%; border-radius: 999px; transition: width .25s ease; }
+.tension-fill.t-calm { background: var(--gain); }
+.tension-fill.t-warn { background: var(--warn); }
+.tension-fill.t-high { background: #f97316; }
+.tension-fill.t-crit { background: var(--loss); }
+.news-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.news-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; flex-shrink: 0; }
+.tag { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; letter-spacing: .04em; border: 1px solid var(--border); color: var(--text-3); }
+.tag-crit { color: var(--loss); border-color: rgb(244 63 94 / .5); background: rgb(244 63 94 / .10); }
+.tag-high { color: #f97316; border-color: rgb(249 115 22 / .45); background: rgb(249 115 22 / .10); }
+.tag-macro { color: var(--accent-light); border-color: rgb(139 92 246 / .45); background: rgb(139 92 246 / .10); }
+.tag-earn { color: #38bdf8; border-color: rgb(56 189 248 / .45); background: rgb(56 189 248 / .10); }
+.tag-rally { color: var(--gain); border-color: rgb(16 185 129 / .45); background: rgb(16 185 129 / .10); }
+.tag-muted { color: var(--text-3); }

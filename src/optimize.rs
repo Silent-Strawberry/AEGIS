@@ -110,6 +110,8 @@ pub fn sample(rng: &mut StdRng) -> Params {
         stoploss_guard_n: 0,
         min_dollar_vol: 0.0,
         max_ext_sma200: 0.0,
+        breakeven_trigger: 0.0,
+        vol_spike_cut: 0.0,
     };
     monotone(&mut p);
     p
@@ -291,6 +293,8 @@ pub fn search(pn: &Panel, st: &Settings, t0: usize, t1: usize, n: usize, seed: u
             c.hrp_blend = [0.0, 0.0, 0.35, 0.70, 1.0][re.gen_range(0..5)];
             c.stop_cooldown_days = [0, 0, 5, 10, 20][re.gen_range(0..5)];
             c.stoploss_guard_n = [0, 0, 0, 2, 3][re.gen_range(0..5)];
+            c.breakeven_trigger = [0.0, 0.0, 0.08, 0.12, 0.20][re.gen_range(0..5)];
+            c.vol_spike_cut = [0.0, 0.0, 1.6, 2.0, 2.5][re.gen_range(0..5)];
         }
     }
     if obj.crash_search {

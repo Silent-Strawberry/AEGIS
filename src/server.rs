@@ -297,6 +297,21 @@ fn bot_cycle(state: &Shared) {
                 Err(e) => lock_state(&state).bot.log("errore", &m, format!("conto reale: {e}")),
             }
         }
+        // Radar News & Spike: controlla tensioni e anomalie live sul mercato
+        let radar = crate::news_radar::scan(&m);
+        let tensione = radar["tensione"].as_u64().unwrap_or(0);
+        let n_spike = radar["spike"].as_array().map(|a| a.len()).unwrap_or(0);
+        if tensione >= 50 || n_spike > 0 {
+            let msg = format!(
+                "Radar {} (tensione {}/100): {} spike rilevati. {}",
+                radar["stato"].as_str().unwrap_or(""),
+                tensione,
+                n_spike,
+                radar["suggerimento"].as_str().unwrap_or("")
+            );
+            lock_state(&state).bot.log("spike", &m, &msg);
+            crate::notify::send_event(crate::notify::EventKind::MarketSpike, &m, &msg);
+        }
     }
 }
 
@@ -936,6 +951,7 @@ fn handle(mut req: Request, state: Shared) {
             Ok(crate::gui_api::intraday(&pos, cash, &st.universe.benchmark))
         }),
         (Method::Get, "/api/news") => market_file(&q).and_then(|m| crate::gui_api::news(&m)),
+        (Method::Get, "/api/news-radar") => market_file(&q).map(|m| crate::news_radar::scan(&m)),
         (Method::Get, "/api/impostazioni") => market_file(&q).and_then(|m| crate::gui_api::settings_json(Path::new(&m))),
         (Method::Post, "/api/impostazioni") => {
             let v = read_body(&mut req);

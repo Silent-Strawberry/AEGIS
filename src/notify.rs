@@ -39,6 +39,8 @@ pub struct NotifyConfig {
     pub on_errors: bool,
     /// Invia avviso al completamento di un nuovo studio (`aegis simula`).
     pub on_study: bool,
+    /// Invia avviso su spike di mercato o notizie critiche rilevate dal Radar.
+    pub on_market_spikes: bool,
 }
 
 impl Default for NotifyConfig {
@@ -54,6 +56,7 @@ impl Default for NotifyConfig {
             on_crash_guard: true,
             on_errors: true,
             on_study: false,
+            on_market_spikes: true,
         }
     }
 }
@@ -66,6 +69,7 @@ pub enum EventKind {
     CrashGuard,
     Error,
     Study,
+    MarketSpike,
 }
 
 impl EventKind {
@@ -76,6 +80,7 @@ impl EventKind {
             EventKind::CrashGuard => "crash_guard",
             EventKind::Error => "errore",
             EventKind::Study => "studio",
+            EventKind::MarketSpike => "spike",
         }
     }
 
@@ -86,6 +91,7 @@ impl EventKind {
             EventKind::CrashGuard => "CRASH GUARD ATTIVATO",
             EventKind::Error => "Errore operativo",
             EventKind::Study => "Nuovo studio completato",
+            EventKind::MarketSpike => "SPIKE DI MERCATO / NEWS CRITICA",
         }
     }
 }
@@ -107,6 +113,7 @@ pub fn should_send(cfg: &NotifyConfig, kind: EventKind) -> bool {
         EventKind::CrashGuard => cfg.on_crash_guard,
         EventKind::Error => cfg.on_errors,
         EventKind::Study => cfg.on_study,
+        EventKind::MarketSpike => cfg.on_market_spikes,
     }
 }
 
@@ -115,7 +122,7 @@ pub fn format_webhook_payload(webhook_url: &str, kind: EventKind, market: &str, 
     if webhook_url.contains("discord.com/api/webhooks") || webhook_url.contains("discordapp.com/api/webhooks") {
         let color = match kind {
             EventKind::KillSwitch | EventKind::Error => 0xE53935,
-            EventKind::CrashGuard => 0xFB8C00,
+            EventKind::CrashGuard | EventKind::MarketSpike => 0xFB8C00,
             EventKind::Proposals => 0x8E24AA,
             EventKind::Study => 0x1E88E5,
         };
@@ -254,6 +261,11 @@ mod tests {
         let cfg = NotifyConfig::default();
         assert!(!cfg.enabled);
         assert!(!should_send(&cfg, EventKind::KillSwitch));
+        let mut enabled = cfg.clone();
+        enabled.enabled = true;
+        assert!(should_send(&enabled, EventKind::MarketSpike));
+        let p = format_webhook_payload("https://discord.com/api/webhooks/1/2", EventKind::MarketSpike, "usa", "Spike rilevato");
+        assert_eq!(p["embeds"][0]["color"], 0xFB8C00);
     }
 
     #[test]

@@ -84,6 +84,8 @@ pub struct Panel {
     pub close: Vec<Vec<f64>>,
     /// Ultima chiusura nota (per la valorizzazione).
     pub last: Vec<Vec<f64>>,
+    /// Rendimenti logaritmici giornalieri causali precalcolati su `last` (0.0 se non disponibile).
+    pub log_ret: Vec<Vec<f64>>,
     /// Fattore di rettifica per seduta (riportato in avanti): prezzo quotato = rettificato / factor.
     pub factor: Vec<Vec<f64>>,
     pub atr: Vec<Vec<f64>>,
@@ -234,6 +236,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         low: vec![],
         close: vec![],
         last: vec![],
+        log_ret: vec![],
         factor: vec![],
         atr: vec![],
         sma200: vec![],
@@ -303,6 +306,13 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         for v in last.iter_mut() {
             if v.is_finite() { lv = *v } else { *v = lv }
         }
+        let mut lr = vec![0.0; tn];
+        for d in 1..tn {
+            let (a, b) = (last[d - 1], last[d]);
+            if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 {
+                lr[d] = (b / a).ln();
+            }
+        }
         let mut lf = 1.0;
         for v in fa.iter_mut() {
             if v.is_finite() && *v > 0.0 { lf = *v } else { *v = lf }
@@ -317,6 +327,7 @@ pub fn build(series: &[Series], st: &Settings) -> Result<Panel, String> {
         p.low.push(l);
         p.close.push(cc);
         p.last.push(last);
+        p.log_ret.push(lr);
         p.factor.push(fa);
         p.atr.push(a);
         p.sma200.push(sm);
