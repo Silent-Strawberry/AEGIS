@@ -483,10 +483,16 @@ pub fn plan(
     out
 }
 
-fn live_price_for(broker: &str, sym: &str, bitvavo_prices: &std::collections::HashMap<String, f64>) -> Option<f64> {
-    if broker == "bitvavo" {
-        bitvavo_prices.get(&broker::to_broker("bitvavo", sym)).copied()
-    } else if broker == "ibkr" {
+fn live_price_for(broker: &str, sym: &str, exchange_prices: &std::collections::HashMap<String, f64>) -> Option<f64> {
+    if broker::is_crypto_exchange(broker) {
+        exchange_prices
+            .get(&broker::to_broker(broker, sym))
+            .copied()
+            .or_else(|| {
+                let target_cur = if broker == "binance_testnet" { "USD" } else { "EUR" };
+                crate::bot::live_in_base(sym, target_cur, &Default::default()).map(|x| x.0)
+            })
+    } else if broker::is_eur_equity(broker) {
         // azioni europee: prezzo live convertito in euro (franchi svizzeri, sterline)
         crate::bot::live_in_base(sym, "EUR", &Default::default()).map(|x| x.0)
     } else {
@@ -522,11 +528,9 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
         .flatten()
         .filter_map(|o| Some((o["titolo"].as_str()?.to_string(), o["peso"].as_f64()?, o["motivo"].as_str().unwrap_or("").to_string())))
         .collect();
-    let prices = if s_snap.broker == "bitvavo" { broker::bitvavo_prices().unwrap_or_default() } else { Default::default() };
-    let is_bitvavo = s_snap.broker == "bitvavo";
-    let is_ibkr = s_snap.broker == "ibkr";
+    let prices = broker::prices_for(&s_snap.broker).unwrap_or_default();
     let price_of = |sym: &str| -> Option<f64> { live_price_for(&s_snap.broker, sym, &prices) };
-    let floor = if is_bitvavo { 5.0 } else if is_ibkr { 100.0 } else { 1.0 };
+    let floor = broker::min_order_amount(&s_snap.broker);
     let mut proposte = plan(&goals, &acct.holdings, acct.cash, s_snap.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s_snap.broker));
     if let Some(ref why) = daily_breaker_err {
         for p in &mut proposte {
@@ -635,8 +639,8 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
         None
     };
 
-    let bv_prices = if s_snap.broker == "bitvavo" && s_snap.max_price_dev_pct > 0.0 {
-        broker::bitvavo_prices().unwrap_or_default()
+    let bv_prices = if broker::is_crypto_exchange(&s_snap.broker) && s_snap.max_price_dev_pct > 0.0 {
+        broker::prices_for(&s_snap.broker).unwrap_or_default()
     } else {
         Default::default()
     };
