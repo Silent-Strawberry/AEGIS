@@ -5,7 +5,8 @@
 
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256, Sha512};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,32 +18,80 @@ pub struct BrokerInfo {
 }
 
 pub const BROKERS: &[BrokerInfo] = &[
+    // Azioni & ETF USA
     BrokerInfo { id: "alpaca_paper", name: "Alpaca paper (conto di prova)", real_money: false, currency: "USD" },
     BrokerInfo { id: "alpaca_live", name: "Alpaca reale", real_money: true, currency: "USD" },
+    BrokerInfo { id: "trading212_demo_us", name: "Trading 212 Demo USA (conto di prova)", real_money: false, currency: "USD" },
+    BrokerInfo { id: "trading212_live_us", name: "Trading 212 Reale USA (Invest)", real_money: true, currency: "USD" },
+    BrokerInfo { id: "tradier_sandbox", name: "Tradier Sandbox USA (conto di prova)", real_money: false, currency: "USD" },
+    BrokerInfo { id: "tradier_live", name: "Tradier Reale USA", real_money: true, currency: "USD" },
+    BrokerInfo { id: "ibkr_us", name: "Interactive Brokers USA (Client Portal Gateway)", real_money: true, currency: "USD" },
+    // Azioni & ETF Europa
+    BrokerInfo { id: "ibkr", name: "Interactive Brokers Europa (Client Portal Gateway)", real_money: true, currency: "EUR" },
+    BrokerInfo { id: "trading212_demo", name: "Trading 212 Demo Europa (conto di prova)", real_money: false, currency: "EUR" },
+    BrokerInfo { id: "trading212_live", name: "Trading 212 Reale Europa (Invest)", real_money: true, currency: "EUR" },
+    // Crypto
     BrokerInfo { id: "bitvavo", name: "Bitvavo (crypto in euro)", real_money: true, currency: "EUR" },
-    BrokerInfo { id: "ibkr", name: "Interactive Brokers (Client Portal Gateway)", real_money: true, currency: "EUR" },
+    BrokerInfo { id: "binance_testnet", name: "Binance Testnet (crypto conto di prova)", real_money: false, currency: "USDT" },
+    BrokerInfo { id: "binance", name: "Binance Spot (crypto in euro)", real_money: true, currency: "EUR" },
+    BrokerInfo { id: "kraken", name: "Kraken (crypto in euro)", real_money: true, currency: "EUR" },
 ];
 
 pub fn info(id: &str) -> Option<&'static BrokerInfo> {
     BROKERS.iter().find(|b| b.id == id)
 }
 
-/// Broker ammessi per un mercato: Alpaca per le azioni USA, Bitvavo per le crypto, Interactive Brokers
-/// per le azioni europee.
+/// Broker/exchange ammessi per ciascun mercato.
 pub fn brokers_for(cfg_file: &str) -> Vec<&'static str> {
     let f = cfg_file.to_lowercase();
     if f.contains("crypto") {
-        vec!["bitvavo"]
+        vec!["bitvavo", "binance_testnet", "binance", "kraken"]
     } else if f.contains("europa") {
-        vec!["ibkr"]
+        vec!["ibkr", "trading212_demo", "trading212_live"]
     } else {
-        vec!["alpaca_paper", "alpaca_live"]
+        vec![
+            "alpaca_paper",
+            "alpaca_live",
+            "trading212_demo_us",
+            "trading212_live_us",
+            "tradier_sandbox",
+            "tradier_live",
+            "ibkr_us",
+        ]
     }
 }
 
-/// Il broker usa azioni intere (Interactive Brokers sulle azioni europee) invece di importi frazionari.
+/// Il broker richiede quantita' intere (IBKR e Tradier) invece di importi frazionari.
 pub fn whole_shares(broker: &str) -> bool {
-    broker == "ibkr"
+    matches!(broker, "ibkr" | "ibkr_us" | "tradier_sandbox" | "tradier_live")
+}
+
+/// Importo minimo consigliato per ordine in base a commissioni/regole del broker.
+pub fn min_order_amount(broker: &str) -> f64 {
+    match broker {
+        "ibkr" => 100.0,
+        "ibkr_us" => 50.0,
+        "binance" | "binance_testnet" | "kraken" => 10.0,
+        "bitvavo" | "trading212_demo" | "trading212_live" | "trading212_demo_us" | "trading212_live_us" => 5.0,
+        _ => 1.0,
+    }
+}
+
+pub fn is_crypto_exchange(broker: &str) -> bool {
+    matches!(broker, "bitvavo" | "binance" | "binance_testnet" | "kraken")
+}
+
+pub fn is_eur_equity(broker: &str) -> bool {
+    matches!(broker, "ibkr" | "trading212_demo" | "trading212_live")
+}
+
+pub fn prices_for(broker: &str) -> Result<HashMap<String, f64>, String> {
+    match broker {
+        "bitvavo" => bitvavo_prices(),
+        "binance" | "binance_testnet" => binance_prices(broker),
+        "kraken" => kraken_prices(),
+        _ => Ok(HashMap::new()),
+    }
 }
 
 // ---------------------------------------------------------------- chiavi cifrate (DPAPI)
@@ -134,7 +183,7 @@ pub fn delete_keys(broker: &str) -> Result<(), String> {
 
 /// Interactive Brokers non usa chiavi: l'accesso si fa nel Client Portal Gateway.
 pub fn has_keys(broker: &str) -> bool {
-    broker == "ibkr" || load_all().get(broker).is_some()
+    matches!(broker, "ibkr" | "ibkr_us") || load_all().get(broker).is_some()
 }
 
 fn keys(broker: &str) -> Result<(String, String), String> {
@@ -143,23 +192,109 @@ fn keys(broker: &str) -> Result<(String, String), String> {
     Ok((k["key"].as_str().unwrap_or("").to_string(), k["secret"].as_str().unwrap_or("").to_string()))
 }
 
+// ---------------------------------------------------------------- Base64 RFC 4648 (zero dipendenze)
+
+const B64_TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TBL[((n >> 18) & 63) as usize] as char);
+        out.push(B64_TBL[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { B64_TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64_TBL[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err("stringa base64 non valida".into());
+    }
+    let val = |c: u8| -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("carattere base64 non valido".into()),
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for ch in clean.chunks(4) {
+        let pad = ch.iter().filter(|&&b| b == b'=').count();
+        let v0 = val(ch[0])?;
+        let v1 = val(ch[1])?;
+        let v2 = if ch[2] == b'=' { 0 } else { val(ch[2])? };
+        let v3 = if ch[3] == b'=' { 0 } else { val(ch[3])? };
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if pad < 1 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- simboli
 
-/// Simbolo Yahoo -> simbolo del broker (BRK-B -> BRK.B su Alpaca; BTC-USD -> BTC-EUR su Bitvavo).
+pub fn kraken_asset_to_yahoo(asset: &str) -> String {
+    let a = asset.trim().to_uppercase();
+    let base = match a.as_str() {
+        "XXBT" | "XBT" => "BTC",
+        "XETH" => "ETH",
+        "XXRP" => "XRP",
+        "XLTC" => "LTC",
+        "XXLM" => "XLM",
+        "XXDG" | "XDG" => "DOGE",
+        "XETC" => "ETC",
+        "XZEC" => "ZEC",
+        "XXMR" => "XMR",
+        _ => a.as_str(),
+    };
+    format!("{base}-USD")
+}
+
+/// Simbolo Yahoo -> simbolo del broker (Bitvavo: BTC-EUR; Binance: BTCEUR / BTCUSDT; Kraken: XBTEUR; Alpaca/Tradier: BRK.B).
 pub fn to_broker(broker: &str, sym: &str) -> String {
-    if broker == "bitvavo" {
-        format!("{}-EUR", sym.split('-').next().unwrap_or(sym))
-    } else {
-        sym.replace('-', ".")
+    let base = sym.split('-').next().unwrap_or(sym).trim().to_uppercase();
+    match broker {
+        "bitvavo" => format!("{base}-EUR"),
+        "binance" => format!("{base}EUR"),
+        "binance_testnet" => format!("{base}USDT"),
+        "kraken" => {
+            let kb = match base.as_str() {
+                "BTC" => "XBT",
+                "DOGE" => "XDG",
+                _ => base.as_str(),
+            };
+            format!("{kb}EUR")
+        }
+        _ => sym.replace('-', "."),
     }
 }
 
 /// Simbolo del broker -> simbolo Yahoo usato da AEGIS.
 pub fn from_broker(broker: &str, sym: &str) -> String {
-    if broker == "bitvavo" {
-        format!("{}-USD", sym.split('-').next().unwrap_or(sym))
-    } else {
-        sym.replace('.', "-")
+    let u = sym.trim().to_uppercase();
+    match broker {
+        "bitvavo" => format!("{}-USD", u.split('-').next().unwrap_or(&u)),
+        "binance" => format!("{}-USD", u.strip_suffix("EUR").unwrap_or(&u)),
+        "binance_testnet" => format!("{}-USD", u.strip_suffix("USDT").unwrap_or(&u)),
+        "kraken" => {
+            let b = u.strip_suffix("ZEUR").or_else(|| u.strip_suffix("EUR")).unwrap_or(&u);
+            kraken_asset_to_yahoo(b)
+        }
+        _ => sym.replace('.', "-"),
     }
 }
 
@@ -545,21 +680,25 @@ fn ib_contract(sym: &str) -> Result<(i64, String), String> {
     Ok((c, cur))
 }
 
-fn ib_fx_to_eur(cur: &str) -> Result<f64, String> {
+fn ib_fx_to_cur(cur: &str, target: &str) -> Result<f64, String> {
     let c = cur.trim().to_uppercase();
-    if c == "EUR" || c.is_empty() {
+    let tgt = target.trim().to_uppercase();
+    if c == tgt || c.is_empty() {
         return Ok(1.0);
     }
     // Pence britannici (GBX / GBp su LSE) = 1/100 di GBP
     let (lookup, scale) = if c == "GBX" || cur.trim() == "GBp" { ("GBP", 0.01) } else { (c.as_str(), 1.0) };
-    crate::bot::quote(&format!("EUR{lookup}=X"))
+    if lookup == tgt {
+        return Ok(scale);
+    }
+    crate::bot::quote(&format!("{tgt}{lookup}=X"))
         .and_then(|q| q["prezzo"].as_f64())
         .filter(|r| r.is_finite() && *r > 0.0)
         .map(|r| scale / r)
-        .ok_or_else(|| format!("cambio EUR/{lookup} non disponibile per Interactive Brokers"))
+        .ok_or_else(|| format!("cambio {tgt}/{lookup} non disponibile per Interactive Brokers"))
 }
 
-fn ib_account() -> Result<Account, String> {
+fn ib_account_in(target_cur: &str) -> Result<Account, String> {
     let id = ib_account_id()?;
     let f = |v: &Value| v["amount"].as_f64().or(v.as_f64()).unwrap_or(0.0);
     let sum = ib("GET", &format!("/portfolio/{id}/summary"), None)?;
@@ -578,14 +717,14 @@ fn ib_account() -> Result<Account, String> {
         let conid = p["conid"].as_i64().unwrap_or(0);
         let ticker = p["ticker"].as_str().or(p["contractDesc"].as_str()).unwrap_or("").to_string();
         let sym = by_conid(conid).or_else(|| p["listingExchange"].as_str().and_then(yahoo_suffix).map(|s| format!("{ticker}.{s}"))).unwrap_or(ticker);
-        let fx = ib_fx_to_eur(p["currency"].as_str().unwrap_or("EUR"))?;
+        let fx = ib_fx_to_cur(p["currency"].as_str().unwrap_or(target_cur), target_cur)?;
         let price = p["mktPrice"].as_f64().unwrap_or(0.0) * fx;
         holdings.push(Holding { symbol: sym, qty, price, value: qty * price });
     }
     Ok(Account {
         equity: f(&sum["netliquidation"]),
         cash: f(&sum["totalcashvalue"]),
-        currency: sum["netliquidation"]["currency"].as_str().unwrap_or("EUR").to_string(),
+        currency: sum["netliquidation"]["currency"].as_str().unwrap_or(target_cur).to_string(),
         holdings,
         market_open: None,
         status: if id.starts_with("DU") { format!("conto PAPER {id} (nessun soldo vero)") } else { format!("conto REALE {id}") },
@@ -700,18 +839,17 @@ pub fn build_ibkr_order(conid: i64, sym: &str, buy: bool, qty_whole: f64, limit_
     json!({ "orders": [item] })
 }
 
-fn ib_place(sym: &str, buy: bool, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
+fn ib_place_in(sym: &str, buy: bool, qty: f64, limit_px: Option<f64>, target_cur: &str) -> Result<Value, String> {
     let q = qty.floor();
     if q < 1.0 {
         return Err("importo troppo piccolo per comprare o vendere un'azione intera".into());
     }
     let id = ib_account_id()?;
     let (conid, cur) = ib_contract(sym)?;
-    // Se e' un ordine Limit, riconverte `limit_px` da EUR alla valuta nativa reale del contratto (es. GBX su LSE, CHF su EBS)
     let native_limit = match limit_px {
-        Some(lp_eur) => {
-            let fx = ib_fx_to_eur(&cur)?;
-            Some(ib_eur_to_native_limit(lp_eur, fx)?)
+        Some(lp_tgt) => {
+            let fx = ib_fx_to_cur(&cur, target_cur)?;
+            Some(ib_eur_to_native_limit(lp_tgt, fx)?)
         }
         None => None,
     };
@@ -753,7 +891,537 @@ fn ib_cancel_all() -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- conto e ordini
+// ---------------------------------------------------------------- Binance & Binance Testnet
+
+fn binance_base(broker: &str) -> &'static str {
+    if broker == "binance_testnet" { "https://testnet.binance.vision" } else { "https://api.binance.com" }
+}
+
+fn binance_quote_asset(broker: &str) -> &'static str {
+    if broker == "binance_testnet" { "USDT" } else { "EUR" }
+}
+
+pub fn binance_query_signed(secret: &str, params: &str, ts_ms: i64) -> String {
+    let q = if params.is_empty() {
+        format!("timestamp={ts_ms}&recvWindow=10000")
+    } else {
+        format!("{params}&timestamp={ts_ms}&recvWindow=10000")
+    };
+    let sig = hmac_hex(secret, &q);
+    format!("{q}&signature={sig}")
+}
+
+fn binance(broker: &str, method: &str, path: &str, params: &str) -> Result<Value, String> {
+    let (k, s) = keys(broker)?;
+    let max_tries = if method == "GET" { 3 } else { 1 };
+    let mut last_err = None;
+    for attempt in 0..max_tries {
+        let ts = chrono::Utc::now().timestamp_millis();
+        let signed = binance_query_signed(&s, params, ts);
+        let url = format!("{}{path}?{signed}", binance_base(broker));
+        let req = agent().request(method, &url).set("X-MBX-APIKEY", &k).set("Accept", "application/json");
+        let res = req.call();
+        match res {
+            Ok(resp) => {
+                let txt = resp.into_string().unwrap_or_default();
+                return Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) });
+            }
+            Err(e) => {
+                let retryable = match &e {
+                    ureq::Error::Status(code, _) => is_retryable_http(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                last_err = Some(api_error(e));
+                if retryable && attempt + 1 < max_tries {
+                    std::thread::sleep(Duration::from_millis(300u64 << attempt));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "errore chiamata Binance".into()))
+}
+
+pub fn binance_prices(broker: &str) -> Result<HashMap<String, f64>, String> {
+    let mut last_err = None;
+    let url = format!("{}/api/v3/ticker/price", binance_base(broker));
+    for attempt in 0..3 {
+        match agent().get(&url).call() {
+            Ok(resp) => {
+                let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+                return Ok(v
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| {
+                        let m = x["symbol"].as_str()?.to_string();
+                        let px = x["price"].as_str()?.parse::<f64>().ok()?;
+                        (px.is_finite() && px > 0.0).then_some((m, px))
+                    })
+                    .collect());
+            }
+            Err(e) => {
+                let retryable = match &e {
+                    ureq::Error::Status(code, _) => is_retryable_http(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                last_err = Some(api_error(e));
+                if retryable && attempt + 1 < 3 {
+                    std::thread::sleep(Duration::from_millis(300u64 << attempt));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "errore lettura prezzi Binance".into()))
+}
+
+fn binance_account(broker: &str) -> Result<Account, String> {
+    let a = binance(broker, "GET", "/api/v3/account", "")?;
+    let prices = binance_prices(broker)?;
+    let quote_cur = binance_quote_asset(broker);
+    let mut cash = 0.0;
+    let mut locked_cash = 0.0;
+    let mut locked_assets = 0.0;
+    let mut holdings = Vec::new();
+    for b in a["balances"].as_array().into_iter().flatten() {
+        let asset = b["asset"].as_str().unwrap_or("");
+        let free: f64 = b["free"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0).max(0.0);
+        let locked: f64 = b["locked"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0).max(0.0);
+        if free + locked <= 0.0 {
+            continue;
+        }
+        if asset == quote_cur {
+            cash += free;
+            locked_cash += locked;
+            continue;
+        }
+        let px = prices.get(&format!("{asset}{quote_cur}")).copied().unwrap_or(0.0);
+        locked_assets += locked * px;
+        if free > 0.0 && px > 0.0 {
+            holdings.push(Holding { symbol: format!("{asset}-USD"), qty: free, price: px, value: free * px });
+        }
+    }
+    let equity = cash + locked_cash + locked_assets + holdings.iter().map(|h| h.value).sum::<f64>();
+    Ok(Account {
+        equity,
+        cash,
+        currency: quote_cur.into(),
+        holdings,
+        market_open: Some(true),
+        status: if broker == "binance_testnet" { "Testnet attiva (nessun soldo vero)".into() } else { "Spot attivo".into() },
+    })
+}
+
+fn binance_place(broker: &str, bsym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
+    let side = if buy { "BUY" } else { "SELL" };
+    let cid = make_client_order_id(bsym, buy);
+    let params = if let Some(lp) = limit_px {
+        let q = if qty > 0.0 { qty } else { amount / lp };
+        let qs = floor_dec(q, 6);
+        if qs == "0" {
+            return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
+        }
+        format!("symbol={bsym}&side={side}&type=LIMIT&timeInForce=GTC&quantity={qs}&price={}&newClientOrderId={cid}", trim_dec(lp, 6))
+    } else if buy {
+        format!("symbol={bsym}&side=BUY&type=MARKET&quoteOrderQty={amount:.2}&newClientOrderId={cid}")
+    } else {
+        let qs = floor_dec(qty, 6);
+        if qs == "0" {
+            return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
+        }
+        format!("symbol={bsym}&side=SELL&type=MARKET&quantity={qs}&newClientOrderId={cid}")
+    };
+    binance(broker, "POST", "/api/v3/order", &params)
+}
+
+fn binance_cancel_all(broker: &str) -> Result<(), String> {
+    let open = binance(broker, "GET", "/api/v3/openOrders", "")?;
+    let mut syms = Vec::new();
+    for o in open.as_array().into_iter().flatten() {
+        if let Some(s) = o["symbol"].as_str() {
+            if !syms.contains(&s.to_string()) {
+                syms.push(s.to_string());
+            }
+        }
+    }
+    for s in syms {
+        binance(broker, "DELETE", "/api/v3/openOrders", &format!("symbol={s}"))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- Kraken
+
+pub fn kraken_signature(secret_b64: &str, path: &str, nonce: &str, post_data: &str) -> Result<String, String> {
+    let sec_bytes = b64_decode(secret_b64).map_err(|_| "API secret Kraken non in formato Base64 valido".to_string())?;
+    let mut sha = Sha256::new();
+    sha.update(nonce.as_bytes());
+    sha.update(post_data.as_bytes());
+    let sha_digest = sha.finalize();
+    let mut mac = Hmac::<Sha512>::new_from_slice(&sec_bytes).map_err(|_| "chiave HMAC Kraken non valida".to_string())?;
+    mac.update(path.as_bytes());
+    mac.update(&sha_digest);
+    Ok(b64_encode(&mac.finalize().into_bytes()))
+}
+
+fn kraken_private(path: &str, params: &str) -> Result<Value, String> {
+    let (k, s) = keys("kraken")?;
+    let nonce = chrono::Utc::now().timestamp_millis().to_string();
+    let body = if params.is_empty() { format!("nonce={nonce}") } else { format!("nonce={nonce}&{params}") };
+    let sig = kraken_signature(&s, path, &nonce, &body)?;
+    let resp = agent()
+        .post(&format!("https://api.kraken.com{path}"))
+        .set("API-Key", &k)
+        .set("API-Sign", &sig)
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send_string(&body)
+        .map_err(api_error)?;
+    let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+    if let Some(errs) = v["error"].as_array() {
+        if !errs.is_empty() {
+            let msg: Vec<&str> = errs.iter().filter_map(|e| e.as_str()).collect();
+            return Err(format!("Kraken: {}", msg.join("; ")));
+        }
+    }
+    Ok(v["result"].clone())
+}
+
+pub fn kraken_prices() -> Result<HashMap<String, f64>, String> {
+    let resp = agent().get("https://api.kraken.com/0/public/Ticker").call().map_err(api_error)?;
+    let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    if let Some(obj) = v["result"].as_object() {
+        for (pair, val) in obj {
+            if pair.ends_with("EUR") {
+                if let Some(px) = val["c"][0].as_str().and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0) {
+                    out.insert(pair.clone(), px);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn kraken_account() -> Result<Account, String> {
+    let bal = kraken_private("/0/private/Balance", "")?;
+    let prices = kraken_prices()?;
+    let mut cash = 0.0;
+    let mut holdings = Vec::new();
+    if let Some(obj) = bal.as_object() {
+        for (asset, val) in obj {
+            let qty: f64 = val.as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0).max(0.0);
+            if qty <= 0.0 {
+                continue;
+            }
+            if asset == "ZEUR" || asset == "EUR" {
+                cash += qty;
+                continue;
+            }
+            let ysym = kraken_asset_to_yahoo(asset);
+            let kb = to_broker("kraken", &ysym);
+            let kb_alt = format!("{asset}ZEUR");
+            let px = prices.get(&kb).or_else(|| prices.get(&kb_alt)).or_else(|| prices.get(&format!("{asset}EUR"))).copied().unwrap_or(0.0);
+            if px > 0.0 {
+                holdings.push(Holding { symbol: ysym, qty, price: px, value: qty * px });
+            }
+        }
+    }
+    let equity = cash + holdings.iter().map(|h| h.value).sum::<f64>();
+    Ok(Account { equity, cash, currency: "EUR".into(), holdings, market_open: Some(true), status: "attivo".into() })
+}
+
+fn kraken_place(bsym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
+    let side = if buy { "buy" } else { "sell" };
+    let body = if let Some(lp) = limit_px {
+        let q = if qty > 0.0 { qty } else { amount / lp };
+        let qs = floor_dec(q, 6);
+        if qs == "0" {
+            return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
+        }
+        format!("pair={bsym}&type={side}&ordertype=limit&volume={qs}&price={}", trim_dec(lp, 4))
+    } else {
+        let q = if buy {
+            let prices = kraken_prices()?;
+            let px = prices.get(bsym).copied().filter(|&x| x > 0.0).ok_or("prezzo Kraken non disponibile per calcolare il volume")?;
+            amount / px
+        } else {
+            qty
+        };
+        let qs = floor_dec(q, 6);
+        if qs == "0" {
+            return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
+        }
+        format!("pair={bsym}&type={side}&ordertype=market&volume={qs}")
+    };
+    kraken_private("/0/private/AddOrder", &body)
+}
+
+// ---------------------------------------------------------------- Trading 212 (Demo & Live Invest)
+
+fn t212_base(broker: &str) -> &'static str {
+    if broker.contains("demo") { "https://demo.trading212.com/api/v0" } else { "https://live.trading212.com/api/v0" }
+}
+
+fn t212(broker: &str, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    let (k, s) = keys(broker)?;
+    let auth = format!("Basic {}", b64_encode(format!("{k}:{s}").as_bytes()));
+    let url = format!("{}{path}", t212_base(broker));
+    let max_tries = if method == "GET" { 3 } else { 1 };
+    let mut last_err = None;
+    for attempt in 0..max_tries {
+        let req = agent().request(method, &url).set("Authorization", &auth).set("Accept", "application/json");
+        let res = match body {
+            Some(b) => req.send_json(b.clone()),
+            None => req.call(),
+        };
+        match res {
+            Ok(resp) => {
+                let txt = resp.into_string().unwrap_or_default();
+                return Ok(if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) });
+            }
+            Err(e) => {
+                let retryable = match &e {
+                    ureq::Error::Status(code, _) => is_retryable_http(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                last_err = Some(api_error(e));
+                if retryable && attempt + 1 < max_tries {
+                    std::thread::sleep(Duration::from_millis(400u64 << attempt));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "errore chiamata Trading 212".into()))
+}
+
+static T212_CACHE: std::sync::Mutex<Option<HashMap<String, Vec<(String, String)>>>> = std::sync::Mutex::new(None);
+
+fn t212_instruments(broker: &str) -> Result<Vec<(String, String)>, String> {
+    {
+        let g = T212_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = g.as_ref().and_then(|m| m.get(broker)) {
+            if !list.is_empty() {
+                return Ok(list.clone());
+            }
+        }
+    }
+    let v = t212(broker, "GET", "/equity/metadata/instruments", None)?;
+    let list: Vec<(String, String)> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| Some((x["ticker"].as_str()?.to_string(), x["shortName"].as_str().unwrap_or("").to_string())))
+        .collect();
+    let mut g = T212_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new).insert(broker.to_string(), list.clone());
+    Ok(list)
+}
+
+pub fn t212_find_ticker(instruments: &[(String, String)], yahoo_sym: &str) -> Option<String> {
+    let (base, suf) = yahoo_sym.rsplit_once('.').map(|(b, s)| (b.to_uppercase(), s.to_uppercase())).unwrap_or((yahoo_sym.to_uppercase(), String::new()));
+    let base_dot = base.replace('-', ".");
+    let want_us = suf.is_empty();
+    let ex_hint = match suf.as_str() {
+        "MI" => "m_",
+        "DE" | "F" => "d_",
+        "PA" => "p_",
+        "AS" => "a_",
+        "L" => "l_",
+        "SW" => "s_",
+        "MC" => "e_",
+        _ => "",
+    };
+    if want_us {
+        if let Some((t, _)) = instruments.iter().find(|(t, sn)| t.ends_with("_US_EQ") && (sn.eq_ignore_ascii_case(&base) || sn.eq_ignore_ascii_case(&base_dot) || t.starts_with(&format!("{base}_")))) {
+            return Some(t.clone());
+        }
+    } else if !ex_hint.is_empty() {
+        if let Some((t, _)) = instruments.iter().find(|(t, sn)| t.to_lowercase().contains(ex_hint) && (sn.eq_ignore_ascii_case(&base) || t.to_uppercase().starts_with(&base))) {
+            return Some(t.clone());
+        }
+    }
+    instruments.iter().find(|(t, sn)| sn.eq_ignore_ascii_case(&base) || t.eq_ignore_ascii_case(yahoo_sym)).map(|(t, _)| t.clone())
+}
+
+pub fn t212_to_yahoo(ticker: &str, instruments: &[(String, String)]) -> String {
+    let short = instruments.iter().find(|(t, _)| t == ticker).map(|(_, s)| s.as_str()).filter(|s| !s.is_empty());
+    let base = short.unwrap_or_else(|| ticker.split('_').next().unwrap_or(ticker));
+    let low = ticker.to_lowercase();
+    if low.ends_with("_us_eq") {
+        base.replace('.', "-")
+    } else if low.contains("m_eq") {
+        format!("{base}.MI")
+    } else if low.contains("d_eq") {
+        format!("{base}.DE")
+    } else if low.contains("p_eq") {
+        format!("{base}.PA")
+    } else if low.contains("a_eq") {
+        format!("{base}.AS")
+    } else if low.contains("l_eq") {
+        format!("{base}.L")
+    } else if low.contains("s_eq") {
+        format!("{base}.SW")
+    } else {
+        base.to_string()
+    }
+}
+
+fn t212_account(broker: &str) -> Result<Account, String> {
+    let cash_v = t212(broker, "GET", "/equity/account/cash", None)?;
+    let port = t212(broker, "GET", "/equity/portfolio", None)?;
+    let inst = t212_instruments(broker).unwrap_or_default();
+    let cash = cash_v["free"].as_f64().unwrap_or(0.0);
+    let total = cash_v["total"].as_f64().unwrap_or(0.0);
+    let mut holdings = Vec::new();
+    for p in port.as_array().into_iter().flatten() {
+        let qty = p["quantity"].as_f64().unwrap_or(0.0);
+        if qty == 0.0 {
+            continue;
+        }
+        let t = p["ticker"].as_str().unwrap_or("");
+        let px = p["currentPrice"].as_f64().unwrap_or(0.0);
+        holdings.push(Holding { symbol: t212_to_yahoo(t, &inst), qty, price: px, value: qty * px });
+    }
+    let equity = if total > 0.0 { total } else { cash + holdings.iter().map(|h| h.value).sum::<f64>() };
+    let cur = info(broker).map(|b| b.currency).unwrap_or("EUR").to_string();
+    Ok(Account {
+        equity,
+        cash,
+        currency: cur,
+        holdings,
+        market_open: None,
+        status: if broker.contains("demo") { "Demo attiva (nessun soldo vero)".into() } else { "Invest attivo".into() },
+    })
+}
+
+fn t212_place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
+    let inst = t212_instruments(broker)?;
+    let ticker = t212_find_ticker(&inst, sym).ok_or_else(|| format!("{sym}: strumento non trovato su Trading 212"))?;
+    let raw_q = if let Some(lp) = limit_px {
+        if qty > 0.0 { qty } else { amount / lp }
+    } else if qty > 0.0 {
+        qty
+    } else {
+        return Err("quantita' non valida per ordine Trading 212".into());
+    };
+    let signed_q = if buy { raw_q } else { -raw_q };
+    let q_round = (signed_q * 10000.0).trunc() / 10000.0;
+    if q_round == 0.0 {
+        return Err("quantita' troppo piccola per Trading 212".into());
+    }
+    if let Some(lp) = limit_px {
+        t212(broker, "POST", "/equity/orders/limit", Some(&json!({ "ticker": ticker, "quantity": q_round, "limitPrice": (lp * 100.0).round() / 100.0, "timeValidity": "DAY" })))
+    } else {
+        t212(broker, "POST", "/equity/orders/market", Some(&json!({ "ticker": ticker, "quantity": q_round })))
+    }
+}
+
+fn t212_cancel_all(broker: &str) -> Result<(), String> {
+    let orders = t212(broker, "GET", "/equity/orders", None)?;
+    for o in orders.as_array().into_iter().flatten() {
+        if let Some(id) = o["id"].as_i64() {
+            t212(broker, "DELETE", &format!("/equity/orders/{id}"), None)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- Tradier (Sandbox & Live USA)
+
+fn tradier_base(broker: &str) -> &'static str {
+    if broker == "tradier_sandbox" { "https://sandbox.tradier.com/v1" } else { "https://api.tradier.com/v1" }
+}
+
+fn tradier(broker: &str, method: &str, path: &str, form_body: Option<&str>) -> Result<(String, Value), String> {
+    let (acct_id, token) = keys(broker)?;
+    let full_path = path.replace("{id}", &acct_id);
+    let url = format!("{}{full_path}", tradier_base(broker));
+    let req = agent().request(method, &url).set("Authorization", &format!("Bearer {token}")).set("Accept", "application/json");
+    let res = match form_body {
+        Some(b) => req.set("Content-Type", "application/x-www-form-urlencoded").send_string(b),
+        None => req.call(),
+    };
+    let resp = res.map_err(api_error)?;
+    let txt = resp.into_string().unwrap_or_default();
+    let val = if txt.trim().is_empty() { Value::Null } else { serde_json::from_str(&txt).unwrap_or(Value::String(txt)) };
+    Ok((acct_id, val))
+}
+
+fn tradier_account(broker: &str) -> Result<Account, String> {
+    let (_, bal) = tradier(broker, "GET", "/accounts/{id}/balances", None)?;
+    let (_, pos) = tradier(broker, "GET", "/accounts/{id}/positions", None)?;
+    let b = &bal["balances"];
+    let equity = b["total_equity"].as_f64().unwrap_or(0.0);
+    let cash = b["total_cash"].as_f64().or_else(|| b["cash"]["cash_available"].as_f64()).unwrap_or(0.0);
+    let raw_p = &pos["positions"]["position"];
+    let items: Vec<&Value> = if let Some(arr) = raw_p.as_array() {
+        arr.iter().collect()
+    } else if raw_p.is_object() {
+        vec![raw_p]
+    } else {
+        vec![]
+    };
+    let mut holdings = Vec::new();
+    for p in items {
+        let qty = p["quantity"].as_f64().unwrap_or(0.0);
+        if qty == 0.0 {
+            continue;
+        }
+        let sym = from_broker(broker, p["symbol"].as_str().unwrap_or(""));
+        let px = crate::bot::quote(&sym).and_then(|q| q["prezzo"].as_f64()).unwrap_or(0.0);
+        holdings.push(Holding { symbol: sym, qty, price: px, value: qty * px });
+    }
+    Ok(Account {
+        equity,
+        cash,
+        currency: "USD".into(),
+        holdings,
+        market_open: None,
+        status: if broker == "tradier_sandbox" { "Sandbox attiva (nessun soldo vero)".into() } else { "attivo".into() },
+    })
+}
+
+fn tradier_place(broker: &str, bsym: &str, buy: bool, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
+    let q = qty.floor();
+    if q < 1.0 {
+        return Err("importo troppo piccolo per comprare o vendere un'azione intera".into());
+    }
+    let side = if buy { "buy" } else { "sell" };
+    let body = if let Some(lp) = limit_px {
+        format!("class=equity&symbol={bsym}&side={side}&quantity={q:.0}&type=limit&duration=day&price={lp:.2}")
+    } else {
+        format!("class=equity&symbol={bsym}&side={side}&quantity={q:.0}&type=market&duration=day")
+    };
+    tradier(broker, "POST", "/accounts/{id}/orders", Some(&body)).map(|(_, v)| v)
+}
+
+fn tradier_cancel_all(broker: &str) -> Result<(), String> {
+    let (_, v) = tradier(broker, "GET", "/accounts/{id}/orders", None)?;
+    let raw = &v["orders"]["order"];
+    let items: Vec<&Value> = if let Some(arr) = raw.as_array() {
+        arr.iter().collect()
+    } else if raw.is_object() {
+        vec![raw]
+    } else {
+        vec![]
+    };
+    for o in items {
+        let st = o["status"].as_str().unwrap_or("");
+        if matches!(st, "open" | "pending" | "partially_filled") {
+            if let Some(oid) = o["id"].as_i64() {
+                tradier(broker, "DELETE", &format!("/accounts/{{id}}/orders/{oid}"), None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- conto e ordini (dispatch unificato)
 
 #[derive(Clone, Debug)]
 pub struct Holding {
@@ -823,7 +1491,12 @@ pub fn account(broker: &str) -> Result<Account, String> {
             let equity = cash + locked_eur + locked_assets_val + holdings.iter().map(|h| h.value).sum::<f64>();
             Ok(Account { equity, cash, currency: "EUR".into(), holdings, market_open: Some(true), status: "attivo".into() })
         }
-        "ibkr" => ib_account(),
+        "binance" | "binance_testnet" => binance_account(broker),
+        "kraken" => kraken_account(),
+        "trading212_demo" | "trading212_live" | "trading212_demo_us" | "trading212_live_us" => t212_account(broker),
+        "tradier_sandbox" | "tradier_live" => tradier_account(broker),
+        "ibkr" => ib_account_in("EUR"),
+        "ibkr_us" => ib_account_in("USD"),
         _ => Err("broker sconosciuto".into()),
     }
 }
@@ -857,7 +1530,12 @@ pub fn place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64, limit_px
             }
             bitvavo("POST", "/order", Some(&o))
         }
-        "ibkr" => ib_place(sym, buy, qty, limit_px),
+        "binance" | "binance_testnet" => binance_place(broker, &bsym, buy, amount, qty, limit_px),
+        "kraken" => kraken_place(&bsym, buy, amount, qty, limit_px),
+        "trading212_demo" | "trading212_live" | "trading212_demo_us" | "trading212_live_us" => t212_place(broker, sym, buy, amount, qty, limit_px),
+        "tradier_sandbox" | "tradier_live" => tradier_place(broker, &bsym, buy, qty, limit_px),
+        "ibkr" => ib_place_in(sym, buy, qty, limit_px, "EUR"),
+        "ibkr_us" => ib_place_in(sym, buy, qty, limit_px, "USD"),
         _ => Err("broker sconosciuto".into()),
     }
 }
@@ -867,7 +1545,11 @@ pub fn cancel_all(broker: &str) -> Result<(), String> {
     match broker {
         "alpaca_paper" | "alpaca_live" => alpaca(broker, "DELETE", "/v2/orders", None).map(|_| ()),
         "bitvavo" => bitvavo("DELETE", "/orders", None).map(|_| ()),
-        "ibkr" => ib_cancel_all(),
+        "binance" | "binance_testnet" => binance_cancel_all(broker),
+        "kraken" => kraken_private("/0/private/CancelAll", "").map(|_| ()),
+        "trading212_demo" | "trading212_live" | "trading212_demo_us" | "trading212_live_us" => t212_cancel_all(broker),
+        "tradier_sandbox" | "tradier_live" => tradier_cancel_all(broker),
+        "ibkr" | "ibkr_us" => ib_cancel_all(),
         _ => Err("broker sconosciuto".into()),
     }
 }
@@ -890,8 +1572,25 @@ mod tests {
         assert_eq!(from_broker("alpaca_live", "BRK.B"), "BRK-B");
         assert_eq!(to_broker("bitvavo", "BTC-USD"), "BTC-EUR");
         assert_eq!(from_broker("bitvavo", "ETH-EUR"), "ETH-USD");
-        assert_eq!(brokers_for("aegis_crypto.toml"), vec!["bitvavo"]);
-        assert_eq!(brokers_for("aegis_europa.toml"), vec!["ibkr"]);
+        assert_eq!(brokers_for("aegis_crypto.toml"), vec!["bitvavo", "binance_testnet", "binance", "kraken"]);
+        assert_eq!(brokers_for("aegis_europa.toml"), vec!["ibkr", "trading212_demo", "trading212_live"]);
+        assert_eq!(brokers_for("aegis.toml").len(), 7);
+        assert_eq!(to_broker("binance", "BTC-USD"), "BTCEUR");
+        assert_eq!(to_broker("binance_testnet", "BTC-USD"), "BTCUSDT");
+        assert_eq!(from_broker("binance", "ETHEUR"), "ETH-USD");
+        assert_eq!(from_broker("binance_testnet", "SOLUSDT"), "SOL-USD");
+        assert_eq!(to_broker("kraken", "BTC-USD"), "XBTEUR");
+        assert_eq!(from_broker("kraken", "XXBTZEUR"), "BTC-USD");
+        assert!(whole_shares("ibkr") && whole_shares("ibkr_us") && whole_shares("tradier_sandbox"));
+        assert!(!whole_shares("trading212_demo") && !whole_shares("alpaca_paper"));
+        assert_eq!(b64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(b64_decode("Zm9vYmFy").unwrap(), b"foobar");
+        let sig_k = kraken_signature("kQH5HW/8p1uGOVjbgWA7FunAmGO8lsSUXNsu3eow76sz84Q18fWxnyRzBHCd3pd5nE9qa99HAZtuZuj6F1huXg==", "/0/private/AddOrder", "1616492376594", "nonce=1616492376594&ordertype=limit&pair=XBTUSD&price=37500&type=buy&volume=1.25").unwrap();
+        assert_eq!(sig_k, "4/dpxb3iT4tp/ZCVEwSnEsLxx0bqyhLpdfOpc6fn7OR8+UClSV5n9E6aSS8MPtnRfp32bAb0nmbRn6H8ndwLUQ==");
+        let inst = vec![("AAPL_US_EQ".into(), "AAPL".into()), ("ENIm_EQ".into(), "ENI".into()), ("SAPd_EQ".into(), "SAP".into())];
+        assert_eq!(t212_find_ticker(&inst, "AAPL").as_deref(), Some("AAPL_US_EQ"));
+        assert_eq!(t212_find_ticker(&inst, "ENI.MI").as_deref(), Some("ENIm_EQ"));
+        assert_eq!(t212_find_ticker(&inst, "SAP.DE").as_deref(), Some("SAPd_EQ"));
         assert_eq!(ib_exchange("ENI.MI"), ("ENI".to_string(), "BVME", "EUR"));
         assert_eq!(ib_exchange("NESN.SW"), ("NESN".to_string(), "EBS", "CHF"));
         assert_eq!(ib_exchange("AAPL").1, "SMART");

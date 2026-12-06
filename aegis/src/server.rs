@@ -401,7 +401,7 @@ fn bot_loop(state: Shared) {
         // sessione del Client Portal Gateway di Interactive Brokers: va tenuta viva ogni pochi minuti
         if last_tickle.elapsed() > Duration::from_secs(240) {
             last_tickle = Instant::now();
-            if crate::markets().iter().any(|(_, m)| { let s = crate::live::load(Path::new(m)); s.attivo && s.broker == "ibkr" }) {
+            if crate::markets().iter().any(|(_, m)| { let s = crate::live::load(Path::new(m)); s.attivo && matches!(s.broker.as_str(), "ibkr" | "ibkr_us") }) {
                 std::thread::spawn(crate::broker::ib_tickle);
             }
         }

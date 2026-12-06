@@ -9,22 +9,57 @@ import { desc, downloadCsv } from '../widgets.js';
 
 export const title = 'Impostazioni conti';
 
-const LINKS = { alpaca_paper: 'https://app.alpaca.markets/paper/dashboard/overview', alpaca_live: 'https://app.alpaca.markets', bitvavo: 'https://account.bitvavo.com/user/api', ibkr: 'https://www.interactivebrokers.com/campus/ibkr-api-page/cpapi-v1/' };
+const LINKS = {
+  alpaca_paper: 'https://app.alpaca.markets/paper/dashboard/overview',
+  alpaca_live: 'https://app.alpaca.markets',
+  trading212_demo_us: 'https://www.trading212.com',
+  trading212_live_us: 'https://www.trading212.com',
+  tradier_sandbox: 'https://developer.tradier.com/',
+  tradier_live: 'https://dash.tradier.com/',
+  ibkr_us: 'https://www.interactivebrokers.com/campus/ibkr-api-page/cpapi-v1/',
+  ibkr: 'https://www.interactivebrokers.com/campus/ibkr-api-page/cpapi-v1/',
+  trading212_demo: 'https://www.trading212.com',
+  trading212_live: 'https://www.trading212.com',
+  bitvavo: 'https://account.bitvavo.com/user/api',
+  binance_testnet: 'https://testnet.binance.vision/',
+  binance: 'https://www.binance.com/en/my/settings/api-management',
+  kraken: 'https://pro.kraken.com/app/settings/api',
+};
 
 const BROKER_TEXT = {
-  alpaca_paper: ['Alpaca paper è il conto di prova di Alpaca: soldi finti, prezzi e ordini veri del mercato americano. È il modo più sicuro per provare tutto il percorso (proposte, approvazione, esecuzione, posizioni) prima di usare soldi veri.',
+  alpaca_paper: ['Alpaca paper è il conto di prova di Alpaca: soldi finti, prezzi e ordini veri del mercato americano. È il modo più sicuro per provare tutto il percorso prima di usare soldi veri.',
     'Le chiavi del conto paper si creano nella dashboard paper di Alpaca (Generate API keys) e sono diverse da quelle del conto reale.'],
   alpaca_live: ['Alpaca reale: broker americano online per azioni ed ETF USA, con quote frazionarie e API pensate per i programmi automatici. Gli importi sono in dollari.',
     'Serve un conto Alpaca verificato e finanziato. Crea le chiavi API del conto reale (non quelle paper) e incollale qui sotto.'],
-  ibkr: ['Interactive Brokers dà accesso alle borse europee (Milano, Xetra, Euronext, Svizzera e altre). Non usa chiavi API: AEGIS parla con il Client Portal Gateway, un piccolo programma di IBKR che gira sul tuo PC dopo che hai fatto tu l\'accesso.',
+  trading212_demo_us: ['Trading 212 Demo USA (Practice): conto di prova gratuito di Trading 212 su azioni ed ETF americani con ordini frazionari.',
+    'Genera API Key e API Secret dalle impostazioni API del tuo account Trading 212 in modalità Practice/Demo (permessi: Account, Portfolio, Orders).'],
+  trading212_live_us: ['Trading 212 Reale USA (Invest): conto reale Trading 212 Invest per azioni ed ETF americani con ordini frazionari.',
+    'Genera API Key e API Secret dalle impostazioni API del conto Live Invest (solo permessi lettura e ordini, MAI prelievo).'],
+  tradier_sandbox: ['Tradier Sandbox USA: ambiente di prova ufficiale di Tradier per azioni ed ETF USA in dollari (azioni intere).',
+    'Inserisci il tuo Account ID nel primo campo e il Sandbox Access Token nel secondo campo.'],
+  tradier_live: ['Tradier Reale USA: broker americano regolamentato con API REST dirette per azioni ed ETF USA (azioni intere).',
+    'Inserisci il tuo Account ID nel primo campo e il tuo Access Token reale nel secondo campo.'],
+  ibkr_us: ['Interactive Brokers USA: dà accesso a NYSE/NASDAQ in dollari tramite il Client Portal Gateway locale.',
+    'Avvia il Gateway sul tuo PC, accedi su https://localhost:5000 (utente Paper o Reale) e torna qui per verificare il collegamento.'],
+  ibkr: ['Interactive Brokers Europa: dà accesso alle borse europee (Milano, Xetra, Euronext, Svizzera, Londra). Non usa chiavi API: AEGIS parla con il Client Portal Gateway locale dopo il tuo accesso.',
     'IBKR ha commissioni minime per ordine: per questo AEGIS propone solo ordini sopra i 100 € e in azioni intere. I titoli in franchi o sterline sono convertiti in euro.'],
-  bitvavo: ['Bitvavo è un exchange europeo di criptovalute in euro. AEGIS legge saldo e prezzi e invia ordini a mercato in euro sulle coppie …-EUR.',
+  trading212_demo: ['Trading 212 Demo Europa (Practice): conto di prova gratuito per provare azioni ed ETF europei con API ufficiali Trading 212 senza soldi veri.',
+    'Nell’app Trading 212 passa al conto Practice, vai su Impostazioni → API (Beta) e crea API Key + API Secret.'],
+  trading212_live: ['Trading 212 Reale Europa (Invest): conto reale Trading 212 Invest per azioni ed ETF europei.',
+    'Crea API Key e API Secret dalle impostazioni API del tuo conto Invest (abilita lettura, portafoglio e ordini; disabilita eventuali altri permessi).'],
+  bitvavo: ['Bitvavo è un exchange europeo di criptovalute in euro. AEGIS legge saldo e prezzi e invia ordini sulle coppie …-EUR.',
     'Crea una chiave API dalle impostazioni del tuo account Bitvavo con i permessi "Visualizza" e "Fai trading". Non dare mai il permesso di prelievo.'],
+  binance_testnet: ['Binance Spot Testnet: ambiente di prova gratuito ufficiale di Binance (soldi finti in USDT) per testare ordini crypto reali via API.',
+    'Accedi a testnet.binance.vision con GitHub, genera HMAC_SHA256 API Key e Secret Key e incollale qui sotto.'],
+  binance: ['Binance Spot (EUR): uno dei principali exchange crypto al mondo con coppie dirette in euro (BTCEUR, ETHEUR, SOLEUR...).',
+    'Crea una chiave API in Binance → API Management abilitando SOLO "Enable Reading" e "Enable Spot & Margin Trading". Non abilitare MAI i prelievi.'],
+  kraken: ['Kraken (EUR): exchange crypto storico molto affidabile con coppie in euro (XBTEUR, ETHEUR, SOLEUR...).',
+    'Crea una API Key in Kraken Pro abilitando Query Funds, Query Open Orders & Trades e Create & Modify Orders (MAI Withdraw Funds).'],
 };
 const MARKET_TEXT = {
-  usa: 'Azioni ed ETF americani in dollari. Conto consigliato per iniziare: Alpaca paper (soldi finti), poi Alpaca reale.',
-  europa: 'Azioni ed ETF europei e italiani in euro, tramite Interactive Brokers. Puoi provare con il conto paper di IBKR facendo l\'accesso al Gateway con l\'utente paper.',
-  crypto: 'Criptovalute in euro su Bitvavo. Le crypto sono molto volatili: usa un budget piccolo.',
+  usa: 'Azioni ed ETF americani in dollari. Puoi scegliere tra: Alpaca (Paper o Reale), Trading 212 (Demo o Reale), Tradier (Sandbox o Reale) o Interactive Brokers USA.',
+  europa: 'Azioni ed ETF europei e italiani in euro. Puoi scegliere tra: Interactive Brokers (Paper o Reale via Gateway) oppure Trading 212 (Demo o Reale via API).',
+  crypto: 'Criptovalute. Puoi scegliere tra: Bitvavo (EUR), Binance Testnet (prova gratuita), Binance Spot (EUR) oppure Kraken (EUR).',
 };
 const keyOf = file => (/crypto/i.test(file) ? 'crypto' : /europa/i.test(file) ? 'europa' : 'usa');
 
@@ -123,32 +158,47 @@ export async function mount(root, { signal } = {}) {
           : h('div', { class: 'banner banner-info' }, h('span', {
             text: `Conto NON collegato: ${b.id === 'ibkr' ? 'avvia il Client Portal Gateway ed esegui l\'accesso su https://localhost:5000.' : 'inserisci API key e API secret qui sotto e premi «Salva e prova».'}`,
           }));
+      const isIbkr = b.id === 'ibkr' || b.id === 'ibkr_us';
+      const isTradier = b.id === 'tradier_sandbox' || b.id === 'tradier_live';
+      const cred1Label = isTradier ? 'Account ID' : 'API key';
+      const cred2Label = isTradier ? 'Access Token' : 'API secret';
       const conn = card(`Collegamento · ${m.nome}`, { cls: 'broker-card', actions: [connPill] });
+      const switchBroker = async nextId => {
+        if (nextId === b.id) return;
+        try { await post('/api/reale/impostazioni', { m: file, broker: nextId, budget: d.budget ?? 0 }); load(); } catch { /* errore mostrato */ }
+      };
+      const siteChips = h('div', { class: 'chip-row' },
+        h('span', { class: 'hint', text: 'Siti disponibili:' }),
+        ...d.brokers.map(x => h('button', {
+          class: `chip ${x.id === b.id ? (isConnected ? 'gain' : 'warn') : ''}`.trim(),
+          attrs: { type: 'button' },
+          text: `${x.nome}${x.haChiavi && x.id !== 'ibkr' && x.id !== 'ibkr_us' ? ' ✓' : ''}`,
+          on: { click: () => switchBroker(x.id) },
+        })));
       const brokerSel = select(d.brokers.map(x => {
         const suffix = x.id === b.id
           ? (isConnected ? ' — collegato ✓' : hasConnError ? ' — errore ✖' : ' — non collegato')
-          : (x.haChiavi ? ' (chiavi salvate)' : ' (non collegato)');
+          : (x.haChiavi && x.id !== 'ibkr' && x.id !== 'ibkr_us' ? ' (chiavi salvate)' : ' (non collegato)');
         return { value: x.id, label: `${x.nome}${suffix}` };
       }), b.id);
-      brokerSel.addEventListener('change', async () => {
-        try { await post('/api/reale/impostazioni', { m: file, broker: brokerSel.value, budget: d.budget ?? 0 }); load(); } catch { /* errore mostrato */ }
-      });
-      const keyIn = textInput({ type: 'password', placeholder: 'API key', autocomplete: 'off' });
-      const secIn = textInput({ type: 'password', placeholder: 'API secret', autocomplete: 'off' });
+      brokerSel.addEventListener('change', () => switchBroker(brokerSel.value));
+      const keyIn = textInput({ type: isTradier ? 'text' : 'password', placeholder: cred1Label, autocomplete: 'off' });
+      const secIn = textInput({ type: 'password', placeholder: cred2Label, autocomplete: 'off' });
       conn.body.append(...[
         connBanner,
-        field('Conto', brokerSel, 'Cambiando conto la modalità reale di questo mercato va riattivata.'),
+        siteChips,
+        field('Sito / Broker scelto', brokerSel, 'Cambiando sito la modalità reale di questo mercato va riattivata.'),
         h('div', { class: 'desc' }, (BROKER_TEXT[b.id] ?? []).map(t => h('p', { text: t }))),
-        b.id === 'ibkr' ? ibkrSteps() : h('h4', { class: 'sub-title', text: `Chiavi API di ${b.nome}` }),
-        b.id === 'ibkr' ? null : h('p', { class: 'muted' }, b.haChiavi ? 'Chiavi inserite: sono salvate solo su questo PC, cifrate con la protezione di Windows. ' : 'Crea le chiavi nel sito del broker (permessi: lettura e trading, MAI prelievo) e incollale qui. ',
+        isIbkr ? ibkrSteps() : h('h4', { class: 'sub-title', text: `Credenziali di ${b.nome}` }),
+        isIbkr ? null : h('p', { class: 'muted' }, b.haChiavi ? 'Credenziali inserite: sono salvate solo su questo PC, cifrate con la protezione di Windows. ' : 'Crea le credenziali nel sito del broker (permessi: lettura e trading, MAI prelievo) e incollale qui. ',
           h('a', { attrs: { href: LINKS[b.id], target: '_blank', rel: 'noopener' }, text: 'Apri il sito del broker' })),
-        b.id === 'ibkr' ? null : h('div', { class: 'form-grid' }, field('API key', keyIn), field('API secret', secIn)),
-        b.id === 'ibkr' ? h('div', { class: 'form-actions' }, btn('Prova il collegamento', () => load(), 'btn-primary')) : h('div', { class: 'form-actions' },
+        isIbkr ? null : h('div', { class: 'form-grid' }, field(cred1Label, keyIn), field(cred2Label, secIn)),
+        isIbkr ? h('div', { class: 'form-actions' }, btn('Prova il collegamento', () => load(), 'btn-primary')) : h('div', { class: 'form-actions' },
           btn(b.haChiavi ? 'Sostituisci e prova' : 'Salva e prova', async () => {
             try {
               const r = await post('/api/reale/chiavi', { broker: b.id, chiave: keyIn.value, segreto: secIn.value }, { timeoutMs: 60000 });
               keyIn.value = ''; secIn.value = '';
-              toast(r.ok ? `Collegato: valore del conto ${money(r.valore, r.valuta)}.` : `Chiavi salvate ma il broker risponde: ${r.errore}`, r.ok ? 'success' : 'error');
+              toast(r.ok ? `Collegato: valore del conto ${money(r.valore, r.valuta)}.` : `Credenziali salvate ma il broker risponde: ${r.errore}`, r.ok ? 'success' : 'error');
               load();
             } catch { /* errore mostrato */ }
           }, 'btn-primary'),
@@ -199,8 +249,8 @@ export async function mount(root, { signal } = {}) {
 
       // ---- stato del conto ----
       const acct = card('Il conto vero');
-      if (!d.conto) acct.body.append(h('div', { class: 'empty', text: b.id === 'ibkr' ? 'Avvia il Gateway e premi «Prova il collegamento».' : 'Inserisci le chiavi per vedere il conto.' }));
-      else if (!d.conto.ok && b.id === 'ibkr') {
+      if (!d.conto) acct.body.append(h('div', { class: 'empty', text: isIbkr ? 'Avvia il Gateway e premi «Prova il collegamento».' : 'Inserisci le credenziali per vedere il conto.' }));
+      else if (!d.conto.ok && isIbkr) {
         // Gateway spento o senza accesso: non è un errore di AEGIS, è il passo che manca
         acct.body.append(h('div', { class: 'banner banner-warn' }, h('span', { text: d.conto.errore })),
           h('p', { class: 'muted', text: 'Il resto della pagina (budget, limiti, attivazione e proposte) funziona anche senza Gateway: il conto vero si legge solo quando il Gateway è acceso e hai fatto l\'accesso. Segui i passi in «Collegamento» qui sopra.' }),
