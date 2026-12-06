@@ -20,6 +20,7 @@ const NAV = [
   ['analizza', 'Analizza un titolo', 'search'],
   ['laboratorio', 'Backtest e verifiche', 'line-chart'],
   ['impostazioni', 'Impostazioni', 'settings'],
+  ['guida', 'Guida', 'help-circle'],
 ];
 // vecchi indirizzi delle viste rinominate
 const OLD = { controllo: 'panoramica', simulazione: 'simulazioni', reale: 'conti', strumenti: 'impostazioni' };
