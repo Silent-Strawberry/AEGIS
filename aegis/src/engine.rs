@@ -167,27 +167,39 @@ pub fn score(p: &Params, comp: &[f64; c::N]) -> f64 {
         + p.w_high * comp[c::HIGH]
 }
 
-/// Volatilita' annua realizzata (60 giorni) di un portafoglio con i pesi dati.
+/// Volatilita' annua realizzata (60 giorni) di un portafoglio con i pesi dati (usa `pn.log_ret` precalcolati).
 fn portfolio_vol(pn: &Panel, t: usize, w: &[(usize, f64)]) -> f64 {
     let n = 60usize;
     if t < n + 1 || w.is_empty() {
         return f64::NAN;
     }
-    let mut rets = Vec::with_capacity(n);
+    let mut sum = 0.0;
+    let mut sum_sq = 0.0;
     for d in t + 1 - n..=t {
         let mut r = 0.0;
         for &(s, wi) in w {
-            let a = pn.last[s][d - 1];
-            let b = pn.last[s][d];
-            if a.is_finite() && b.is_finite() && a > 0.0 {
-                r += wi * (b / a).ln();
-            }
+            r += wi * pn.log_ret[s][d];
         }
-        rets.push(r);
+        sum += r;
+        sum_sq += r * r;
     }
-    let m = rets.iter().sum::<f64>() / n as f64;
-    let v = rets.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n as f64 - 1.0);
-    v.sqrt() * 252f64.sqrt()
+    let nf = n as f64;
+    let mean = sum / nf;
+    let var = ((sum_sq - nf * mean * mean) / (nf - 1.0)).max(0.0);
+    var.sqrt() * 252f64.sqrt()
+}
+
+/// Rileva uno spike improvviso di volatilita' sul benchmark (Vol-of-Vol: RMS 10g / RMS 60g >= ratio).
+pub fn bench_vol_spike(pn: &Panel, t: usize, ratio: f64) -> bool {
+    if ratio <= 0.0 || !ratio.is_finite() || t < 61 {
+        return false;
+    }
+    let Some(b) = pn.bench else { return false };
+    let r10 = &pn.log_ret[b][t - 9..=t];
+    let r60 = &pn.log_ret[b][t - 59..=t];
+    let v10 = (r10.iter().map(|x| x * x).sum::<f64>() / 10.0).sqrt();
+    let v60 = (r60.iter().map(|x| x * x).sum::<f64>() / 60.0).sqrt();
+    v60 > 1e-6 && (v10 / v60) >= ratio
 }
 
 /// Limita ogni peso a `cap` ridistribuendo l'eccesso sugli altri (water-filling).
@@ -233,7 +245,6 @@ pub struct Groups<'a> {
     p: &'a Params,
     t: usize,
     enabled: bool,
-    rets: std::collections::HashMap<usize, Option<Vec<f64>>>,
     pub members: Vec<Vec<usize>>,
     /// Settore (indice dell'ETF settoriale) di ogni gruppo, se si raggruppa per settore.
     gkey: Vec<Option<usize>>,
@@ -250,21 +261,16 @@ impl<'a> Groups<'a> {
             .collect();
         m.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let med_mom6 = if m.is_empty() { 0.0 } else { m[m.len() / 2] };
-        Groups { pn, p, t, enabled, rets: Default::default(), members: vec![], gkey: vec![], of: Default::default(), med_mom6 }
+        Groups { pn, p, t, enabled, members: vec![], gkey: vec![], of: Default::default(), med_mom6 }
     }
 
-    fn rets_of(&mut self, s: usize) -> Option<Vec<f64>> {
-        let (pn, t) = (self.pn, self.t);
-        self.rets
-            .entry(s)
-            .or_insert_with(|| {
-                let a = t + 1 - CORR_WIN;
-                if !pn.last[s][a - 1].is_finite() {
-                    return None;
-                }
-                Some((a..=t).map(|d| (pn.last[s][d] / pn.last[s][d - 1]).ln()).map(|x| if x.is_finite() { x } else { 0.0 }).collect())
-            })
-            .clone()
+    #[inline]
+    fn rets_of(&self, s: usize) -> Option<&'a [f64]> {
+        let a = self.t + 1 - CORR_WIN;
+        if !self.pn.last[s][a - 1].is_finite() {
+            return None;
+        }
+        Some(&self.pn.log_ret[s][a..=self.t])
     }
 
     fn corr(a: &[f64], b: &[f64]) -> f64 {
@@ -272,16 +278,18 @@ impl<'a> Groups<'a> {
         let (ma, mb) = (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n);
         let (mut c, mut va, mut vb) = (0.0, 0.0, 0.0);
         for i in 0..a.len() {
-            c += (a[i] - ma) * (b[i] - mb);
-            va += (a[i] - ma).powi(2);
-            vb += (b[i] - mb).powi(2);
+            let da = a[i] - ma;
+            let db = b[i] - mb;
+            c += da * db;
+            va += da * da;
+            vb += db * db;
         }
         if va > 0.0 && vb > 0.0 { c / (va * vb).sqrt() } else { 0.0 }
     }
 
     /// Settore di s: l'ETF settoriale piu' correlato (>= 0.3), l'ETF stesso se s e' un ETF settoriale.
-    fn sector_of(&mut self, s: usize) -> Option<usize> {
-        let secs = self.pn.sector_idx.clone();
+    fn sector_of(&self, s: usize) -> Option<usize> {
+        let secs = &self.pn.sector_idx;
         if secs.is_empty() {
             return None;
         }
@@ -290,9 +298,9 @@ impl<'a> Groups<'a> {
         }
         let rs = self.rets_of(s)?;
         let mut best: Option<(usize, f64)> = None;
-        for e in secs {
+        for &e in secs {
             if let Some(re) = self.rets_of(e) {
-                let c = Self::corr(&rs, &re);
+                let c = Self::corr(rs, re);
                 if c >= 0.3 && best.map(|b| c > b.1).unwrap_or(true) {
                     best = Some((e, c));
                 }
@@ -303,7 +311,7 @@ impl<'a> Groups<'a> {
 
     /// Gruppo a cui appartiene s: per settore (se ci sono ETF settoriali), altrimenti
     /// correlazione con il "capofila" del gruppo >= soglia.
-    fn find(&mut self, s: usize) -> Option<usize> {
+    fn find(&self, s: usize) -> Option<usize> {
         if !self.pn.sector_idx.is_empty() {
             let key = self.sector_of(s)?;
             return self.gkey.iter().position(|k| *k == Some(key));
@@ -312,7 +320,7 @@ impl<'a> Groups<'a> {
         for g in 0..self.members.len() {
             let lead = self.members[g][0];
             if let Some(rl) = self.rets_of(lead) {
-                if Self::corr(&rs, &rl) >= self.p.cluster_corr {
+                if Self::corr(rs, rl) >= self.p.cluster_corr {
                     return Some(g);
                 }
             }
@@ -320,10 +328,19 @@ impl<'a> Groups<'a> {
         None
     }
 
-    /// Tetto (frazione del portafoglio) per un gruppo, eventualmente con un candidato in piu'.
+    /// Tetto (frazione del portafoglio) per un gruppo.
     pub fn cap(&self, members: &[usize]) -> f64 {
         let p = self.p;
         let mom = members.iter().map(|&s| self.pn.feat[s][self.t][f::MOM_6]).sum::<f64>() / members.len().max(1) as f64;
+        let rel = (mom - self.med_mom6).clamp(-0.5, 1.0);
+        let sent = self.pn.regime_score[self.t].clamp(-1.0, 1.0);
+        (p.cluster_cap_base * (1.0 + p.cluster_cap_mom * rel).max(0.2) * (1.0 + p.cluster_cap_sent * sent).max(0.2)).clamp(0.10, 1.0)
+    }
+
+    fn cap_with(&self, members: &[usize], extra: usize) -> f64 {
+        let p = self.p;
+        let sum_mom: f64 = members.iter().map(|&s| self.pn.feat[s][self.t][f::MOM_6]).sum::<f64>() + self.pn.feat[extra][self.t][f::MOM_6];
+        let mom = sum_mom / (members.len() + 1) as f64;
         let rel = (mom - self.med_mom6).clamp(-0.5, 1.0);
         let sent = self.pn.regime_score[self.t].clamp(-1.0, 1.0);
         (p.cluster_cap_base * (1.0 + p.cluster_cap_mom * rel).max(0.2) * (1.0 + p.cluster_cap_sent * sent).max(0.2)).clamp(0.10, 1.0)
@@ -337,9 +354,7 @@ impl<'a> Groups<'a> {
         }
         match self.find(s) {
             Some(g) => {
-                let mut with = self.members[g].clone();
-                with.push(s);
-                let max_n = ((self.p.top_n as f64) * self.cap(&with)).round().max(1.0) as usize;
+                let max_n = ((self.p.top_n as f64) * self.cap_with(&self.members[g], s)).round().max(1.0) as usize;
                 if self.members[g].len() < max_n {
                     self.members[g].push(s);
                     self.of.insert(s, g);
@@ -608,6 +623,9 @@ pub fn targets(pn: &Panel, p: &Params, t: usize, held: &[f64], blocked: &[bool],
         if p.dd_brake > 0.0 && equity_dd < -p.dd_brake {
             expo *= 0.5;
         }
+        if p.vol_spike_cut > 0.0 && bench_vol_spike(pn, t, p.vol_spike_cut) {
+            expo *= 0.5;
+        }
         expo *= ctx.eq_factor;
         expo = expo.clamp(0.0, p.max_exposure);
         let cw = p.core_weight + (1.0 - p.core_weight) * ctx.core_shift;
@@ -794,6 +812,11 @@ impl<'a> Sim<'a> {
         if t0 >= t1 {
             return res;
         }
+        let cap_len = t1 - t0;
+        res.equity.reserve(cap_len);
+        res.exposure.reserve(cap_len);
+        res.bench.reserve(cap_len);
+        res.bench_basis.reserve(cap_len);
         let mut cash = capital;
         let mut pos: Vec<Option<Pos>> = vec![None; ns];
         let mut ledger = Ledger::default();
@@ -808,7 +831,7 @@ impl<'a> Sim<'a> {
         let mut peak = capital;
         let mut last_targets: Vec<Target> = Vec::new();
         // curva dei profitti, freno drawdown giornaliero, entrate rapide
-        let mut eq_hist: Vec<f64> = Vec::new();
+        let mut eq_hist: Vec<f64> = Vec::with_capacity(cap_len);
         let mut last_eq_factor = 1.0;
         let mut brake_on = false;
         let mut rel_on = false;
@@ -1090,6 +1113,10 @@ impl<'a> Sim<'a> {
                     // blocco guadagni: dopo un grande rialzo il trailing largo protegge il profitto
                     if p.lock_trigger > 0.0 && avg > 0.0 && ps.highest >= avg * (1.0 + p.lock_trigger) {
                         ps.stop = ps.stop.max(ps.highest * (1.0 - p.lock_trail));
+                    }
+                    // trailing breakeven stop: dopo +X% alza lo stop almeno in pari (costo medio)
+                    if p.breakeven_trigger > 0.0 && avg > 0.0 && ps.highest / avg - 1.0 >= p.breakeven_trigger {
+                        ps.stop = ps.stop.max(avg);
                     }
                 }
             }
@@ -1623,5 +1650,25 @@ mod tests {
         assert!((0.0..=1.0).contains(&delta));
         assert!(cov[0][0] > 0.0 && cov[1][1] > 0.0);
         assert!((cov[0][1] - cov[1][0]).abs() < 1e-15);
+    }
+
+    #[test]
+    fn vol_spike_brake_detects_sudden_volatility_surge() {
+        let mut st = crate::config::Settings::default();
+        st.universe.symbols = vec!["SPY".into(), "S00".into(), "S01".into()];
+        st.universe.benchmark = "SPY".into();
+        let mut pn = crate::panel::build(&crate::stress::synth(2, 320, 99, 0.0), &st).unwrap();
+        let b = pn.bench.unwrap();
+        let last_t = pn.n_days() - 1;
+        // Regime calmo su 60g poi spike ultimi 10g
+        for d in 1..=last_t {
+            pn.log_ret[b][d] = if d % 2 == 0 { 0.004 } else { -0.004 };
+        }
+        assert!(!bench_vol_spike(&pn, last_t, 1.8));
+        for d in (last_t - 9)..=last_t {
+            pn.log_ret[b][d] = if d % 2 == 0 { 0.04 } else { -0.04 };
+        }
+        assert!(bench_vol_spike(&pn, last_t, 1.8));
+        assert!(!bench_vol_spike(&pn, last_t, 0.0));
     }
 }

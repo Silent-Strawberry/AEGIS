@@ -137,6 +137,8 @@ pub fn all_features_on(base: &Params) -> Params {
     p.stoploss_guard_n = 2;
     p.min_dollar_vol = 1000.0;
     p.max_ext_sma200 = 0.60;
+    p.breakeven_trigger = 0.08;
+    p.vol_spike_cut = 1.8;
     p
 }
 

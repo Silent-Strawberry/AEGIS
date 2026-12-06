@@ -326,15 +326,30 @@ pub fn parse_rss(xml: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Notizie di mercato in italiano (Google News), cache di 5 minuti.
+/// Esegue una query RSS su Google News (con cache di 5 minuti) e restituisce gli item grezzi.
+pub fn news_query_rss(qy: &str, max_items: usize) -> Vec<Value> {
+    cached(&format!("rss|{qy}|{max_items}"), Duration::from_secs(300), || {
+        let url = format!("https://news.google.com/rss/search?q={}&hl=it&gl=IT&ceid=IT:it", url_encode(qy));
+        let xml = agent().get(&url).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)").call().ok()?.into_string().ok()?;
+        let mut items = parse_rss(&xml);
+        items.truncate(max_items);
+        Some(json!(items))
+    })
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default()
+}
+
+/// Notizie di mercato in italiano (Google News), arricchite con categoria/severita'/sentiment, cache di 5 minuti.
 pub fn news(file: &str) -> Result<Value, String> {
     let qy = news_query(file);
-    let v = cached(&format!("news|{qy}"), Duration::from_secs(300), || {
+    let universe = Settings::load(Path::new(file)).map(|s| s.universe.symbols).unwrap_or_default();
+    let v = cached(&format!("news|{qy}|{file}"), Duration::from_secs(300), || {
         let url = format!("https://news.google.com/rss/search?q={}&hl=it&gl=IT&ceid=IT:it", url_encode(qy));
         let xml = agent().get(&url).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)").call().ok()?.into_string().ok()?;
         let mut items = parse_rss(&xml);
         items.truncate(40);
-        Some(json!({ "notizie": items, "ricerca": qy }))
+        let enriched = crate::news_radar::enrich_news_items(&items, &universe);
+        Some(json!({ "notizie": enriched, "ricerca": qy }))
     });
     v.ok_or_else(|| "notizie non disponibili (connessione a internet?)".to_string())
 }

@@ -3,7 +3,7 @@
 // e partono solo quelli che approvi, e solo in modalita' REALE. Le chiavi API restano su questo PC, cifrate.
 import { get, post, marketList, market, isReal } from '../api.js';
 import { h, card, loadInto, table, field, textInput, select, btn, openModal, confirmModal, toast, tabs } from '../ui.js';
-import { num, dateTime, pct, parseNumber, inputNumber } from '../format.js';
+import { num, dateTime, pct, pctSigned, parseNumber, inputNumber } from '../format.js';
 import { money } from '../console.js';
 import { desc, downloadCsv } from '../widgets.js';
 
@@ -246,6 +246,20 @@ export async function mount(root, { signal } = {}) {
       const prop = card(`Ordini da approvare (${d.proposte.length})`, { actions: [btn('Calcola gli ordini', async () => {
         try { const r = await post('/api/reale/proponi', { m: file }, { timeoutMs: 90000 }); toast(r.proposte ? `${r.proposte} ordini proposti.` : 'Il conto è già allineato al bot.', 'info'); load(); } catch { /* errore mostrato */ }
       }, 'btn-ghost')] });
+      const radarBanner = h('div');
+      prop.body.append(radarBanner);
+      if (d.proposte.length) {
+        get(`/api/news-radar?m=${encodeURIComponent(file)}`, { quiet: true, signal, timeoutMs: 25000 }).then(rd => {
+          if (signal?.aborted || !rd) return;
+          const propSyms = new Set(d.proposte.map(p => p.titolo));
+          const hits = (rd.spike ?? []).filter(sp => propSyms.has(sp.titolo) || sp.titolo === '^VIX' || sp.severita === 'CRITICA');
+          if (rd.tensione >= 50 || hits.length) {
+            const detail = hits.map(sp => `${sp.nome ?? sp.titolo} (${pctSigned(sp.variazioneOggi, 1)})`).join(', ');
+            radarBanner.replaceChildren(h('div', { class: `banner ${rd.tensione >= 75 ? 'banner-danger' : 'banner-warn'}` },
+              h('span', { text: `News & Spike Shield (${rd.stato} · ${rd.tensione}/100): ${detail ? `${detail}. ` : ''}${rd.suggerimento}` })));
+          }
+        }).catch(() => {});
+      }
       if (!d.simulazione) prop.body.append(h('div', { class: 'empty', text: 'Avvia prima la simulazione che impara per questo mercato: il conto reale ne copia il portafoglio.' }));
       if (d.proposte.length && d.riepilogoProposte) {
         const rp = d.riepilogoProposte;

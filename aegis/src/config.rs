@@ -158,6 +158,12 @@ pub struct Params {
     /// Filtro Anti-Estensione (stile Buffett / Howard Marks / Minervini): evita nuove entrate su titoli
     /// gia' saliti oltre +X% sopra la propria SMA200 (es. 0.45 = +45%, 0 = spento, default v15).
     pub max_ext_sma200: f64,
+    /// Trailing Breakeven Stop: quando il guadagno latente raggiunge questa soglia (es. 0.10 = +10%),
+    /// alza lo stop almeno al prezzo medio di carico (0 = spento).
+    pub breakeven_trigger: f64,
+    /// Volatility Spike Brake (Vol-of-Vol): se la volatilita' 10g del benchmark supera Kx quella a 60g,
+    /// dimezza l'esposizione in anticipo sui crolli (0 = spento).
+    pub vol_spike_cut: f64,
 }
 
 impl Default for Params {
@@ -229,6 +235,8 @@ impl Default for Params {
             stoploss_guard_n: 0,
             min_dollar_vol: 0.0,
             max_ext_sma200: 0.0,
+            breakeven_trigger: 0.0,
+            vol_spike_cut: 0.0,
         }
     }
 }
@@ -301,6 +309,8 @@ impl Params {
         self.stoploss_guard_n = self.stoploss_guard_n.min(20);
         self.min_dollar_vol = if self.min_dollar_vol.is_finite() { self.min_dollar_vol.max(0.0) } else { 0.0 };
         self.max_ext_sma200 = clamp_finite(self.max_ext_sma200, 0.0, 5.0, d.max_ext_sma200);
+        self.breakeven_trigger = clamp_finite(self.breakeven_trigger, 0.0, 2.0, d.breakeven_trigger);
+        self.vol_spike_cut = clamp_finite(self.vol_spike_cut, 0.0, 5.0, d.vol_spike_cut);
     }
 }
 
