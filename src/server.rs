@@ -44,6 +44,7 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/views/analizza.js", include_str!("../gui/views/analizza.js"), "text/javascript; charset=utf-8"),
     ("/views/laboratorio.js", include_str!("../gui/views/laboratorio.js"), "text/javascript; charset=utf-8"),
     ("/views/impostazioni.js", include_str!("../gui/views/impostazioni.js"), "text/javascript; charset=utf-8"),
+    ("/views/guida.js", include_str!("../gui/views/guida.js"), "text/javascript; charset=utf-8"),
 ];
 
 // ---------------------------------------------------------------- lavori in background
