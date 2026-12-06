@@ -30,6 +30,7 @@ desktop/obj/
 
 # modalita SIMULAZIONE/REALE scelta nella pagina e backup locali
 aegis_modo.json
-# configurazione locale notifiche esterne (puo' contenere webhook/token Telegram)
+# configurazione locale notifiche esterne e KAIRA AI (possono contenere webhook/token/api_key)
 notifiche_aegis.json
+kaira_ai.json
 /backup

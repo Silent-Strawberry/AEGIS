@@ -98,11 +98,21 @@ async function toggleMode() {
 // ---------------- barra in alto ----------------
 const marketSwitch = h('div', { class: 'market-switch', attrs: { role: 'radiogroup', 'aria-label': 'Mercato' } });
 const regimePill = h('span', { class: 'pill', attrs: { title: 'Regime di mercato' } }, h('span', { class: 'dot muted' }), 'Regime —');
+const kairaPill = h('button', {
+  class: 'pill pill-ai',
+  attrs: { type: 'button', title: 'Stato KAIRA AI Mind (clicca per aprire in Panoramica)' },
+  on: {
+    click: () => {
+      if (current() !== 'panoramica') location.hash = '#/panoramica';
+      setTimeout(() => document.getElementById('kaira-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 150);
+    },
+  },
+}, icon('brain', 14), 'KAIRA: —');
 const lastUpdate = h('span', { class: 'last-update', text: 'Dati —' });
 const updateBtn = h('button', { class: 'btn btn-ghost', attrs: { type: 'button', title: 'Scarica gli ultimi prezzi del mercato scelto' }, on: { click: updateData } }, icon('refresh', 16), 'Aggiorna dati');
 const logToggle = h('button', { class: 'btn btn-ghost', attrs: { type: 'button' }, on: { click: () => toggleLog() } }, icon('terminal', 16), 'Attività');
 const liveBtn = h('button', { class: 'btn btn-market', attrs: { type: 'button', 'aria-controls': 'live', title: 'Apri o chiudi la colonna del mercato live' }, on: { click: () => toggleLive() } }, icon('panel-right', 16), 'MERCATO');
-$('topbar').append(titleEl, modeSwitch, marketSwitch, regimePill, lastUpdate, h('span', { class: 'spacer' }), updateBtn, logToggle, liveBtn);
+$('topbar').append(titleEl, modeSwitch, marketSwitch, regimePill, kairaPill, lastUpdate, h('span', { class: 'spacer' }), updateBtn, logToggle, liveBtn);
 
 // Crypto mostra solo il mercato crypto, Azioni solo USA ed Europa: le altre pagine li mostrano tutti.
 function marketsForView() {
@@ -209,6 +219,14 @@ async function loadLive() {
       h('div', { text: `${num(fg.valore, 0)} su 100 · ${fg.etichetta}` }), h('div', { class: 'fg-bar' }, h('span', { class: `fg-knob p${step}` })),
       h('div', { class: 'hint', text: 'Sotto 25 paura estrema (spesso vicino ai minimi), sopra 75 avidità estrema (euforia).' })));
   }
+  const fx = d.eurUsd;
+  if (fx && typeof fx.usdPerEur === 'number') {
+    parts.push(h('div', { class: 'live-section' }, h('div', { class: 'section-title', text: 'Cambio Ufficiale BCE' }),
+      h('div', { class: 'live-row' },
+        h('span', { class: 'live-name', text: 'EUR / USD' }),
+        h('span', { class: 'live-price num', text: num(fx.usdPerEur, 4) }),
+        h('span', { class: 'live-sub muted', text: fx.asOf ? `del ${fx.asOf}` : (fx.fonte ?? 'BCE') }))));
+  }
   parts.push(h('div', { class: 'live-time', text: `Aggiornato alle ${time(d.ora * 1000)} · ogni 30 s · fonte Yahoo Finance (ritardo possibile)` }));
   live.replaceChildren(...parts);
 }
@@ -240,6 +258,22 @@ on('jobDone', () => { if (!logPanel.hidden) loadJobs(); });
 setInterval(() => { if (!logPanel.hidden) loadJobs(); }, 3000);
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('modal').open) toggleLog(false); });
 
+async function refreshKairaPill() {
+  try {
+    const k = await get('/api/kaira/status?probe=1', { quiet: true, timeoutMs: 4000 });
+    const st = k?.status ?? {};
+    const on = Boolean(k?.enabled);
+    const online = Boolean(st.online && st.canChat);
+    const cls = !on ? '' : online ? 'gain' : 'warn';
+    const lbl = !on ? 'KAIRA: OFF' : k?.running ? 'KAIRA: ANALISI...' : online ? `KAIRA: ONLINE` : 'KAIRA: OFFLINE';
+    kairaPill.className = `pill pill-ai ${cls}`.trim();
+    kairaPill.replaceChildren(icon('brain', 14), lbl);
+    kairaPill.title = online
+      ? `KAIRA AI online (${st.activeModel || 'modello locale'}) · ${k?.config?.baseUrl || ''}`
+      : (st.error || 'KAIRA AI offline su 127.0.0.1:8765 — clicca per dettagli');
+  } catch { /* non bloccante */ }
+}
+
 // ---------------- avvio ----------------
 on('market', () => { renderMarkets(); loadMarketInfo(); route(); });
 on('mode', () => { paintMode(); renderNav(); route(); });
@@ -252,6 +286,8 @@ paintMode();
   renderMarkets();
   route();
   loadMarketInfo();
+  refreshKairaPill();
+  setInterval(() => { if (!document.hidden) refreshKairaPill(); }, 45000);
   let liveOpen = true;
   try { liveOpen = localStorage.getItem('aegis.live') !== '0'; } catch { /* storage non disponibile */ }
   toggleLive(liveOpen && window.innerWidth >= 1100);

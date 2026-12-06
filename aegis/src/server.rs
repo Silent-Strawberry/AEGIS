@@ -312,7 +312,85 @@ fn bot_cycle(state: &Shared) {
             lock_state(&state).bot.log("spike", &m, &msg);
             crate::notify::send_event(crate::notify::EventKind::MarketSpike, &m, &msg);
         }
+        // KAIRA AI Mind: analisi automatica event-driven / periodica in thread separato non bloccante
+        let k_cfg = crate::kaira_ai::load_config();
+        if k_cfg.enabled && k_cfg.auto_in_bot_cycle {
+            let regime_now = panel_for(state, &m, false)
+                .map(|(pn, _)| if pn.n_days() > 0 { pn.regime[pn.n_days() - 1].name().to_string() } else { "N/D".into() })
+                .unwrap_or_else(|_| "N/D".into());
+            if let Some(reason) = crate::kaira_ai::should_auto_trigger(&regime_now, tensione, n_spike) {
+                let st_clone = state.clone();
+                let m_clone = m.clone();
+                let radar_clone = radar.clone();
+                std::thread::spawn(move || {
+                    let ctx = build_kaira_context(&st_clone, &m_clone, Some(radar_clone));
+                    let res = crate::kaira_ai::analyze_market(&m_clone, None, None, None, &reason, ctx);
+                    if res["ok"].as_bool().unwrap_or(false) {
+                        let ins = &res["insight"];
+                        let stance = ins["market_stance"].as_str().unwrap_or("NEUTRAL");
+                        let conf = (ins["confidence"].as_f64().unwrap_or(0.5) * 100.0).round();
+                        let brief = ins["executive_briefing"].as_str().unwrap_or("");
+                        let msg = format!("KAIRA AI [{stance} {conf:.0}%]: {brief}");
+                        lock_state(&st_clone).bot.log("ai", &m_clone, &msg);
+                        let has_veto = ins["symbol_insights"].as_array().is_some_and(|arr| {
+                            arr.iter().any(|s| s["veto_buy"].as_bool().unwrap_or(false) || s["bias"].as_str() == Some("VETO"))
+                        });
+                        if stance == "BEARISH" || has_veto {
+                            crate::notify::send_event(crate::notify::EventKind::AiAlert, &m_clone, &msg);
+                        }
+                    }
+                });
+            }
+        }
     }
+}
+
+fn build_kaira_context(state: &Shared, file: &str, radar_opt: Option<Value>) -> Value {
+    let mkt_name = crate::markets()
+        .into_iter()
+        .find(|(_, f)| f == file)
+        .map(|(n, _)| n)
+        .unwrap_or_else(|| file.to_string());
+    let mut regime = "N/D".to_string();
+    let mut regime_lento = "N/D".to_string();
+    let mut vix = Value::Null;
+    let mut breadth = Value::Null;
+    if let Ok((pn, _)) = panel_for(state, file, false) {
+        if pn.n_days() > 0 {
+            let t = pn.n_days() - 1;
+            regime = pn.regime[t].name().to_string();
+            regime_lento = pn.regime_slow[t].name().to_string();
+            if pn.vix[t].is_finite() {
+                vix = json!(pn.vix[t]);
+            }
+            if pn.breadth[t].is_finite() {
+                breadth = json!(pn.breadth[t]);
+            }
+        }
+    }
+    let posizioni = live_json(file)
+        .ok()
+        .and_then(|v| v["posizioni"].as_array().cloned())
+        .or_else(|| {
+            crate::bot::read_report(Path::new(file)).and_then(|r| r["posizioni"].as_array().cloned())
+        })
+        .unwrap_or_default();
+    let radar = radar_opt.unwrap_or_else(|| crate::news_radar::scan(file));
+    let earnings = crate::gui_api::upcoming_earnings(file);
+    let ml = crate::gui_api::market_live();
+    json!({
+        "mercatoNome": mkt_name,
+        "regime": regime,
+        "regimeLento": regime_lento,
+        "vix": vix,
+        "breadth": breadth,
+        "posizioni": posizioni,
+        "spike": radar["spike"],
+        "notizie": radar["notizie"],
+        "earnings": earnings["earnings"],
+        "fearGreed": ml["fearGreed"],
+        "eurUsd": ml["eurUsd"],
+    })
 }
 
 fn bot_loop(state: Shared) {
@@ -952,6 +1030,38 @@ fn handle(mut req: Request, state: Shared) {
         }),
         (Method::Get, "/api/news") => market_file(&q).and_then(|m| crate::gui_api::news(&m)),
         (Method::Get, "/api/news-radar") => market_file(&q).map(|m| crate::news_radar::scan(&m)),
+        (Method::Get, "/api/earnings") => market_file(&q).map(|m| crate::gui_api::upcoming_earnings(&m)),
+        (Method::Get, "/api/kaira/status") => {
+            let probe = q.get("probe").map(|x| x == "1" || x == "true").unwrap_or(false);
+            Ok(crate::kaira_ai::status_json(probe))
+        }
+        (Method::Post, "/api/kaira/config") => {
+            let v = read_body(&mut req);
+            crate::kaira_ai::save_config(&v).map(|cfg| {
+                lock_state(&state).bot.log("ai", "", "Configurazione KAIRA AI aggiornata");
+                json!({ "ok": true, "config": cfg })
+            })
+        }
+        (Method::Post, "/api/kaira/analyze") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).map(|m| {
+                let sym = v["simbolo"].as_str();
+                let quest = v["domanda"].as_str();
+                let use_web = v["web"].as_bool();
+                let ctx = build_kaira_context(&state, &m, None);
+                let res = crate::kaira_ai::analyze_market(&m, sym, quest, use_web, "Analisi manuale dalla dashboard AEGIS", ctx);
+                if res["ok"].as_bool().unwrap_or(false) {
+                    let ins = &res["insight"];
+                    lock_state(&state).bot.log("ai", &m, format!(
+                        "KAIRA AI [{}]: {}",
+                        ins["market_stance"].as_str().unwrap_or("NEUTRAL"),
+                        ins["executive_briefing"].as_str().unwrap_or("")
+                    ));
+                }
+                res
+            })
+        }
         (Method::Get, "/api/impostazioni") => market_file(&q).and_then(|m| crate::gui_api::settings_json(Path::new(&m))),
         (Method::Post, "/api/impostazioni") => {
             let v = read_body(&mut req);

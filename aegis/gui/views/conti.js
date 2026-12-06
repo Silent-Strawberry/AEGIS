@@ -249,16 +249,31 @@ export async function mount(root, { signal } = {}) {
       const radarBanner = h('div');
       prop.body.append(radarBanner);
       if (d.proposte.length) {
-        get(`/api/news-radar?m=${encodeURIComponent(file)}`, { quiet: true, signal, timeoutMs: 25000 }).then(rd => {
-          if (signal?.aborted || !rd) return;
+        Promise.all([
+          get(`/api/news-radar?m=${encodeURIComponent(file)}`, { quiet: true, signal, timeoutMs: 25000 }).catch(() => null),
+          get(`/api/earnings?m=${encodeURIComponent(file)}`, { quiet: true, signal, timeoutMs: 15000 }).catch(() => null),
+        ]).then(([rd, er]) => {
+          if (signal?.aborted) return;
           const propSyms = new Set(d.proposte.map(p => p.titolo));
-          const hits = (rd.spike ?? []).filter(sp => propSyms.has(sp.titolo) || sp.titolo === '^VIX' || sp.severita === 'CRITICA');
-          if (rd.tensione >= 50 || hits.length) {
+          const hits = (rd?.spike ?? []).filter(sp => propSyms.has(sp.titolo) || sp.titolo === '^VIX' || sp.severita === 'CRITICA');
+          const vetoes = (rd?.kairaVeti ?? []).filter(v => propSyms.has(v.symbol));
+          const earnHits = (er?.earnings ?? []).filter(e => e.giorni <= 7 && propSyms.has(e.titolo));
+          const banners = [];
+          if (rd && (rd.tensione >= 50 || hits.length)) {
             const detail = hits.map(sp => `${sp.nome ?? sp.titolo} (${pctSigned(sp.variazioneOggi, 1)})`).join(', ');
-            radarBanner.replaceChildren(h('div', { class: `banner ${rd.tensione >= 75 ? 'banner-danger' : 'banner-warn'}` },
-              h('span', { text: `News & Spike Shield (${rd.stato} · ${rd.tensione}/100): ${detail ? `${detail}. ` : ''}${rd.suggerimento}` })));
+            banners.push(h('div', { class: `banner ${rd.tensione >= 75 ? 'banner-danger' : 'banner-warn'}` },
+              h('span', { text: `AI & Spike Shield (${rd.stato} · ${rd.tensione}/100): ${detail ? `${detail}. ` : ''}${rd.suggerimento}` })));
           }
-        }).catch(() => {});
+          if (vetoes.length) {
+            banners.push(h('div', { class: 'banner banner-danger' },
+              h('span', { text: `VETO KAIRA AI attivo su proposte: ${vetoes.map(v => `${v.symbol} (${v.thesis || 'rischio grave'})`).join(' · ')}` })));
+          }
+          if (earnHits.length) {
+            banners.push(h('div', { class: 'banner banner-warn' },
+              h('span', { text: `Earnings Risk Radar (≤7g): ${earnHits.map(e => `${e.titolo} tra ${e.giorni}g (${e.data})`).join(', ')} — rischio gap overnight.` })));
+          }
+          radarBanner.replaceChildren(...banners);
+        });
       }
       if (!d.simulazione) prop.body.append(h('div', { class: 'empty', text: 'Avvia prima la simulazione che impara per questo mercato: il conto reale ne copia il portafoglio.' }));
       if (d.proposte.length && d.riepilogoProposte) {

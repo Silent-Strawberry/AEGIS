@@ -1,7 +1,7 @@
 // Panoramica (ex Controllo bot, come la dashboard di aegis-trader): stato e comandi del bot, avvisi, notizie
 // in tempo reale, valori live, curva, posizioni e diario del mercato con tutte le azioni del bot.
 import { get, post, withMarket, market, marketName, isReal, nameOf, marketList } from '../api.js';
-import { h, card, table, btn, openModal, confirmModal, toast } from '../ui.js';
+import { h, card, table, btn, textInput, checkbox, field, openModal, confirmModal, toast } from '../ui.js';
 import { pct, pctSigned, num, date, dateTime, tone, qty } from '../format.js';
 import { icon } from '../icons.js';
 import { money } from '../console.js';
@@ -45,6 +45,31 @@ export async function mount(root, { signal } = {}) {
   const newsCard = card(`Radar News & Spike di Mercato · ${marketName()}`, { actions: [btn('Aggiorna', () => loadNews(), 'btn-ghost')] });
   const newsBox = h('div');
   newsCard.body.append(newsBox);
+
+  // ---- KAIRA AI Mind ----
+  const kairaStatusPill = h('span', { class: 'pill', text: 'KAIRA: —' });
+  const kairaProbeBtn = btn('Verifica KAIRA', () => loadKaira(true, true), 'btn-ghost');
+  const kairaAnalyzeBtn = btn('Analizza Mercati (Web)', () => runKaira(null, null), 'btn-primary');
+  const kairaCfgBtn = btn('Configura AI', openKairaConfigModal, 'btn-ghost');
+  const kairaCard = card('KAIRA AI Mind · Analisi AI & Web Search', {
+    actions: [kairaStatusPill, kairaProbeBtn, kairaAnalyzeBtn, kairaCfgBtn],
+  });
+  kairaCard.el.id = 'kaira-card';
+  const kairaSub = h('div', { class: 'hint', text: 'Collegamento AI locale (http://127.0.0.1:8765) o endpoint OpenAI-compatibile.' });
+  const kairaSymIn = textInput({ placeholder: 'Titolo opzionale (es. NVDA, ENI.MI)' });
+  const kairaQIn = textInput({ placeholder: 'Domanda per KAIRA (es. rischi macro o trimestrali oggi?)' });
+  const kairaWebChk = checkbox('Ricerca Web', true);
+  const kairaAskBtn = btn('Chiedi a KAIRA', () => {
+    const sym = kairaSymIn.value.trim().toUpperCase() || null;
+    const q = kairaQIn.value.trim() || null;
+    runKaira(sym, q);
+  }, 'btn-ghost');
+  const kairaForm = h('form', {
+    class: 'inline-form',
+    on: { submit: ev => { ev.preventDefault(); kairaAskBtn.click(); } },
+  }, field('Titolo', kairaSymIn), field('Domanda per KAIRA', kairaQIn), kairaWebChk, kairaAskBtn);
+  const kairaBody = h('div');
+  kairaCard.body.append(kairaSub, kairaForm, kairaBody);
 
   // ---- indicatori, curva, posizioni ----
   const k = { val: kpiBox('Valore (prezzi live)'), tot: kpiBox('Guadagno totale'), today: kpiBox('Oggi'), cash: kpiBox('Liquidità'), dd: kpiBox('Calo massimo'), idx: kpiBox('Indice') };
@@ -110,9 +135,9 @@ export async function mount(root, { signal } = {}) {
   ccCard.body.append(ccBox);
 
   const diary = journal('Diario del mercato: tutte le azioni del bot', [], { kinds: BOT_KINDS.map(x => [x[0], x[1]]), filename: 'diario-bot-aegis.csv', emptyText: 'Nessuna azione registrata: avvia il bot.' });
-  root.append(control, realBox, globalCard.el, ccCard.el, h('div', { class: 'two-col' }, alertsCard.el, newsCard.el), empty, kpis, chartCard.el, posCard.el, diary.el);
+  root.append(control, realBox, globalCard.el, ccCard.el, kairaCard.el, h('div', { class: 'two-col' }, alertsCard.el, newsCard.el), empty, kpis, chartCard.el, posCard.el, diary.el);
 
-  let rep = null; let bot = null; let liveData = null; let mkt = null; let realState = null; let radarData = null;
+  let rep = null; let bot = null; let liveData = null; let mkt = null; let realState = null; let radarData = null; let kairaData = null; let earningsData = null;
 
   function paintBot() {
     if (!bot) return;
@@ -150,6 +175,13 @@ export async function mount(root, { signal } = {}) {
     if (realState?.proposte?.length) add('warn', 'wallet', `${realState.proposte.length} ordini del conto reale aspettano la tua approvazione in Impostazioni conti.`);
     if (real && realState && !realState.attivo) add('info', 'wallet', `Modalità REALE, ma il conto reale di ${marketName()} non è attivo: nessun ordine verrà preparato.`);
     if (radarData?.tensione >= 50) add('loss', 'alert-triangle', `Radar ${radarData.stato} (${radarData.tensione}/100): ${radarData.suggerimento}`);
+    for (const v of (radarData?.kairaVeti ?? []).slice(0, 3)) {
+      add('loss', 'alert-triangle', `VETO KAIRA AI su ${v.symbol}: ${v.thesis || 'rischio elevato segnalato'}`);
+    }
+    const heldSyms = new Set((liveData?.posizioni ?? rep?.posizioni ?? []).map(p => p.titolo));
+    for (const er of (earningsData?.earnings ?? []).filter(e => e.giorni <= 7 && (!heldSyms.size || heldSyms.has(e.titolo))).slice(0, 3)) {
+      add('warn', 'bell', `Trimestrale imminente: ${er.titolo} tra ${er.giorni}g (${er.data})`);
+    }
     for (const sp of (radarData?.spike ?? []).slice(0, 3)) {
       add(sp.severita === 'CRITICA' ? 'loss' : 'warn', 'line-chart', `${sp.verdetto}${sp.newsCorrelata ? ` — "${sp.newsCorrelata}"` : ''}`);
     }
@@ -189,7 +221,7 @@ export async function mount(root, { signal } = {}) {
       ], d.spike) : null;
 
       const CAT_LABELS = { SHOCK_CRASH: ['SHOCK', 'tag-crit'], MACRO_TASSI: ['MACRO', 'tag-macro'], UTILI_EARNINGS: ['UTILI', 'tag-earn'], M_AND_A: ['M&A', 'tag-earn'], RALLY_SPIKE: ['RALLY', 'tag-rally'], GENERALE: ['NEWS', 'tag-muted'] };
-      const FILTERS = [['all', 'Tutte'], ['crit', 'Critiche/Alte'], ['macro', 'Macro/Tassi'], ['earn', 'Utili & M&A'], ['rally', 'Rally']];
+      const FILTERS = [['all', 'Tutte'], ['crit', 'Critiche/Alte'], ['macro', 'Macro/Tassi'], ['earn', 'Utili & M&A'], ['rally', 'Rally'], ['tech', 'Tech/AI'], ['energia', 'Energia'], ['ipo', 'IPO/Startup']];
       const chips = h('div', { class: 'chip-row' });
       const listWrap = h('div');
       const paintFeed = () => {
@@ -202,21 +234,28 @@ export async function mount(root, { signal } = {}) {
           if (newsFilter === 'macro') return n.categoria === 'MACRO_TASSI';
           if (newsFilter === 'earn') return n.categoria === 'UTILI_EARNINGS' || n.categoria === 'M_AND_A';
           if (newsFilter === 'rally') return n.categoria === 'RALLY_SPIKE';
+          if (newsFilter === 'tech') return n.tema === 'TECH_AI' || n.tema === 'INNOVAZIONE';
+          if (newsFilter === 'energia') return n.tema === 'ENERGIA';
+          if (newsFilter === 'ipo') return n.tema === 'STARTUP_IPO';
           return true;
         }).slice(0, 25);
         listWrap.replaceChildren(filtered.length ? h('ul', { class: 'news-list' }, filtered.map(n => {
           const [cLab, cCls] = CAT_LABELS[n.categoria] ?? ['NEWS', 'tag-muted'];
           const sevTag = (n.severita === 'CRITICA' || n.severita === 'ALTA') ? h('span', { class: `tag ${n.severita === 'CRITICA' ? 'tag-crit' : 'tag-high'}`, text: n.severita }) : null;
+          const vetoTag = n.vetoBuy ? h('span', { class: 'tag tag-crit', text: 'VETO' }) : null;
           const symTags = (n.titoliCorrelati ?? []).slice(0, 2).map(s => h('span', { class: 'tag', text: s }));
           return h('li', { class: 'news-item' },
             h('div', { class: 'news-head' },
               h('a', { attrs: { href: n.link, target: '_blank', rel: 'noopener noreferrer' }, text: n.titolo }),
-              h('div', { class: 'news-tags' }, h('span', { class: `tag ${cCls}`, text: cLab }), sevTag, ...symTags)),
-            h('div', { class: 'news-meta', text: `${n.fonte || 'fonte sconosciuta'}${n.ts ? ' · ' + dateTime(n.ts) : ''}` }));
+              h('div', { class: 'news-tags' }, h('span', { class: `tag ${cCls}`, text: cLab }), sevTag, vetoTag, ...symTags)),
+            h('div', { class: 'news-meta', text: `${n.fonte || 'fonte sconosciuta'}${n.tema ? ' · ' + n.tema : ''}${n.ts ? ' · ' + dateTime(n.ts) : ''}` }));
         })) : h('div', { class: 'empty', text: 'Nessuna notizia per questo filtro.' }));
       };
       paintFeed();
-      newsBox.replaceChildren(...[head, hintBar, spikeBlock, chips, listWrap, h('div', { class: 'hint', text: 'Radar News & Spike (Google News + quote live). Aggiornamento automatico ogni 5 minuti.' })].filter(Boolean));
+      const earnStrip = (earningsData?.earnings?.length)
+        ? h('div', { class: 'hint warn', text: `Earnings Risk Radar (≤30g): ${earningsData.earnings.slice(0, 5).map(e => `${e.titolo} (${e.giorni}g)`).join(', ')}` })
+        : null;
+      newsBox.replaceChildren(...[head, hintBar, earnStrip, spikeBlock, chips, listWrap, h('div', { class: 'hint', text: 'Radar News & Spike (Google News + quote live). Aggiornamento automatico ogni 5 minuti.' })].filter(Boolean));
     } catch (e) {
       if (e?.code === 'aborted') return;
       newsBox.replaceChildren(h('div', { class: 'empty', text: `Notizie non disponibili: ${e.message}` }));
@@ -315,9 +354,139 @@ export async function mount(root, { signal } = {}) {
     try { await post('/api/bot/kill'); toast('Bot fermato.', 'warn'); loadBot(); } catch { /* errore mostrato */ }
   }
 
+  function paintKaira() {
+    const k = kairaData;
+    if (!k) return;
+    const st = k.status ?? {};
+    const cfg = k.config ?? {};
+    const on = Boolean(k.enabled);
+    const online = Boolean(st.online && st.canChat);
+    kairaStatusPill.textContent = !on ? 'KAIRA: OFF' : k.running ? 'ANALISI IN CORSO' : online ? 'ONLINE' : 'OFFLINE';
+    kairaStatusPill.className = `pill ${!on ? '' : online ? 'gain' : 'warn'}`.trim();
+    kairaSub.textContent = `Host: ${cfg.baseUrl || 'http://127.0.0.1:8765'} · Modello: ${st.activeModel || 'non rilevato'} · Web Search: ${cfg.webSearch ? 'ON' : 'OFF'} · Auto-ciclo: ${cfg.autoInBotCycle ? 'ON' : 'OFF'} · Analisi salvate: ${k.historyCount || 0}`;
+    if (k.config && typeof k.config.webSearch === 'boolean' && !kairaBody.dataset.initWeb) {
+      kairaWebChk.input.checked = k.config.webSearch;
+      kairaBody.dataset.initWeb = '1';
+    }
+    const ins = k.latestInsight;
+    const parts = [];
+    if (k.lastError) parts.push(h('div', { class: 'banner banner-warn' }, h('span', { text: `Avviso KAIRA: ${k.lastError}` })));
+    if (!ins) {
+      parts.push(h('div', { class: 'empty', text: online
+        ? 'KAIRA è online. Premi «Analizza Mercati (Web)» o fai una domanda specifica qui sopra.'
+        : 'KAIRA locale non è ancora attivo su 127.0.0.1:8765 (o endpoint AI configurato). Avvia KAIRA oppure configura un endpoint OpenAI-compatibile.' }));
+      kairaBody.replaceChildren(...parts);
+      return;
+    }
+    const stanceCls = ins.market_stance === 'BULLISH' ? 'gain' : ins.market_stance === 'BEARISH' ? 'loss' : 'warn';
+    const safeSources = (ins.sources ?? []).filter(src => /^https?:\/\//i.test(src.url ?? ''));
+    const syms = ins.symbol_insights ?? [];
+    parts.push(
+      h('div', { class: 'kaira-head' },
+        h('span', { class: `pill ${stanceCls}`, text: `${ins.market_stance || 'NEUTRAL'} · ${Math.round((ins.confidence ?? 0.5) * 100)}%` }),
+        h('span', { class: 'pill', text: `Regime: ${ins.regime_hint || '—'}` }),
+        h('span', { class: 'hint num', text: `${ins.model || 'KAIRA'} · ${num(ins.elapsed_s ?? 0, 1)} s${ins.tok_s ? ` · ${num(ins.tok_s, 1)} tok/s` : ''}${ins.web_used ? ' · Web Search' : ''}` })),
+      h('div', { class: 'kaira-briefing', text: ins.executive_briefing || '' }),
+      h('div', { class: 'two-col' },
+        h('div', null, h('h4', { class: 'sub-title', text: 'Catalizzatori Macro & Settore' }),
+          (ins.macro_catalysts?.length) ? h('ul', { class: 'plain-list' }, ins.macro_catalysts.map(c => h('li', { text: c }))) : h('div', { class: 'hint', text: 'Nessun catalizzatore segnalato.' })),
+        h('div', null, h('h4', { class: 'sub-title', text: 'Avvisi di Rischio' }),
+          (ins.risk_warnings?.length) ? h('ul', { class: 'plain-list' }, ins.risk_warnings.map(w => h('li', { class: 'warn', text: w }))) : h('div', { class: 'hint gain', text: 'Nessun rischio critico segnalato.' }))),
+    );
+    if (syms.length) {
+      parts.push(h('div', { class: 'kaira-sym-grid' }, syms.map(s => h('div', { class: `kaira-sym-card ${s.veto_buy ? 'veto' : ''}` },
+        h('div', { class: 'kaira-sym-head' },
+          h('span', { text: `${s.symbol} · ${s.bias}${s.veto_buy ? ' [VETO]' : ''}` }),
+          h('span', { class: `num ${s.score >= 0 ? 'gain' : 'loss'}`, text: pctSigned(s.score ?? 0, 2) })),
+        h('div', { class: 'hint', text: s.thesis || '' })))));
+    }
+    if (ins.web_queries?.length) {
+      parts.push(h('div', { class: 'hint', text: `Query web: ${ins.web_queries.join(' · ')}` }));
+    }
+    if (safeSources.length) {
+      parts.push(h('div', { class: 'kaira-sources' }, safeSources.map(src =>
+        h('a', { class: 'kaira-source-link', attrs: { href: src.url, target: '_blank', rel: 'noopener noreferrer' }, text: src.title || src.url }))));
+    }
+    if ((k.history ?? []).length > 1) {
+      parts.push(h('details', { class: 'journal-details' },
+        h('summary', { text: `Cronologia analisi recenti (${k.history.length})` }),
+        h('ul', { class: 'journal-data' }, k.history.slice(1).map(hi => h('li', { text: `[${hi.market_stance}] ${hi.executive_briefing}` })))));
+    }
+    kairaBody.replaceChildren(...parts);
+  }
+
+  async function loadKaira(probe = false, notify = false) {
+    try {
+      kairaData = await get(`/api/kaira/status${probe ? '?probe=1' : ''}`, { quiet: true, signal, timeoutMs: 6000 });
+      if (signal?.aborted) return;
+      paintKaira();
+      if (notify) {
+        const st = kairaData?.status ?? {};
+        toast(st.online ? `KAIRA online (${st.activeModel || st.engineState}).` : (st.error || 'KAIRA offline.'), st.online ? 'success' : 'warn');
+      }
+    } catch { /* non bloccante */ }
+  }
+
+  async function runKaira(sym, question) {
+    kairaAnalyzeBtn.disabled = true; kairaAskBtn.disabled = true;
+    kairaAnalyzeBtn.textContent = 'Analisi KAIRA...';
+    try {
+      const res = await post('/api/kaira/analyze', { m: market(), simbolo: sym, domanda: question, web: kairaWebChk.input.checked }, { signal, timeoutMs: 180000 });
+      if (res?.ok) {
+        toast(`KAIRA completato (${res.insight?.market_stance || 'OK'} · ${num(res.insight?.elapsed_s ?? 0, 1)}s).`, 'success');
+        await loadKaira(false, false);
+        loadBot();
+      } else {
+        toast(res?.error || 'KAIRA non disponibile.', 'error');
+        await loadKaira(false, false);
+      }
+    } catch { /* errore mostrato */ }
+    finally {
+      kairaAnalyzeBtn.disabled = false; kairaAskBtn.disabled = false;
+      kairaAnalyzeBtn.textContent = 'Analizza Mercati (Web)';
+    }
+  }
+
+  async function openKairaConfigModal() {
+    const cfg = kairaData?.config ?? {};
+    const r = await openModal({
+      title: 'Configura KAIRA AI Mind',
+      text: 'Collega KAIRA locale (127.0.0.1:8765) oppure un server OpenAI-compatibile (Ollama/LM Studio/vLLM).',
+      fields: [
+        { name: 'enabled', label: 'Abilitato (true/false)', value: String(cfg.enabled ?? true) },
+        { name: 'baseUrl', label: 'URL Host AI', value: cfg.baseUrl || 'http://127.0.0.1:8765' },
+        { name: 'engineFallbackUrl', label: 'URL Fallback Engine', value: cfg.engineFallbackUrl || 'http://127.0.0.1:8766' },
+        { name: 'model', label: 'Modello (opzionale per OpenAI-compat)', value: cfg.model || '' },
+        { name: 'effort', label: 'Effort KAIRA (10-100)', value: String(cfg.effort ?? 30) },
+        { name: 'timeoutSeconds', label: 'Timeout (secondi)', value: String(cfg.timeoutSeconds ?? 120) },
+      ],
+      actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Salva', kind: 'primary' }],
+    });
+    if (!r) return;
+    try {
+      await post('/api/kaira/config', {
+        enabled: String(r.values.enabled).trim().toLowerCase() === 'true',
+        baseUrl: r.values.baseUrl.trim(),
+        engineFallbackUrl: r.values.engineFallbackUrl.trim(),
+        model: r.values.model.trim(),
+        effort: Number(r.values.effort) || 30,
+        timeoutSeconds: Number(r.values.timeoutSeconds) || 120,
+      });
+      toast('Configurazione KAIRA salvata.', 'success');
+      loadKaira(true, false);
+    } catch { /* errore mostrato */ }
+  }
+
+  async function loadEarnings() {
+    try {
+      earningsData = await get(withMarket('/api/earnings'), { quiet: true, signal, timeoutMs: 20000 });
+      paintAlerts();
+    } catch { /* non bloccante */ }
+  }
+
   await Promise.all([loadBot(), loadRep(), loadMkt()]);
   if (signal?.aborted) return;
-  loadLive(); loadNews(); loadReal();
+  loadLive(); loadNews(); loadReal(); loadKaira(true, false); loadEarnings();
   let lastCycle = bot?.ultimoCiclo;
   const t1 = setInterval(async () => {
     if (signal?.aborted) return;

@@ -181,7 +181,15 @@ fn cached(key: &str, max_age: Duration, fetch: impl FnOnce() -> Option<Value>) -
         }
     }
     let v = fetch()?;
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key.to_string(), (Instant::now(), v.clone()));
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= 128 {
+        map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+        if map.len() >= 128 {
+            map.clear();
+        }
+    }
+    map.insert(key.to_string(), (Instant::now(), v.clone()));
     Some(v)
 }
 
@@ -240,7 +248,96 @@ pub fn quotes_json(syms: &[String]) -> Value {
     json!({ "quotazioni": syms.iter().map(|s| row(s, s, q.get(s))).collect::<Vec<_>>(), "ora": crate::bot::now_ts() })
 }
 
-/// Colonna "Mercato live": indici principali, posizioni del bot per mercato e Fear & Greed.
+/// Cambio ufficiale BCE EUR/USD (xml eurofxref), cache di 6 ore.
+pub fn ecb_eur_usd() -> Value {
+    cached("ecb_eur_usd", Duration::from_secs(21600), || {
+        let xml = agent()
+            .get("https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml")
+            .call()
+            .ok()?
+            .into_string()
+            .ok()?;
+        let as_of = xml
+            .split("time='")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .map(String::from);
+        let usd_line = xml.split("currency='USD'").nth(1)?;
+        let rate_str = usd_line.split("rate='").nth(1)?.split('\'').next()?;
+        let rate: f64 = rate_str.parse().ok()?;
+        if !(rate.is_finite() && rate > 0.0) {
+            return None;
+        }
+        Some(json!({
+            "usdPerEur": (rate * 10000.0).round() / 10000.0,
+            "eurPerUsd": ((1.0 / rate) * 10000.0).round() / 10000.0,
+            "asOf": as_of,
+            "fonte": "BCE"
+        }))
+    })
+    .unwrap_or_else(|| json!({ "usdPerEur": Value::Null, "eurPerUsd": Value::Null, "asOf": Value::Null, "fonte": "N/D" }))
+}
+
+/// Earnings Risk Radar: individua trimestrali imminenti (entro 30 giorni) sui titoli del mercato/portafoglio.
+pub fn upcoming_earnings(file: &str) -> Value {
+    if file.to_lowercase().contains("crypto") {
+        return json!({ "mercato": file, "earnings": [] });
+    }
+    cached(&format!("earnings|{file}"), Duration::from_secs(43200), || {
+        let mut syms: Vec<String> = Vec::new();
+        if let Some(rep) = crate::bot::read_report(Path::new(file)) {
+            for p in rep["posizioni"].as_array().into_iter().flatten() {
+                if let Some(s) = p["titolo"].as_str() {
+                    if !syms.contains(&s.to_string()) {
+                        syms.push(s.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(st) = Settings::load(Path::new(file)) {
+            for s in st.universe.symbols {
+                if !syms.contains(&s) {
+                    syms.push(s);
+                }
+            }
+        }
+        syms.truncate(12);
+        let out = Mutex::new(Vec::<Value>::new());
+        std::thread::scope(|sc| {
+            for sym in &syms {
+                let out = &out;
+                sc.spawn(move || {
+                    let ag = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).build();
+                    let url = format!("https://query1.finance.yahoo.com/v10/finance/quoteSummary/{}?modules=calendarEvents", url_encode(sym));
+                    let Ok(resp) = ag.get(&url).set("User-Agent", "Mozilla/5.0").call() else { return };
+                    let Ok(v) = resp.into_json::<Value>() else { return };
+                    let ts = v["quoteSummary"]["result"][0]["calendarEvents"]["earnings"]["earningsDate"][0]["raw"].as_i64();
+                    if let Some(ed_ts) = ts {
+                        let now = crate::bot::now_ts();
+                        let days = (ed_ts - now) / 86400;
+                        if (-1..=30).contains(&days) {
+                            let d_str = chrono::DateTime::from_timestamp(ed_ts, 0)
+                                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                                .unwrap_or_default();
+                            out.lock().unwrap_or_else(|e| e.into_inner()).push(json!({
+                                "titolo": sym,
+                                "giorni": days.max(0),
+                                "data": d_str,
+                                "fonte": "Yahoo Finance"
+                            }));
+                        }
+                    }
+                });
+            }
+        });
+        let mut rows = out.into_inner().unwrap_or_else(|e| e.into_inner());
+        rows.sort_by_key(|r| r["giorni"].as_i64().unwrap_or(999));
+        Some(json!({ "mercato": file, "earnings": rows }))
+    })
+    .unwrap_or_else(|| json!({ "mercato": file, "earnings": [] }))
+}
+
+/// Colonna "Mercato live": indici principali, posizioni del bot per mercato, Fear & Greed e cambio BCE EUR/USD.
 pub fn market_live() -> Value {
     let markets = crate::markets();
     let mut per_market: Vec<(String, String, Vec<String>)> = Vec::new();
@@ -264,10 +361,12 @@ pub fn market_live() -> Value {
     }
     let q = quotes_parallel(&all);
     let fg = std::thread::spawn(fear_greed);
+    let fx = std::thread::spawn(ecb_eur_usd);
     json!({
         "indici": INDICES.iter().map(|(s, n)| row(s, n, q.get(*s))).collect::<Vec<_>>(),
         "mercati": per_market.iter().map(|(n, f, p)| json!({ "nome": n, "file": f, "posizioni": p.iter().map(|s| row(s, s, q.get(s))).collect::<Vec<_>>() })).collect::<Vec<_>>(),
         "fearGreed": fg.join().ok().flatten(),
+        "eurUsd": fx.join().ok().unwrap_or(Value::Null),
         "ora": crate::bot::now_ts(),
     })
 }
@@ -324,6 +423,18 @@ pub fn parse_rss(xml: &str) -> Vec<Value> {
             Some(json!({ "titolo": title, "link": link, "data": tag(it, "pubDate").map(unescape), "fonte": source }))
         })
         .collect()
+}
+
+/// Scarica e parsa un feed RSS finanziario generico con cache 5 minuti.
+pub fn fetch_rss_url(url: &str, max_items: usize) -> Vec<Value> {
+    cached(&format!("rssurl|{url}|{max_items}"), Duration::from_secs(300), || {
+        let xml = agent().get(url).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)").call().ok()?.into_string().ok()?;
+        let mut items = parse_rss(&xml);
+        items.truncate(max_items);
+        Some(json!(items))
+    })
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default()
 }
 
 /// Esegue una query RSS su Google News (con cache di 5 minuti) e restituisce gli item grezzi.
@@ -429,6 +540,21 @@ fn protections(st: &Settings) -> Vec<String> {
     }
     if p.lock_trigger > 0.0 {
         v.push(format!("Blocco guadagni: dopo +{:.0}% trailing a -{:.0}% dal massimo", p.lock_trigger * 100.0, p.lock_trail * 100.0));
+    }
+    if p.breakeven_trigger > 0.0 {
+        v.push(format!("Trailing Breakeven: dopo +{:.0}% stop minimo in pari", p.breakeven_trigger * 100.0));
+    }
+    if p.vol_spike_cut > 0.0 {
+        v.push(format!("Freno spike volatilita': taglio esposizione -{:.0}% su picco Vol10/Vol60", p.vol_spike_cut * 100.0));
+    }
+    if p.stop_cooldown_days > 0 {
+        v.push(format!("Cooldown post-stop: {} sedute prima di rientrare", p.stop_cooldown_days));
+    }
+    if p.stoploss_guard_n > 0 {
+        v.push(format!("StoplossGuard: pausa dopo {} stop ravvicinati", p.stoploss_guard_n));
+    }
+    if p.hrp_blend > 0.0 {
+        v.push(format!("HRP Blend: {:.0}% pesi gerarchici di rischio", p.hrp_blend * 100.0));
     }
     if p.crash_guard {
         v.push(format!("Crash guard: indice -{:.0}% in 10 sedute -> esposizione {:.0}%", p.crash_drop * 100.0, p.crash_expo * 100.0));

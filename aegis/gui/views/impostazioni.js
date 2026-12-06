@@ -22,13 +22,14 @@ export async function mount(root, { signal } = {}) {
   const secCard = card('Sicurezza');
   const autoCard = card('Avvio automatico');
   const backupCard = card('Backup');
+  const kairaCard = card('KAIRA AI Mind (LLM Locale / OpenAI-compatibile)');
   const aboutCard = card('Informazioni');
   const runner = jobConsole('Output', { emptyText: 'Scegli un\'operazione qui sopra.' });
   const dataCard = card('Dati di mercato');
   const calCard = card('Calibrazione dei parametri');
   const guide = card('Guida dei comandi (riga di comando)');
   root.append(h('div', { class: 'two-col' }, capCard.el, taxCard.el), h('div', { class: 'two-col' }, riskCard.el, sumCard.el),
-    h('div', { class: 'two-col' }, dataCard.el, calCard.el), runner.el,
+    h('div', { class: 'two-col' }, dataCard.el, calCard.el), runner.el, kairaCard.el,
     h('div', { class: 'two-col' }, secCard.el, autoCard.el), h('div', { class: 'two-col' }, backupCard.el, aboutCard.el), guide.el,
     h('div', { class: 'hint', text: 'AVVERTENZA: AEGIS è uno strumento di analisi statistica, non consulenza finanziaria. I rendimenti passati o simulati non garantiscono quelli futuri.' }));
 
@@ -185,9 +186,67 @@ export async function mount(root, { signal } = {}) {
     ];
   }, { signal });
 
+  const loadKairaSettings = () => loadInto(kairaCard.body, () => get('/api/kaira/status', opts), k => {
+    const c = k.config ?? {};
+    const st = k.status ?? {};
+    const en = checkbox('Abilita KAIRA AI Mind', Boolean(c.enabled));
+    const web = checkbox('Abilita Ricerca Web (web_search)', Boolean(c.webSearch));
+    const auto = checkbox('Analisi automatica nel ciclo del bot', Boolean(c.autoInBotCycle));
+    const urlIn = textInput({ value: c.baseUrl || 'http://127.0.0.1:8765' });
+    const fbIn = textInput({ value: c.engineFallbackUrl || 'http://127.0.0.1:8766' });
+    const modIn = textInput({ value: c.model || '', placeholder: 'automatico per KAIRA / nome modello per OpenAI-compat' });
+    const keyIn = textInput({ type: 'password', placeholder: c.hasApiKey ? '•••••••• (gia configurata)' : 'opzionale (solo per API esterne)' });
+    const effIn = textInput({ value: String(c.effort ?? 30), inputmode: 'numeric' });
+    const toIn = textInput({ value: String(c.timeoutSeconds ?? 120), inputmode: 'numeric' });
+    const intIn = textInput({ value: String(c.minIntervalSeconds ?? 900), inputmode: 'numeric' });
+    return [
+      h('div', { class: 'hint', text: `Stato attuale: ${st.online ? `ONLINE (${st.activeModel || st.engineState})` : `OFFLINE (${st.engineState || 'IDLE'})`}` }),
+      h('div', { class: 'inline-form' }, en, web, auto),
+      h('div', { class: 'form-grid' },
+        field('URL Host KAIRA / LLM', urlIn),
+        field('URL Fallback Engine', fbIn),
+        field('Modello', modIn),
+        field('API Key (opzionale)', keyIn),
+        field('Effort KAIRA (10-100)', effIn),
+        field('Timeout lettura (s)', toIn),
+        field('Intervallo auto-analisi (s)', intIn)),
+      h('div', { class: 'form-actions' },
+        btn('Salva configurazione AI', async () => {
+          try {
+            await post('/api/kaira/config', {
+              enabled: en.input.checked,
+              webSearch: web.input.checked,
+              autoInBotCycle: auto.input.checked,
+              baseUrl: urlIn.value.trim(),
+              engineFallbackUrl: fbIn.value.trim(),
+              model: modIn.value.trim(),
+              ...(keyIn.value.trim() ? { apiKey: keyIn.value.trim() } : {}),
+              effort: Number(effIn.value) || 30,
+              timeoutSeconds: Number(toIn.value) || 120,
+              minIntervalSeconds: Number(intIn.value) || 900,
+            });
+            keyIn.value = '';
+            toast('Configurazione KAIRA AI salvata.', 'success');
+            loadKairaSettings();
+          } catch { /* errore mostrato */ }
+        }, 'btn-primary'),
+        btn('Verifica connessione', async () => {
+          try {
+            const r = await get('/api/kaira/status?probe=1', opts);
+            const s = r.status ?? {};
+            toast(s.online ? `KAIRA ONLINE: ${s.activeModel || s.engineState}` : (s.error || 'KAIRA offline.'), s.online ? 'success' : 'warn');
+            loadKairaSettings();
+          } catch { /* errore mostrato */ }
+        }, 'btn-ghost'),
+        c.hasApiKey ? btn('Rimuovi API Key', async () => {
+          try { await post('/api/kaira/config', { clearApiKey: true }); toast('API Key rimossa.', 'info'); loadKairaSettings(); } catch { /* errore mostrato */ }
+        }, 'btn-ghost') : null),
+    ];
+  }, { signal });
+
   const pre = h('pre', { class: 'console', text: 'Carico…' });
   guide.body.append(pre);
   get('/api/guida', opts).then(r => { pre.textContent = r?.testo?.trim() ?? ''; }).catch(() => { pre.textContent = 'Guida non disponibile.'; });
 
-  await Promise.all([load(), loadInfo()]);
+  await Promise.all([load(), loadInfo(), loadKairaSettings()]);
 }

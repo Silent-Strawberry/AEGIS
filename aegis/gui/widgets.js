@@ -144,7 +144,7 @@ export function journal(title, entries, { kinds, filename = 'diario-aegis.csv', 
 // eventi del bot (registro del server) -> voci del diario
 export const BOT_KINDS = [
   ['acquisto', 'ACQUISTO', 'gain'], ['vendita', 'VENDITA', 'loss'], ['studio', 'STUDIO', 'warn'], ['ciclo', 'CICLO', 'muted'], ['avvio', 'AVVIO', 'gain'],
-  ['pausa', 'PAUSA', 'warn'], ['kill', 'KILL-SWITCH', 'loss'], ['spike', 'SPIKE MERCATO', 'loss'], ['reale', 'CONTO REALE', 'warn'], ['modo', 'MODALITÀ', 'warn'], ['config', 'IMPOSTAZIONI', 'muted'],
+  ['pausa', 'PAUSA', 'warn'], ['kill', 'KILL-SWITCH', 'loss'], ['spike', 'SPIKE MERCATO', 'loss'], ['ai', 'KAIRA AI', ''], ['reale', 'CONTO REALE', 'warn'], ['modo', 'MODALITÀ', 'warn'], ['config', 'IMPOSTAZIONI', 'muted'],
   ['info', 'INFO', 'muted'], ['errore', 'ERRORE', 'loss'],
 ];
 export function botEntries(events, nameOf) {

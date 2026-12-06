@@ -10,6 +10,7 @@ mod engine;
 mod fx;
 mod gui_api;
 mod indicators;
+mod kaira_ai;
 mod learn;
 mod live;
 mod metrics;
