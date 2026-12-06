@@ -198,3 +198,8 @@ html.mode-live { --accent:#8b5cf6; --accent-light:#a78bfa; --accent-soft:rgb(139
 .guide-box-sim .guide-box-title { color: #fb923c; }
 .guide-box-live { border-color: rgb(139 92 246 / .45); background: rgb(139 92 246 / .06); }
 .guide-box-live .guide-box-title { color: #a78bfa; }
+
+/* ---- Stato collegamento conto reale ---- */
+.banner-ok { color: var(--gain); border-color: rgb(16 185 129 / .45); background: rgb(16 185 129 / .10); border-radius: var(--r-md); margin-bottom: 12px; }
+.pill-conn-err { color: var(--loss); background: rgb(244 63 94 / .12); border-color: rgb(244 63 94 / .45); }
+.dot.loss { background: var(--loss); }

@@ -105,14 +105,38 @@ export async function mount(root, { signal } = {}) {
       out.push(pf.el);
 
       // ---- collegamento ----
-      const conn = card(`Collegamento · ${m.nome}`, { cls: 'broker-card' });
-      const brokerSel = select(d.brokers.map(x => ({ value: x.id, label: `${x.nome}${x.haChiavi ? ' ✓' : ''}` })), b.id);
+      const isConnected = Boolean(d.conto?.ok);
+      const hasConnError = Boolean(d.conto && !d.conto.ok);
+      const connPill = isConnected
+        ? h('span', { class: 'pill pill-run' }, h('span', { class: 'dot gain' }), 'COLLEGATO')
+        : hasConnError
+          ? h('span', { class: 'pill pill-conn-err' }, h('span', { class: 'dot loss' }), 'NON COLLEGATO (errore)')
+          : h('span', { class: 'pill' }, h('span', { class: 'dot muted' }), 'NON COLLEGATO');
+      const connBanner = isConnected
+        ? h('div', { class: 'banner banner-ok' }, h('span', {
+          text: `Conto collegato a ${b.nome} · Valore ${money(d.conto.valore, d.conto.valuta)} · Liquidità ${money(d.conto.liquidita, d.conto.valuta)}${d.conto.stato ? ` · Stato: ${d.conto.stato}` : ''}`,
+        }))
+        : hasConnError
+          ? h('div', { class: `banner ${b.id === 'ibkr' ? 'banner-warn' : 'banner-danger'}` }, h('span', {
+            text: `Conto NON collegato (${b.nome}): ${d.conto.errore}`,
+          }))
+          : h('div', { class: 'banner banner-info' }, h('span', {
+            text: `Conto NON collegato: ${b.id === 'ibkr' ? 'avvia il Client Portal Gateway ed esegui l\'accesso su https://localhost:5000.' : 'inserisci API key e API secret qui sotto e premi «Salva e prova».'}`,
+          }));
+      const conn = card(`Collegamento · ${m.nome}`, { cls: 'broker-card', actions: [connPill] });
+      const brokerSel = select(d.brokers.map(x => {
+        const suffix = x.id === b.id
+          ? (isConnected ? ' — collegato ✓' : hasConnError ? ' — errore ✖' : ' — non collegato')
+          : (x.haChiavi ? ' (chiavi salvate)' : ' (non collegato)');
+        return { value: x.id, label: `${x.nome}${suffix}` };
+      }), b.id);
       brokerSel.addEventListener('change', async () => {
         try { await post('/api/reale/impostazioni', { m: file, broker: brokerSel.value, budget: d.budget ?? 0 }); load(); } catch { /* errore mostrato */ }
       });
       const keyIn = textInput({ type: 'password', placeholder: 'API key', autocomplete: 'off' });
       const secIn = textInput({ type: 'password', placeholder: 'API secret', autocomplete: 'off' });
       conn.body.append(...[
+        connBanner,
         field('Conto', brokerSel, 'Cambiando conto la modalità reale di questo mercato va riattivata.'),
         h('div', { class: 'desc' }, (BROKER_TEXT[b.id] ?? []).map(t => h('p', { text: t }))),
         b.id === 'ibkr' ? ibkrSteps() : h('h4', { class: 'sub-title', text: `Chiavi API di ${b.nome}` }),
@@ -128,6 +152,7 @@ export async function mount(root, { signal } = {}) {
               load();
             } catch { /* errore mostrato */ }
           }, 'btn-primary'),
+          b.haChiavi ? btn('Verifica collegamento', () => load(), 'btn-ghost') : null,
           b.haChiavi ? btn('Elimina le chiavi', async () => {
             if (!(await confirmModal({ title: 'Eliminare le chiavi?', text: 'AEGIS non potrà più leggere il conto né inviare ordini finché non le reinserisci.', confirmLabel: 'Elimina', danger: true }))) return;
             try { await post('/api/reale/chiavi/elimina', { broker: b.id }); load(); } catch { /* errore mostrato */ }
