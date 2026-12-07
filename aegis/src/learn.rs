@@ -101,6 +101,8 @@ pub fn run(pn: &Panel, st: &Settings, cfg: &Path, start: Option<String>, capital
     }
     let step = (state.mesi_per_periodo * 21).max(21);
     let k_ens = st.ensemble_size.clamp(1, 20);
+    let mut st_study = st.clone();
+    st_study.capital = state.capitale;
     // tappe gia' studiate (per data) e nuove tappe dove i dati lo permettono
     let mut b = t_start;
     let mut k = 0usize;
@@ -111,7 +113,7 @@ pub fn run(pn: &Panel, st: &Settings, cfg: &Path, start: Option<String>, capital
         } else {
             state.lezioni.truncate(k);
             eprintln!("  studio {}: il bot ricalibra usando solo i dati fino al {} ...", k + 1, day_to_date(pn.days[b - 1]));
-            let l = study(pn, st, b, state.prove, state.seme.wrapping_mul(7919).wrapping_add(1000 + k as u64), k_ens);
+            let l = study(pn, &st_study, b, state.prove, state.seme.wrapping_mul(7919).wrapping_add(1000 + k as u64), k_ens);
             state.lezioni.push(l);
         }
         k += 1;

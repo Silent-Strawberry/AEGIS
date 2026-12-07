@@ -59,6 +59,7 @@ commission_min = 0.0
 commission_max = 0.0
 slippage_bps = 10.0
 whole_shares = false
+min_order_value = 10.0
 
 [tax]
 enabled = true
