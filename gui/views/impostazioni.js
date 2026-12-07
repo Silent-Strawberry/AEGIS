@@ -199,8 +199,11 @@ export async function mount(root, { signal } = {}) {
     const effIn = textInput({ value: String(c.effort ?? 30), inputmode: 'numeric' });
     const toIn = textInput({ value: String(c.timeoutSeconds ?? 120), inputmode: 'numeric' });
     const intIn = textInput({ value: String(c.minIntervalSeconds ?? 900), inputmode: 'numeric' });
+    const backoffTxt = k.backoffRemainingSeconds > 0 ? ` · pausa errori: ${k.backoffRemainingSeconds}s` : '';
+    const extraTxt = st.online ? `${st.engineKind ? ` · ${st.engineKind}` : ''}${st.ctx ? ` · ctx ${st.ctx}` : ''}${st.webSearchReady ? ' · Web Search OK' : ''}` : '';
     return [
-      h('div', { class: 'hint', text: `Stato attuale: ${st.online ? `ONLINE (${st.activeModel || st.engineState})` : `OFFLINE (${st.engineState || 'IDLE'})`}` }),
+      h('div', { class: 'hint', text: `Stato attuale: ${st.online ? `ONLINE (${st.activeModel || st.engineState}${extraTxt})` : `OFFLINE (${st.engineState || 'IDLE'})`}${backoffTxt}` }),
+      h('div', { class: 'hint', text: 'Sicurezza: KAIRA opera solo in lettura/consulenza (mai esecuzione ordini, workspace/file/tool disattivati). I veti AI bloccano solo nuovi acquisti, mai le vendite.' }),
       h('div', { class: 'inline-form' }, en, web, auto),
       h('div', { class: 'form-grid' },
         field('URL Host KAIRA / LLM', urlIn),

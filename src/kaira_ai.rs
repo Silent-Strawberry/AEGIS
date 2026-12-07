@@ -119,7 +119,23 @@ impl KairaConfig {
 
 static CFG_LOCK: Mutex<()> = Mutex::new(());
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 static STATE: OnceLock<Mutex<MindState>> = OnceLock::new();
+
+pub(crate) fn sanitize_id_part(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(32)
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() { "market".into() } else { trimmed.to_string() }
+}
+
+pub(crate) fn next_request_id() -> String {
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("aegis-{}-{seq}", now_epoch())
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -130,6 +146,16 @@ struct MindState {
     last_error: Option<String>,
     last_regime_seen: Option<String>,
     last_run_epoch: i64,
+    consecutive_failures: u32,
+    backoff_until_epoch: i64,
+}
+
+fn record_failure(st: &mut MindState, err: String) {
+    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+    st.last_error = Some(err);
+    let shift = st.consecutive_failures.saturating_sub(1).min(4);
+    let delay = (60u64 << shift).min(900) as i64;
+    st.backoff_until_epoch = now_epoch() + delay;
 }
 
 fn mind_state() -> &'static Mutex<MindState> {
@@ -599,6 +625,7 @@ pub fn probe_status(cfg: &KairaConfig) -> Value {
                             || wd["ready"].as_bool().unwrap_or(false)
                             || wd["has_key"].as_bool().unwrap_or(false)
                             || wd["configured"].as_bool().unwrap_or(false)
+                            || wd["chat_sources"].as_array().is_some_and(|arr| !arr.is_empty())
                             || wd["providers"].as_array().is_some_and(|arr| {
                                 arr.iter().any(|p| {
                                     p["enabled"].as_bool().unwrap_or(false)
@@ -618,6 +645,12 @@ pub fn probe_status(cfg: &KairaConfig) -> Value {
                 status["online"] = json!(true);
                 status["engineReady"] = json!(eng_ready);
                 status["engineState"] = json!(eng_state);
+                status["engineKind"] = json!(eng["engine"]);
+                status["modelId"] = json!(eng["model_id"]);
+                status["ctx"] = json!(eng["ctx"]);
+                status["appVersion"] = json!(data["app"]["version"]);
+                status["clusterNodes"] = json!(cluster["nodes_total"]);
+                status["clusterReadyRemote"] = json!(cluster["ready_remote"]);
                 status["activeModel"] = json!(active_model);
                 status["webSearchReady"] = json!(web_ready);
                 status["canChat"] = json!(can_chat);
@@ -683,6 +716,7 @@ pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
     let mut sources: Vec<Value> = Vec::new();
     let mut meta = serde_json::Map::new();
     let mut stream_err: Option<String> = None;
+    let mut cancelled = false;
 
     for line in reader.lines().map_while(Result::ok) {
         let tr = line.trim();
@@ -712,6 +746,14 @@ pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
         };
         if let Some(te) = tool_evt {
             let tname = te["name"].as_str().unwrap_or("");
+            let tid = te["id"].as_str().unwrap_or("");
+            let tok = te["ok"].as_bool();
+            let tphase = te["phase"].as_str().unwrap_or("");
+            if tok == Some(false) && matches!(tid, "nokey" | "notools") {
+                if let Some(msg) = te["error"].as_str() {
+                    meta.insert("web_warning".into(), json!(msg));
+                }
+            }
             let targs_val = if te["args"].is_object() {
                 te["args"].clone()
             } else if te["arguments"].is_object() {
@@ -722,10 +764,18 @@ pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
                 Value::Null
             };
             if matches!(tname, "web_search" | "web_extract") {
-                if let Some(q) = targs_val["query"].as_str().or_else(|| targs_val["url"].as_str()) {
+                if let Some(q) = targs_val["query"].as_str().or_else(|| targs_val["url"].as_str()).or_else(|| te["url"].as_str()) {
                     let qs: String = q.chars().take(140).collect();
                     if !qs.is_empty() && !web_queries.contains(&qs) {
                         web_queries.push(qs);
+                    }
+                }
+            }
+            if tname == "web_extract" && tphase == "end" && tok == Some(true) {
+                if let Some(u) = te["url"].as_str() {
+                    if (u.starts_with("http://") || u.starts_with("https://")) && !sources.iter().any(|s| s["url"].as_str() == Some(u)) {
+                        let title: String = te["title"].as_str().unwrap_or(u).chars().take(120).collect();
+                        sources.push(json!({ "title": title, "url": u }));
                     }
                 }
             }
@@ -746,6 +796,12 @@ pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
             for (k, v) in ko {
                 meta.insert(k.clone(), v.clone());
             }
+            if ko.get("cancelled").and_then(|v| v.as_bool()) == Some(true) {
+                cancelled = true;
+                if stream_err.is_none() {
+                    stream_err = Some("Richiesta annullata o motore KAIRA fermato durante la risposta.".into());
+                }
+            }
             if let Some(e) = ko.get("error").and_then(|v| v.as_str()) {
                 stream_err = Some(e.to_string());
             }
@@ -761,7 +817,7 @@ pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
     let text = content.trim().to_string();
     sources.truncate(12);
     SseResult {
-        ok: !text.is_empty() && (stream_err.is_none() || !text.is_empty()),
+        ok: !text.is_empty() && !cancelled,
         error: stream_err,
         text,
         web_queries,
@@ -816,32 +872,39 @@ fn fallback_openai_chat(
 
 fn chat_sse(cfg: &KairaConfig, messages: &[Value], use_web: bool, chat_id: &str) -> SseResult {
     let ag = http_agent(cfg.timeout_seconds);
-    let req_id = format!("aegis-{}", now_epoch());
+    let req_id = next_request_id();
+    let safe_chat_id = format!("aegis-{}", sanitize_id_part(chat_id));
     let mut payload = json!({
         "messages": messages,
         "effort": cfg.effort,
         "max_tokens": cfg.max_tokens,
         "web": use_web,
         "workspace": false,
+        "ws_always_allow": false,
         "subagents": false,
         "rag": false,
         "custom_tools": false,
         "tool_builder": false,
+        "prompt_refine": false,
+        "hyper_compression": false,
         "background": true,
         "max_tool_rounds": cfg.max_tool_rounds,
         "max_calls_per_turn": cfg.max_calls_per_turn,
         "request_id": req_id,
-        "chat_id": chat_id,
+        "chat_id": safe_chat_id,
     });
     if let Some(t) = cfg.temperature {
         payload["temperature"] = json!(t);
     }
 
-    match ag
+    let mut req = ag
         .post(&format!("{}/api/chat", cfg.base_url))
         .set("Accept", "text/event-stream")
-        .set("Content-Type", "application/json")
-        .send_json(payload)
+        .set("Content-Type", "application/json");
+    if !cfg.api_key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.api_key));
+    }
+    match req.send_json(payload)
     {
         Ok(resp) => {
             let res = parse_sse_stream(BufReader::new(resp.into_reader()));
@@ -1008,6 +1071,8 @@ pub fn analyze_market(
             .as_str()
             .map(String::from)
             .unwrap_or_else(|| format!("KAIRA online ma motore non pronto ({})", status["engineState"].as_str().unwrap_or("OFFLINE")));
+        let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+        record_failure(&mut st, err.clone());
         return json!({ "ok": false, "error": err, "kairaStatus": status });
     }
     if RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
@@ -1018,11 +1083,11 @@ pub fn analyze_market(
     let started = Instant::now();
     let msgs = build_market_prompt(trigger_reason, focus_symbol, question, &ctx);
     let effective_web = use_web.unwrap_or_else(|| cfg.web_search && status["webSearchReady"].as_bool().unwrap_or(true));
-    let resp = chat_sse(&cfg, &msgs, effective_web, &format!("aegis-{}", market_file));
+    let resp = chat_sse(&cfg, &msgs, effective_web, market_file);
     if !resp.ok {
         let err = resp.error.unwrap_or_else(|| "Risposta vuota da KAIRA".into());
         let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.last_error = Some(err.clone());
+        record_failure(&mut st, err.clone());
         return json!({ "ok": false, "error": err, "kairaStatus": status });
     }
 
@@ -1040,7 +1105,7 @@ pub fn analyze_market(
     if briefing.len() < 20 || is_garbled_text(&briefing) {
         let err = format!("Output corrotto/vuoto dal modello attivo in KAIRA ({model_name}).");
         let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.last_error = Some(err.clone());
+        record_failure(&mut st, err.clone());
         st.last_run_epoch = now_epoch();
         return json!({ "ok": false, "error": err, "kairaStatus": status });
     }
@@ -1112,6 +1177,8 @@ pub fn analyze_market(
         let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
         st.latest_insight = Some(insight.clone());
         st.last_error = None;
+        st.consecutive_failures = 0;
+        st.backoff_until_epoch = 0;
         st.last_run_epoch = now_epoch();
         st.last_regime_seen = ctx["regime"].as_str().map(String::from);
         st.history.insert(0, insight.clone());
@@ -1150,8 +1217,12 @@ pub fn should_auto_trigger(regime: &str, tensione: u64, n_spikes: usize) -> Opti
         return None;
     }
     let st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_epoch();
+    if st.backoff_until_epoch > now {
+        return None;
+    }
     let elapsed = if st.last_run_epoch > 0 {
-        (now_epoch() - st.last_run_epoch).max(0) as u64
+        (now - st.last_run_epoch).max(0) as u64
     } else {
         u64::MAX
     };
@@ -1193,6 +1264,8 @@ pub fn status_json(probe_now: bool) -> Value {
         "config": config_public_json(&cfg),
         "status": status,
         "lastError": guard.last_error,
+        "consecutiveFailures": guard.consecutive_failures,
+        "backoffRemainingSeconds": (guard.backoff_until_epoch - now_epoch()).max(0),
         "latestInsight": guard.latest_insight,
         "history": guard.history.iter().take(6).collect::<Vec<_>>(),
         "historyCount": guard.history.len(),
@@ -1313,5 +1386,43 @@ mod tests {
             ..Default::default()
         };
         assert!(active_vetoes_from(&st_old, &cfg).is_empty());
+    }
+
+    #[test]
+    fn request_and_chat_ids_match_kaira_contract() {
+        let r1 = next_request_id();
+        let r2 = next_request_id();
+        assert_ne!(r1, r2);
+        assert!(r1.len() <= 64 && r1.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let cid = sanitize_id_part("aegis_europa.toml");
+        assert_eq!(cid, "aegis_europa_toml");
+        assert!(cid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    }
+
+    #[test]
+    fn sse_stream_handles_cancelled_and_nokey_warning() {
+        let sse = concat!(
+            "data: {\"kaira_tool\":{\"id\":\"nokey\",\"name\":\"web_search\",\"phase\":\"end\",\"ok\":false,\"error\":\"Chiave Tavily mancante\"}}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"risposta parziale\"}}]}\n\n",
+            "data: {\"kaira\":{\"done\":true,\"cancelled\":true}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let res = parse_sse_stream(Cursor::new(sse.as_bytes()));
+        assert!(!res.ok);
+        assert!(res.error.as_deref().unwrap_or("").contains("annullata"));
+        assert_eq!(res.meta["web_warning"], "Chiave Tavily mancante");
+    }
+
+    #[test]
+    fn failure_backoff_scales_and_caps_at_900s() {
+        let mut st = MindState::default();
+        let expected = [60i64, 120, 240, 480, 900, 900];
+        for (idx, exp) in expected.iter().enumerate() {
+            let before = now_epoch();
+            record_failure(&mut st, format!("err {idx}"));
+            let delta = st.backoff_until_epoch - before;
+            assert!((delta - *exp).abs() <= 2, "step {idx}: expected ~{exp}, got {delta}");
+            assert_eq!(st.consecutive_failures, (idx + 1) as u32);
+        }
     }
 }
