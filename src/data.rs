@@ -325,6 +325,50 @@ pub fn fetch_yahoo(symbol: &str) -> Result<Series, String> {
     Ok(Series { symbol: symbol.to_string(), candles, currency, expires })
 }
 
+fn rel_close(a: f64, b: f64, tol: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= tol * a.abs().max(b.abs()).max(1e-12)
+}
+
+/// Preserva la storia gia' in cache quando Yahoo Finance cambia solo di micro-scarti di arrotondamento
+/// (`~1e-6` su `adjclose`), accettando invece il download completo in caso di nuovi dividendi, split o
+/// revisioni reali (`> 2e-5`). Le eventuali nuove sedute vengono accodate in modo deterministico.
+pub(crate) fn reconcile_with_cache(cached: &Series, fresh: Series) -> Series {
+    const TOL: f64 = 2e-5;
+    if cached.candles.is_empty() || fresh.candles.is_empty() {
+        return fresh;
+    }
+    if !cached.currency.is_empty() && !fresh.currency.is_empty() && cached.currency != fresh.currency {
+        return fresh;
+    }
+    let is_fx = fresh.symbol.ends_with("=X");
+    let cached_last_day = cached.candles.last().unwrap().day;
+    let keep_until_day = if is_fx { cached_last_day.saturating_sub(1) } else { cached_last_day };
+    if fresh.candles.iter().any(|c| c.day > keep_until_day && c.div > 0.0) {
+        return fresh;
+    }
+    let cached_hist: Vec<&Candle> = cached.candles.iter().filter(|c| c.day <= keep_until_day).collect();
+    let fresh_hist: Vec<&Candle> = fresh.candles.iter().filter(|c| c.day <= keep_until_day).collect();
+    if cached_hist.is_empty() || cached_hist.len() != fresh_hist.len() {
+        return fresh;
+    }
+    for (old, new) in cached_hist.iter().zip(fresh_hist.iter()) {
+        if old.day != new.day
+            || !rel_close(old.open, new.open, TOL)
+            || !rel_close(old.high, new.high, TOL)
+            || !rel_close(old.low, new.low, TOL)
+            || !rel_close(old.close, new.close, TOL)
+            || !rel_close(old.adj, new.adj, TOL)
+            || (old.div - new.div).abs() > TOL
+        {
+            return fresh;
+        }
+    }
+    let mut candles: Vec<Candle> = cached_hist.into_iter().copied().collect();
+    candles.extend(fresh.candles.into_iter().filter(|c| c.day > keep_until_day));
+    let currency = if !fresh.currency.is_empty() { fresh.currency } else { cached.currency.clone() };
+    Series { symbol: fresh.symbol, candles, currency, expires: fresh.expires }
+}
+
 /// Carica dalla cache se recente, altrimenti scarica (e in caso di errore usa la cache vecchia).
 pub fn load(symbol: &str, dir: &Path, max_age_hours: u64, offline: bool) -> Result<Series, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -343,6 +387,10 @@ pub fn load(symbol: &str, dir: &Path, max_age_hours: u64, offline: bool) -> Resu
     }
     match fetch_yahoo(symbol) {
         Ok(s) => {
+            let s = match read_csv(&p, symbol) {
+                Ok(cached) if cached.len() >= 50 => reconcile_with_cache(&cached, s),
+                _ => s,
+            };
             let _ = write_csv(&p, &s);
             Ok(s)
         }
@@ -453,5 +501,101 @@ mod tests {
     fn date_roundtrip() {
         let d = date_to_day("2024-03-15").unwrap();
         assert_eq!(day_to_date(d), "2024-03-15");
+    }
+
+    #[test]
+    fn reconcile_preserves_history_under_yahoo_jitter() {
+        let mk = |day, px, adj| Candle { day, open: px, high: px * 1.01, low: px * 0.99, close: px, volume: 100.0, div: 0.0, adj };
+        let cached = Series {
+            symbol: "PG".into(),
+            currency: "USD".into(),
+            expires: 0,
+            candles: (0..5).map(|i| mk(19000 + i, 100.0 + i as f64, 0.95)).collect(),
+        };
+        let mut fresh_candles: Vec<Candle> = cached
+            .candles
+            .iter()
+            .map(|c| Candle {
+                day: c.day,
+                open: c.open * (1.0 + 1.5e-6),
+                high: c.high * (1.0 - 1.2e-6),
+                low: c.low * (1.0 + 1.1e-6),
+                close: c.close * (1.0 - 1.5e-6),
+                volume: c.volume,
+                div: c.div,
+                adj: c.adj * (1.0 + 1.4e-6),
+            })
+            .collect();
+        fresh_candles.push(mk(19005, 106.0, 0.95));
+        let fresh = Series { symbol: "PG".into(), currency: "USD".into(), expires: 123, candles: fresh_candles };
+        let merged = reconcile_with_cache(&cached, fresh);
+        assert_eq!(merged.candles.len(), 6);
+        for i in 0..5 {
+            assert_eq!(merged.candles[i].close.to_bits(), cached.candles[i].close.to_bits());
+            assert_eq!(merged.candles[i].adj.to_bits(), cached.candles[i].adj.to_bits());
+        }
+        assert_eq!(merged.candles[5].day, 19005);
+        assert_eq!(merged.candles[5].close, 106.0);
+        assert_eq!(merged.expires, 123);
+    }
+
+    #[test]
+    fn reconcile_accepts_fresh_on_new_dividend() {
+        let mk = |day, px, div, adj| Candle { day, open: px, high: px, low: px, close: px, volume: 10.0, div, adj };
+        let cached = Series {
+            symbol: "NVDA".into(),
+            currency: "USD".into(),
+            expires: 0,
+            candles: (0..4).map(|i| mk(19000 + i, 100.0, 0.0, 0.99)).collect(),
+        };
+        let mut fc: Vec<Candle> = (0..4).map(|i| mk(19000 + i, 99.993, 0.0, 0.98993)).collect();
+        fc.push(mk(19004, 100.0, 7e-5, 0.99));
+        let fresh = Series { symbol: "NVDA".into(), currency: "USD".into(), expires: 0, candles: fc };
+        let merged = reconcile_with_cache(&cached, fresh.clone());
+        assert_eq!(merged.candles.len(), 5);
+        assert_eq!(merged.candles[0].close.to_bits(), fresh.candles[0].close.to_bits());
+        assert!((merged.candles[4].div - 7e-5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reconcile_accepts_fresh_on_split_or_real_revision() {
+        let mk = |day, px, adj| Candle { day, open: px, high: px, low: px, close: px, volume: 10.0, div: 0.0, adj };
+        let cached = Series {
+            symbol: "AAPL".into(),
+            currency: "USD".into(),
+            expires: 0,
+            candles: (0..4).map(|i| mk(19000 + i, 200.0, 1.0)).collect(),
+        };
+        let fresh = Series {
+            symbol: "AAPL".into(),
+            currency: "USD".into(),
+            expires: 0,
+            candles: (0..4).map(|i| mk(19000 + i, 100.0, 0.5)).collect(),
+        };
+        let merged = reconcile_with_cache(&cached, fresh.clone());
+        assert_eq!(merged.candles[0].close, 100.0);
+        assert_eq!(merged.candles[0].adj, 0.5);
+    }
+
+    #[test]
+    fn reconcile_fx_updates_last_bar_and_preserves_prior() {
+        let mk = |day, px| Candle { day, open: px, high: px, low: px, close: px, volume: 0.0, div: 0.0, adj: 1.0 };
+        let cached = Series {
+            symbol: "EURUSD=X".into(),
+            currency: "USD".into(),
+            expires: 0,
+            candles: vec![mk(19000, 1.10), mk(19001, 1.11), mk(19002, 1.1200)],
+        };
+        let fresh = Series {
+            symbol: "EURUSD=X".into(),
+            currency: "USD".into(),
+            expires: 0,
+            candles: vec![mk(19000, 1.10 * (1.0 + 1e-6)), mk(19001, 1.11 * (1.0 - 1e-6)), mk(19002, 1.1234)],
+        };
+        let merged = reconcile_with_cache(&cached, fresh);
+        assert_eq!(merged.candles.len(), 3);
+        assert_eq!(merged.candles[0].close.to_bits(), cached.candles[0].close.to_bits());
+        assert_eq!(merged.candles[1].close.to_bits(), cached.candles[1].close.to_bits());
+        assert_eq!(merged.candles[2].close, 1.1234);
     }
 }
