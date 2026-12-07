@@ -987,10 +987,12 @@ impl<'a> Sim<'a> {
                     let s = o.s;
                     let open = pn.open[s][t];
                     if let Some(ps) = pos[s].as_ref() {
-                        let q = if o.target_value <= 0.0 {
+                        let min_ord = self.costs.min_order_value.max(0.0);
+                        let q = if o.target_value <= 0.0 || (min_ord > 0.0 && o.target_value < min_ord) {
                             ps.qty
                         } else {
-                            self.round_units(((ps.qty * open - o.target_value) / open).max(0.0), pn.adj(s, t)).min(ps.qty)
+                            let trim_q = self.round_units(((ps.qty * open - o.target_value) / open).max(0.0), pn.adj(s, t)).min(ps.qty);
+                            if min_ord > 0.0 && trim_q * open < min_ord { 0.0 } else { trim_q }
                         };
                         if q > 0.0 {
                             let px = self.exec_price(open, false);
@@ -1018,6 +1020,9 @@ impl<'a> Sim<'a> {
                         continue;
                     }
                     let notional = q * px;
+                    if self.costs.min_order_value > 0.0 && notional < self.costs.min_order_value {
+                        continue;
+                    }
                     let fee = self.costs.fee(notional);
                     // evita ordini minuscoli dove la commissione minima pesa troppo
                     if fee > 0.02 * notional {
@@ -1670,5 +1675,72 @@ mod tests {
         }
         assert!(bench_vol_spike(&pn, last_t, 1.8));
         assert!(!bench_vol_spike(&pn, last_t, 0.0));
+    }
+
+    #[test]
+    fn min_order_value_blocks_dust_buys() {
+        let mut st = crate::config::Settings::default();
+        st.universe.symbols = vec!["SPY".into(), "S00".into(), "S01".into()];
+        st.universe.benchmark = "SPY".into();
+        st.universe.safe_haven.clear();
+        st.costs.whole_shares = false;
+        st.costs.commission_min = 0.0;
+        st.costs.commission_pct = 0.0;
+        st.costs.slippage_bps = 0.0;
+        st.costs.min_order_value = 500.0;
+        st.tax.enabled = false;
+        let pn = crate::panel::build(&crate::stress::synth(2, 320, 42, 0.0), &st).unwrap();
+        let mut p = crate::config::Params::default();
+        p.top_n = 2;
+        p.max_weight = 0.5;
+        p.max_exposure = 0.05; // su capitale 1000 -> ~25 EUR per posizione (< 500 min_order_value)
+        p.core_fill = 0.0;
+        p.core_weight = 0.0;
+        p.safe_haven = false;
+        let r = Sim { pn: &pn, p: &p, ens: &[], excl: &[], liquidate: false, costs: &st.costs, tax: &st.tax }.run(260, pn.n_days(), 1000.0);
+        assert_eq!(r.trades.iter().filter(|t| t.buy).count(), 0);
+        assert!((r.final_cash - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn min_order_value_allows_full_exit_of_small_position() {
+        let mut st = crate::config::Settings::default();
+        st.universe.symbols = vec!["SPY".into(), "S00".into(), "S01".into()];
+        st.universe.benchmark = "SPY".into();
+        st.universe.safe_haven.clear();
+        st.costs.whole_shares = false;
+        st.costs.commission_min = 0.0;
+        st.costs.commission_pct = 0.0;
+        st.costs.slippage_bps = 0.0;
+        st.costs.min_order_value = 200.0;
+        st.tax.enabled = false;
+        let pn = crate::panel::build(&crate::stress::synth(2, 320, 77, 0.0), &st).unwrap();
+        let mut p1 = crate::config::Params::default();
+        p1.top_n = 1;
+        p1.max_weight = 1.0;
+        p1.max_exposure = 1.0;
+        p1.use_regime = false;
+        p1.trend_filter = false;
+        p1.min_score = -5.0;
+        p1.min_confirm = 0;
+        p1.target_vol = 0.0;
+        p1.core_fill = 0.0;
+        p1.core_weight = 0.0;
+        p1.safe_haven = false;
+        p1.crash_guard = false;
+        p1.dd_brake = 0.0;
+        p1.eq_curve_ma = 0;
+        p1.atr_stop_mult = 0.0;
+        p1.cat_stop = 0.0;
+        p1.max_ext_sma200 = 0.0;
+        p1.min_dollar_vol = 0.0;
+        p1.rebalance_days = 10;
+        let mut p2 = p1.clone();
+        p2.max_exposure = 0.0; // chiude tutto: deve vendere anche se posizione < min_order_value
+        let sch = vec![(260, p1.clone(), vec![]), (275, p2, vec![])];
+        let r = Sim { pn: &pn, p: &p1, ens: &[], excl: &[], liquidate: false, costs: &st.costs, tax: &st.tax }.run_schedule(260, pn.n_days(), 1000.0, &sch);
+        assert!(r.trades.iter().any(|t| t.buy), "deve aver acquistato all'inizio");
+        assert!(r.trades.iter().any(|t| !t.buy), "deve chiudere totalmente anche con min_order_value attivo");
+        assert!(r.final_positions.is_empty());
     }
 }

@@ -324,11 +324,15 @@ pub struct Costs {
     pub slippage_bps: f64,
     /// Solo azioni intere (realistico per piccoli capitali).
     pub whole_shares: bool,
+    /// Controvalore minimo per singolo ordine di acquisto o ribilanciamento parziale (0 = disattivato).
+    /// Le uscite totali e gli stop di protezione restano sempre consentiti.
+    #[serde(default)]
+    pub min_order_value: f64,
 }
 
 impl Default for Costs {
     fn default() -> Self {
-        Costs { commission_pct: 0.0019, commission_min: 1.5, commission_max: 18.0, slippage_bps: 5.0, whole_shares: true }
+        Costs { commission_pct: 0.0019, commission_min: 1.5, commission_max: 18.0, slippage_bps: 5.0, whole_shares: true, min_order_value: 0.0 }
     }
 }
 
@@ -550,6 +554,9 @@ impl Settings {
         if !self.costs.slippage_bps.is_finite() || !(0.0..10_000.0).contains(&self.costs.slippage_bps) {
             issues.push(format!("Slippage bps fuori range (0-9999): {}", self.costs.slippage_bps));
         }
+        if !self.costs.min_order_value.is_finite() || self.costs.min_order_value < 0.0 {
+            issues.push(format!("Valore minimo ordine non valido ({})", self.costs.min_order_value));
+        }
         if self.training_years == 0 || self.ensemble_size == 0 {
             issues.push("training_years ed ensemble_size devono essere >= 1".into());
         }
@@ -603,5 +610,15 @@ mod tests {
         let issues = s.validate();
         assert!(issues.iter().any(|x| x.contains("duplicati")));
         assert!(issues.iter().any(|x| x.contains("Aliquota")));
+    }
+
+    #[test]
+    fn min_order_value_defaults_to_zero_and_rejects_negative() {
+        let s: Settings = toml::from_str("").unwrap();
+        assert_eq!(s.costs.min_order_value, 0.0);
+        assert!(s.validate().is_empty());
+        let mut bad = Settings::default();
+        bad.costs.min_order_value = -5.0;
+        assert!(bad.validate().iter().any(|x| x.contains("minimo ordine")));
     }
 }
