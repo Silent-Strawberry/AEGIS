@@ -342,7 +342,26 @@ pub(crate) fn reconcile_with_cache(cached: &Series, fresh: Series) -> Series {
     }
     let is_fx = fresh.symbol.ends_with("=X");
     let cached_last_day = cached.candles.last().unwrap().day;
+    let fresh_last_day = fresh.candles.last().unwrap().day;
     let keep_until_day = if is_fx { cached_last_day.saturating_sub(1) } else { cached_last_day };
+    if !is_fx && fresh_last_day < cached_last_day {
+        let cached_prefix: Vec<&Candle> = cached.candles.iter().filter(|c| c.day <= fresh_last_day).collect();
+        if !cached_prefix.is_empty()
+            && cached_prefix.len() == fresh.candles.len()
+            && cached_prefix.iter().zip(fresh.candles.iter()).all(|(old, new)| {
+                old.day == new.day
+                    && rel_close(old.open, new.open, TOL)
+                    && rel_close(old.high, new.high, TOL)
+                    && rel_close(old.low, new.low, TOL)
+                    && rel_close(old.close, new.close, TOL)
+                    && rel_close(old.adj, new.adj, TOL)
+                    && (old.div - new.div).abs() <= TOL
+            })
+        {
+            let currency = if !fresh.currency.is_empty() { fresh.currency } else { cached.currency.clone() };
+            return Series { symbol: fresh.symbol, candles: cached.candles.clone(), currency, expires: fresh.expires };
+        }
+    }
     if fresh.candles.iter().any(|c| c.day > keep_until_day && c.div > 0.0) {
         return fresh;
     }
@@ -597,5 +616,41 @@ mod tests {
         assert_eq!(merged.candles[0].close.to_bits(), cached.candles[0].close.to_bits());
         assert_eq!(merged.candles[1].close.to_bits(), cached.candles[1].close.to_bits());
         assert_eq!(merged.candles[2].close, 1.1234);
+    }
+
+    #[test]
+    fn reconcile_does_not_regress_when_yahoo_drops_latest_bar() {
+        let mk = |day, px, adj| Candle { day, open: px, high: px * 1.01, low: px * 0.99, close: px, volume: 100.0, div: 0.0, adj };
+        let cached = Series {
+            symbol: "EXSA.DE".into(),
+            currency: "EUR".into(),
+            expires: 0,
+            candles: (0..5).map(|i| mk(19000 + i, 65.0 + i as f64, 1.0)).collect(),
+        };
+        let fresh = Series {
+            symbol: "EXSA.DE".into(),
+            currency: "EUR".into(),
+            expires: 999,
+            candles: cached.candles[..4]
+                .iter()
+                .map(|c| Candle {
+                    day: c.day,
+                    open: c.open * (1.0 + 1.5e-6),
+                    high: c.high * (1.0 - 1.2e-6),
+                    low: c.low * (1.0 + 1.1e-6),
+                    close: c.close * (1.0 - 1.5e-6),
+                    volume: c.volume,
+                    div: c.div,
+                    adj: c.adj,
+                })
+                .collect(),
+        };
+        let merged = reconcile_with_cache(&cached, fresh);
+        assert_eq!(merged.candles.len(), 5);
+        assert_eq!(merged.candles[4].day, 19004);
+        assert_eq!(merged.expires, 999);
+        for i in 0..5 {
+            assert_eq!(merged.candles[i].close.to_bits(), cached.candles[i].close.to_bits());
+        }
     }
 }
