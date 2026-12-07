@@ -500,6 +500,28 @@ fn live_price_for(broker: &str, sym: &str, exchange_prices: &std::collections::H
     }
 }
 
+pub(crate) fn apply_ai_vetoes(proposte: &mut [Proposal], vetoes: &[serde_json::Value]) {
+    for p in proposte.iter_mut() {
+        if p.lato != "COMPRA" {
+            continue;
+        }
+        if let Some(v) = vetoes.iter().find(|x| {
+            x["symbol"]
+                .as_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(p.titolo.trim()))
+        }) {
+            let thesis = v["thesis"].as_str().unwrap_or("").trim();
+            let reason = if thesis.is_empty() {
+                "rischio grave segnalato da KAIRA AI".to_string()
+            } else {
+                thesis.chars().take(120).collect()
+            };
+            p.lato = "VETO-AI".into();
+            p.motivo = format!("Veto KAIRA AI: {reason}");
+        }
+    }
+}
+
 /// Calcola gli ordini che porterebbero il conto vero sul portafoglio obiettivo del bot e li salva come proposte.
 pub fn propose(cfg: &Path) -> Result<LiveState, String> {
     let s_snap = {
@@ -539,6 +561,10 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
                 p.motivo = why.clone();
             }
         }
+    }
+    let ai_vetoes = crate::kaira_ai::active_vetoes();
+    if !ai_vetoes.is_empty() {
+        apply_ai_vetoes(&mut proposte, &ai_vetoes);
     }
     if s_snap.max_price_dev_pct > 0.0 {
         let mut ref_px: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
@@ -935,5 +961,21 @@ mod tests {
         assert!(check_daily_loss_breaker(9700.0, 10_000.0, 0.05).is_ok());
         assert!(check_daily_loss_breaker(9450.0, 10_000.0, 0.05).is_err());
         assert!(check_daily_loss_breaker(8000.0, 10_000.0, 0.0).is_ok());
+    }
+
+    #[test]
+    fn ai_veto_blocks_buy_but_allows_sell() {
+        let mut props = vec![
+            Proposal { id: "1-NVDA".into(), lato: "COMPRA".into(), titolo: "NVDA".into(), importo: 500.0, quantita: 4.0, prezzo: 125.0, peso_obiettivo: 0.5, motivo: "segnale".into(), creata: 100 },
+            Proposal { id: "1-AAPL".into(), lato: "VENDI".into(), titolo: "AAPL".into(), importo: 400.0, quantita: 2.0, prezzo: 200.0, peso_obiettivo: 0.0, motivo: "stop".into(), creata: 100 },
+        ];
+        let vetoes = vec![
+            serde_json::json!({ "symbol": "nvda", "bias": "VETO", "veto_buy": true, "thesis": "Indagine antitrust urgente" }),
+            serde_json::json!({ "symbol": "AAPL", "bias": "VETO", "veto_buy": true, "thesis": "Non deve mai bloccare le vendite" }),
+        ];
+        apply_ai_vetoes(&mut props, &vetoes);
+        assert_eq!(props[0].lato, "VETO-AI");
+        assert!(props[0].motivo.contains("Indagine antitrust urgente"));
+        assert_eq!(props[1].lato, "VENDI");
     }
 }
