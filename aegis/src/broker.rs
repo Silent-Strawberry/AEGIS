@@ -131,12 +131,21 @@ fn protect(_data: &[u8], _encrypt: bool) -> Result<Vec<u8>, String> {
     Err("il salvataggio delle chiavi e' disponibile solo su Windows".into())
 }
 
+fn load_all_checked() -> Result<Value, String> {
+    let bytes = match std::fs::read(keys_path()) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("impossibile leggere l'archivio chiavi: {e}")),
+    };
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    let dec = protect(&bytes, false)?;
+    serde_json::from_slice(&dec).map_err(|e| format!("archivio chiavi corrotto: {e}"))
+}
+
 fn load_all() -> Value {
-    std::fs::read(keys_path())
-        .ok()
-        .and_then(|b| protect(&b, false).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| json!({}))
+    load_all_checked().unwrap_or_else(|_| json!({}))
 }
 
 fn atomic_write(p: &std::path::Path, data: &[u8]) -> Result<(), String> {
@@ -144,10 +153,20 @@ fn atomic_write(p: &std::path::Path, data: &[u8]) -> Result<(), String> {
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = p.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, p).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    for attempt in 0..3 {
+        match std::fs::rename(&tmp, p) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 2 => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn save_all(v: &Value) -> Result<(), String> {
@@ -194,7 +213,7 @@ pub fn save_keys_for(broker: &str, account_id: &str, key: &str, secret: &str) ->
     }
     let slot = key_slot(broker, account_id);
     let _g = KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load_all();
+    let mut all = load_all_checked()?;
     all[slot] = json!({ "key": key.trim(), "secret": secret.trim() });
     save_all(&all)
 }
@@ -207,7 +226,7 @@ pub fn save_keys(broker: &str, key: &str, secret: &str) -> Result<(), String> {
 pub fn delete_keys_for(broker: &str, account_id: &str) -> Result<(), String> {
     let slot = key_slot(broker, account_id);
     let _g = KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load_all();
+    let mut all = load_all_checked()?;
     if let Some(o) = all.as_object_mut() {
         o.remove(&slot);
     }
@@ -221,7 +240,11 @@ pub fn delete_keys(broker: &str) -> Result<(), String> {
 
 /// Interactive Brokers non usa chiavi: l'accesso si fa nel Client Portal Gateway.
 pub fn has_keys_for(broker: &str, account_id: &str) -> bool {
-    matches!(broker, "ibkr" | "ibkr_us") || load_all().get(&key_slot(broker, account_id)).is_some()
+    if matches!(broker, "ibkr" | "ibkr_us") {
+        return true;
+    }
+    let _g = KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_all().get(&key_slot(broker, account_id)).is_some()
 }
 
 #[allow(dead_code)]
@@ -231,7 +254,8 @@ pub fn has_keys(broker: &str) -> bool {
 
 fn keys(broker: &str) -> Result<(String, String), String> {
     let slot = ACTIVE_ACCOUNT.with(|c| key_slot(broker, &c.borrow()));
-    let all = load_all();
+    let _g = KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let all = load_all_checked()?;
     let k = all.get(&slot).ok_or("chiavi API non inserite per questo conto")?;
     Ok((k["key"].as_str().unwrap_or("").to_string(), k["secret"].as_str().unwrap_or("").to_string()))
 }
@@ -352,7 +376,16 @@ fn api_error(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(code, r) => {
             let body = r.into_string().unwrap_or_default();
-            let msg = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["message"].as_str().or(v["error"].as_str()).map(String::from)).unwrap_or(body);
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v["message"]
+                        .as_str()
+                        .or_else(|| v["error"].as_str())
+                        .or_else(|| v["msg"].as_str())
+                        .map(String::from)
+                })
+                .unwrap_or(body);
             match code {
                 401 | 403 => format!("chiavi API rifiutate dal broker ({code}): {msg}"),
                 _ => format!("errore del broker ({code}): {msg}"),
@@ -552,6 +585,10 @@ fn gateway_up() -> bool {
         .iter()
         .filter_map(|a| a.parse::<SocketAddr>().ok())
         .any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(400)).is_ok())
+}
+
+pub fn gateway_reachable() -> bool {
+    gateway_up()
 }
 
 pub const IB_OFF: &str = "Client Portal Gateway non avviato: AEGIS non trova il Gateway di Interactive Brokers su https://localhost:5000. Avvialo, esegui l'accesso e premi «Prova il collegamento».";
@@ -805,11 +842,31 @@ pub fn floor_dec(v: f64, dec: usize) -> String {
     trim_dec(floored, dec)
 }
 
+static CID_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 /// Genera un client_order_id univoco di idempotenza (stile NautilusTrader / LEAN) per evitare doppi fill.
 pub fn make_client_order_id(sym: &str, buy: bool) -> String {
     let ts = chrono::Utc::now().timestamp_millis();
-    let clean: String = sym.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
-    format!("aegis-{}-{}-{}", if buy { "b" } else { "s" }, clean, ts)
+    let seq = CID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10000;
+    let clean: String = sym.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    format!("aegis-{}-{clean}-{ts}-{seq}", if buy { "b" } else { "s" })
+}
+
+/// Genera un UUID v4 deterministico/univoco (8-4-4-4-12) richiesto da Bitvavo `clientOrderId`.
+pub fn make_bitvavo_uuid() -> String {
+    let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_else(|| chrono::Utc::now().timestamp_millis() * 1_000_000);
+    let seq = CID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut sha = Sha256::new();
+    sha.update(ts.to_le_bytes());
+    sha.update(seq.to_le_bytes());
+    sha.update(std::process::id().to_le_bytes());
+    let mut d: [u8; 16] = sha.finalize()[..16].try_into().unwrap();
+    d[6] = (d[6] & 0x0f) | 0x40;
+    d[8] = (d[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]
+    )
 }
 
 /// Vero se un codice HTTP indica rate-limit (429) o errore transitorio lato server (5xx).
@@ -817,50 +874,143 @@ pub fn is_retryable_http(status: u16) -> bool {
     status == 429 || (500..=599).contains(&status)
 }
 
+#[derive(Clone, Debug)]
+struct BitvavoMarketRules {
+    status: String,
+    tick_size: f64,
+    tick_decimals: usize,
+    qty_decimals: usize,
+    notional_decimals: usize,
+    min_quote: f64,
+    min_base: f64,
+}
+
+static BV_MARKETS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, HashMap<String, BitvavoMarketRules>)>>> = std::sync::OnceLock::new();
+
+fn count_decimals_str(s: &str) -> usize {
+    s.trim()
+        .split_once('.')
+        .map(|(_, frac)| frac.trim_end_matches('0').len())
+        .unwrap_or(0)
+}
+
+fn bitvavo_market_rules(market: &str) -> Result<BitvavoMarketRules, String> {
+    let cache = BV_MARKETS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, map)) = g.as_ref() {
+            if at.elapsed() < Duration::from_secs(3600) {
+                if let Some(r) = map.get(market) {
+                    if r.status != "trading" {
+                        return Err(format!("{market}: mercato in stato '{}' su Bitvavo", r.status));
+                    }
+                    return Ok(r.clone());
+                }
+            }
+        }
+    }
+    let resp = agent().get("https://api.bitvavo.com/v2/markets").call().map_err(api_error)?;
+    let arr: Value = resp.into_json().map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    for x in arr.as_array().into_iter().flatten() {
+        let Some(mkt) = x["market"].as_str() else { continue };
+        let status = x["status"].as_str().unwrap_or("").to_string();
+        let tick_s = x["tickSize"].as_str().unwrap_or("0");
+        let tick_size = tick_s.parse::<f64>().unwrap_or(0.0);
+        let tick_decimals = count_decimals_str(tick_s);
+        let qty_decimals = x["quantityDecimals"].as_u64().unwrap_or(8).min(8) as usize;
+        let notional_decimals = x["notionalDecimals"].as_u64().unwrap_or(2).min(6) as usize;
+        let min_quote = x["minOrderInQuoteAsset"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(5.0);
+        let min_base = x["minOrderInBaseAsset"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        map.insert(mkt.to_string(), BitvavoMarketRules { status, tick_size, tick_decimals, qty_decimals, notional_decimals, min_quote, min_base });
+    }
+    let r = map.get(market).cloned().ok_or_else(|| format!("{market}: coppia non quotata su Bitvavo"))?;
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), map));
+    if r.status != "trading" {
+        return Err(format!("{market}: mercato in stato '{}' su Bitvavo", r.status));
+    }
+    Ok(r)
+}
+
+pub fn bitvavo_round_tick(price: f64, tick_size: f64, tick_decimals: usize, buy: bool) -> String {
+    if !price.is_finite() || price <= 0.0 {
+        return "0".into();
+    }
+    if tick_size.is_finite() && tick_size > 0.0 {
+        let steps = if buy { (price / tick_size + 1e-12).floor() } else { (price / tick_size - 1e-12).ceil() };
+        let aligned = (steps.max(1.0)) * tick_size;
+        return trim_dec(aligned, tick_decimals);
+    }
+    trim_dec(price, tick_decimals)
+}
+
 /// Costruisce il payload ordine per Alpaca (Market o Limit con collar) con `client_order_id` di idempotenza.
 pub fn build_alpaca_order(bsym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Value {
     let cid = make_client_order_id(bsym, buy);
     if let Some(lp) = limit_px {
-        let q = if qty > 0.0 { qty } else { amount / lp };
+        let q = if buy { amount / lp } else { qty };
         json!({
             "symbol": bsym,
             "side": if buy { "buy" } else { "sell" },
             "type": "limit",
             "limit_price": format!("{lp:.2}"),
-            "qty": floor_dec(q, 4),
+            "qty": floor_dec(q, 9),
             "time_in_force": "day",
             "client_order_id": cid
         })
     } else {
         let mut o = json!({ "symbol": bsym, "side": if buy { "buy" } else { "sell" }, "type": "market", "time_in_force": "day", "client_order_id": cid });
         if buy {
-            o["notional"] = json!(format!("{amount:.2}"));
+            o["notional"] = json!(floor_dec(amount, 2));
         } else {
-            o["qty"] = json!(floor_dec(qty, 6));
+            o["qty"] = json!(floor_dec(qty, 9));
         }
         o
     }
 }
 
-/// Costruisce il payload ordine per Bitvavo (Market o Limit con collar).
+/// Costruisce il payload ordine per Bitvavo (Market o Limit IOC con collar e `clientOrderId` UUID v4).
+#[allow(dead_code)]
 pub fn build_bitvavo_order(bsym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Value {
+    build_bitvavo_order_with_rules(bsym, buy, amount, qty, limit_px, 0.0, 6, 8, 2)
+}
+
+fn build_bitvavo_order_with_rules(
+    bsym: &str,
+    buy: bool,
+    amount: f64,
+    qty: f64,
+    limit_px: Option<f64>,
+    tick_size: f64,
+    tick_decimals: usize,
+    qty_decimals: usize,
+    notional_decimals: usize,
+) -> Value {
+    let cid = make_bitvavo_uuid();
     if let Some(lp) = limit_px {
-        let q = if qty > 0.0 { qty } else { amount / lp };
+        let q = if buy { amount / lp } else { qty };
         json!({
             "market": bsym,
             "side": if buy { "buy" } else { "sell" },
             "orderType": "limit",
-            "price": trim_dec(lp, 6),
-            "amount": floor_dec(q, 8),
-            "timeInForce": "GTC",
-            "operatorId": 1
+            "price": bitvavo_round_tick(lp, tick_size, tick_decimals, buy),
+            "amount": floor_dec(q, qty_decimals),
+            "timeInForce": "IOC",
+            "operatorId": 1,
+            "clientOrderId": cid
         })
     } else {
-        let mut o = json!({ "market": bsym, "side": if buy { "buy" } else { "sell" }, "orderType": "market", "operatorId": 1 });
+        let mut o = json!({
+            "market": bsym,
+            "side": if buy { "buy" } else { "sell" },
+            "orderType": "market",
+            "operatorId": 1,
+            "clientOrderId": cid
+        });
         if buy {
-            o["amountQuote"] = json!(format!("{amount:.2}"));
+            o["amountQuote"] = json!(floor_dec(amount, notional_decimals));
         } else {
-            o["amount"] = json!(floor_dec(qty, 8));
+            o["amount"] = json!(floor_dec(qty, qty_decimals));
         }
         o
     }
@@ -1063,14 +1213,14 @@ fn binance_place(broker: &str, bsym: &str, buy: bool, amount: f64, qty: f64, lim
     let side = if buy { "BUY" } else { "SELL" };
     let cid = make_client_order_id(bsym, buy);
     let params = if let Some(lp) = limit_px {
-        let q = if qty > 0.0 { qty } else { amount / lp };
+        let q = if buy { amount / lp } else { qty };
         let qs = floor_dec(q, 6);
         if qs == "0" {
             return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
         }
         format!("symbol={bsym}&side={side}&type=LIMIT&timeInForce=GTC&quantity={qs}&price={}&newClientOrderId={cid}", trim_dec(lp, 6))
     } else if buy {
-        format!("symbol={bsym}&side=BUY&type=MARKET&quoteOrderQty={amount:.2}&newClientOrderId={cid}")
+        format!("symbol={bsym}&side=BUY&type=MARKET&quoteOrderQty={}&newClientOrderId={cid}", floor_dec(amount, 2))
     } else {
         let qs = floor_dec(qty, 6);
         if qs == "0" {
@@ -1091,10 +1241,13 @@ fn binance_cancel_all(broker: &str) -> Result<(), String> {
             }
         }
     }
+    let mut errs = Vec::new();
     for s in syms {
-        binance(broker, "DELETE", "/api/v3/openOrders", &format!("symbol={s}"))?;
+        if let Err(e) = binance(broker, "DELETE", "/api/v3/openOrders", &format!("symbol={s}")) {
+            errs.push(format!("{s}: {e}"));
+        }
     }
-    Ok(())
+    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
 }
 
 // ---------------------------------------------------------------- Kraken
@@ -1111,9 +1264,19 @@ pub fn kraken_signature(secret_b64: &str, path: &str, nonce: &str, post_data: &s
     Ok(b64_encode(&mac.finalize().into_bytes()))
 }
 
+static KRAKEN_NONCE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 fn kraken_private(path: &str, params: &str) -> Result<Value, String> {
     let (k, s) = keys("kraken")?;
-    let nonce = chrono::Utc::now().timestamp_millis().to_string();
+    let ts_ms = chrono::Utc::now().timestamp_millis();
+    let nonce_val = loop {
+        let prev = KRAKEN_NONCE.load(std::sync::atomic::Ordering::SeqCst);
+        let next = ts_ms.max(prev + 1);
+        if KRAKEN_NONCE.compare_exchange(prev, next, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok() {
+            break next;
+        }
+    };
+    let nonce = nonce_val.to_string();
     let body = if params.is_empty() { format!("nonce={nonce}") } else { format!("nonce={nonce}&{params}") };
     let sig = kraken_signature(&s, path, &nonce, &body)?;
     let resp = agent()
@@ -1142,6 +1305,9 @@ pub fn kraken_prices() -> Result<HashMap<String, f64>, String> {
             if pair.ends_with("EUR") {
                 if let Some(px) = val["c"][0].as_str().and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0) {
                     out.insert(pair.clone(), px);
+                    let base = pair.strip_suffix("ZEUR").or_else(|| pair.strip_suffix("EUR")).unwrap_or(pair);
+                    let ysym = kraken_asset_to_yahoo(base);
+                    out.entry(to_broker("kraken", &ysym)).or_insert(px);
                 }
             }
         }
@@ -1180,7 +1346,7 @@ fn kraken_account() -> Result<Account, String> {
 fn kraken_place(bsym: &str, buy: bool, amount: f64, qty: f64, limit_px: Option<f64>) -> Result<Value, String> {
     let side = if buy { "buy" } else { "sell" };
     let body = if let Some(lp) = limit_px {
-        let q = if qty > 0.0 { qty } else { amount / lp };
+        let q = if buy { amount / lp } else { qty };
         let qs = floor_dec(q, 6);
         if qs == "0" {
             return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
@@ -1271,25 +1437,32 @@ pub fn t212_find_ticker(instruments: &[(String, String)], yahoo_sym: &str) -> Op
     let base_dot = base.replace('-', ".");
     let want_us = suf.is_empty();
     let ex_hint = match suf.as_str() {
-        "MI" => "m_",
-        "DE" | "F" => "d_",
-        "PA" => "p_",
-        "AS" => "a_",
-        "L" => "l_",
-        "SW" => "s_",
-        "MC" => "e_",
+        "MI" => "m_eq",
+        "DE" | "F" => "d_eq",
+        "PA" => "p_eq",
+        "AS" => "a_eq",
+        "L" => "l_eq",
+        "SW" => "s_eq",
+        "MC" => "e_eq",
         _ => "",
     };
     if want_us {
-        if let Some((t, _)) = instruments.iter().find(|(t, sn)| t.ends_with("_US_EQ") && (sn.eq_ignore_ascii_case(&base) || sn.eq_ignore_ascii_case(&base_dot) || t.starts_with(&format!("{base}_")))) {
+        if let Some((t, _)) = instruments.iter().find(|(t, sn)| t.ends_with("_US_EQ") && (sn.eq_ignore_ascii_case(&base) || sn.eq_ignore_ascii_case(&base_dot) || t.to_uppercase().starts_with(&format!("{base}_")))) {
             return Some(t.clone());
         }
+        return None;
     } else if !ex_hint.is_empty() {
-        if let Some((t, _)) = instruments.iter().find(|(t, sn)| t.to_lowercase().contains(ex_hint) && (sn.eq_ignore_ascii_case(&base) || t.to_uppercase().starts_with(&base))) {
+        if let Some((t, _)) = instruments.iter().find(|(t, sn)| {
+            let tl = t.to_lowercase();
+            tl.ends_with(ex_hint)
+                && (sn.eq_ignore_ascii_case(&base)
+                    || sn.eq_ignore_ascii_case(&base_dot)
+                    || t.to_uppercase().starts_with(&format!("{base}{}", ex_hint.chars().next().unwrap_or('_').to_ascii_uppercase())))
+        }) {
             return Some(t.clone());
         }
     }
-    instruments.iter().find(|(t, sn)| sn.eq_ignore_ascii_case(&base) || t.eq_ignore_ascii_case(yahoo_sym)).map(|(t, _)| t.clone())
+    instruments.iter().find(|(t, sn)| !t.ends_with("_US_EQ") && (sn.eq_ignore_ascii_case(&base) || t.eq_ignore_ascii_case(yahoo_sym))).map(|(t, _)| t.clone())
 }
 
 pub fn t212_to_yahoo(ticker: &str, instruments: &[(String, String)]) -> String {
@@ -1347,7 +1520,7 @@ fn t212_place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64, limit_p
     let inst = t212_instruments(broker)?;
     let ticker = t212_find_ticker(&inst, sym).ok_or_else(|| format!("{sym}: strumento non trovato su Trading 212"))?;
     let raw_q = if let Some(lp) = limit_px {
-        if qty > 0.0 { qty } else { amount / lp }
+        if buy { amount / lp } else { qty }
     } else if qty > 0.0 {
         qty
     } else {
@@ -1367,12 +1540,15 @@ fn t212_place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64, limit_p
 
 fn t212_cancel_all(broker: &str) -> Result<(), String> {
     let orders = t212(broker, "GET", "/equity/orders", None)?;
+    let mut errs = Vec::new();
     for o in orders.as_array().into_iter().flatten() {
         if let Some(id) = o["id"].as_i64() {
-            t212(broker, "DELETE", &format!("/equity/orders/{id}"), None)?;
+            if let Err(e) = t212(broker, "DELETE", &format!("/equity/orders/{id}"), None) {
+                errs.push(format!("{id}: {e}"));
+            }
         }
     }
-    Ok(())
+    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
 }
 
 // ---------------------------------------------------------------- Tradier (Sandbox & Live USA)
@@ -1490,50 +1666,113 @@ pub fn account(broker: &str) -> Result<Account, String> {
     match broker {
         "alpaca_paper" | "alpaca_live" => {
             let a = alpaca(broker, "GET", "/v2/account", None)?;
+            if !a.is_object() {
+                return Err(format!("risposta conto Alpaca non valida: {a}"));
+            }
             let pos = alpaca(broker, "GET", "/v2/positions", None)?;
+            if !pos.is_array() {
+                return Err(format!("risposta posizioni Alpaca non valida: {pos}"));
+            }
             let clock = alpaca(broker, "GET", "/v2/clock", None).ok();
             let holdings = pos
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|p| Holding { symbol: from_broker(broker, p["symbol"].as_str().unwrap_or("")), qty: f(&p["qty"]), price: f(&p["current_price"]), value: f(&p["market_value"]) })
+                .filter_map(|p| {
+                    let q_avail = p.get("qty_available").map(&f).filter(|x| *x >= 0.0).unwrap_or_else(|| f(&p["qty"]));
+                    if q_avail <= 0.0 {
+                        return None;
+                    }
+                    let px = f(&p["current_price"]);
+                    Some(Holding {
+                        symbol: from_broker(broker, p["symbol"].as_str().unwrap_or("")),
+                        qty: q_avail,
+                        price: px,
+                        value: if px > 0.0 { q_avail * px } else { f(&p["market_value"]) },
+                    })
+                })
                 .collect();
+            let raw_cash = f(&a["cash"]).max(0.0);
+            let bp_non_margin = f(&a["non_marginable_buying_power"]).max(0.0);
+            let bp = if bp_non_margin > 0.0 { bp_non_margin } else { f(&a["buying_power"]).max(0.0) };
+            let cash = if bp > 0.0 { raw_cash.min(bp) } else { raw_cash };
+            let mut st = a["status"].as_str().unwrap_or("").to_string();
+            if a["trading_blocked"].as_bool() == Some(true) || a["account_blocked"].as_bool() == Some(true) {
+                st.push_str(" [TRADING BLOCCATO]");
+            }
             Ok(Account {
                 equity: f(&a["equity"]),
-                cash: f(&a["cash"]),
+                cash,
                 currency: a["currency"].as_str().unwrap_or("USD").to_string(),
                 holdings,
                 market_open: clock.and_then(|c| c["is_open"].as_bool()),
-                status: a["status"].as_str().unwrap_or("").to_string(),
+                status: st,
             })
         }
         "bitvavo" => {
             let bal = bitvavo("GET", "/balance", None)?;
+            let arr = bal.as_array().ok_or_else(|| format!("risposta saldo Bitvavo non valida: {bal}"))?;
             let prices = bitvavo_prices()?;
             let mut cash = 0.0;
             let mut locked_eur = 0.0;
             let mut holdings = Vec::new();
             let mut locked_assets_val = 0.0;
-            for b in bal.as_array().into_iter().flatten() {
-                let sym = b["symbol"].as_str().unwrap_or("");
+            let mut unpriced = Vec::new();
+            for b in arr {
+                let sym = b["symbol"].as_str().unwrap_or("").trim();
                 let avail = f(&b["available"]).max(0.0);
                 let in_ord = f(&b["inOrder"]).max(0.0);
                 if avail + in_ord <= 0.0 {
                     continue;
                 }
-                if sym == "EUR" {
+                if sym.eq_ignore_ascii_case("EUR") {
                     cash += avail;
                     locked_eur += in_ord;
                     continue;
                 }
-                let px = prices.get(&format!("{sym}-EUR")).copied().unwrap_or(0.0);
+                let px = prices.get(&format!("{}-EUR", sym.to_uppercase())).copied().unwrap_or(0.0);
+                if px <= 0.0 {
+                    unpriced.push(format!("{sym} ({:.4})", avail + in_ord));
+                    continue;
+                }
                 locked_assets_val += in_ord * px;
                 if avail > 0.0 {
-                    holdings.push(Holding { symbol: format!("{sym}-USD"), qty: avail, price: px, value: avail * px });
+                    holdings.push(Holding { symbol: format!("{}-USD", sym.to_uppercase()), qty: avail, price: px, value: avail * px });
                 }
             }
             let equity = cash + locked_eur + locked_assets_val + holdings.iter().map(|h| h.value).sum::<f64>();
-            Ok(Account { equity, cash, currency: "EUR".into(), holdings, market_open: Some(true), status: "attivo".into() })
+            let mut notes = Vec::new();
+            if locked_eur > 0.0 || locked_assets_val > 0.0 {
+                notes.push(format!("in ordini aperti: {:.2} EUR", locked_eur + locked_assets_val));
+            }
+            if !unpriced.is_empty() {
+                notes.push(format!("senza coppia EUR: {}", unpriced.join(", ")));
+            }
+            if let Ok(stk) = bitvavo("GET", "/stakingBalance", None) {
+                let stk_items: Vec<String> = stk
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| {
+                        let s = x["symbol"].as_str()?;
+                        let amt = f(&x["amount"]);
+                        (amt > 0.0).then(|| format!("{s} {amt:.4}"))
+                    })
+                    .collect();
+                if !stk_items.is_empty() {
+                    notes.push(format!("Fixed Staking (non tradabile): {}", stk_items.join(", ")));
+                }
+            }
+            let status = if notes.is_empty() {
+                if arr.is_empty() {
+                    "attivo (saldo spot 0 EUR su /v2/balance)".into()
+                } else {
+                    "attivo".into()
+                }
+            } else {
+                format!("attivo · {}", notes.join(" · "))
+            };
+            Ok(Account { equity, cash, currency: "EUR".into(), holdings, market_open: Some(true), status })
         }
         "binance" | "binance_testnet" => binance_account(broker),
         "kraken" => kraken_account(),
@@ -1568,8 +1807,25 @@ pub fn place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64, limit_px
             alpaca(broker, "POST", "/v2/orders", Some(&o))
         }
         "bitvavo" => {
-            let o = build_bitvavo_order(&bsym, buy, amount, qty, limit_px);
-            if o.get("amount").and_then(|v| v.as_str()) == Some("0") {
+            let rules = bitvavo_market_rules(&bsym)?;
+            if buy && amount + 1e-9 < rules.min_quote {
+                return Err(format!("{bsym}: importo ({amount:.2} EUR) sotto il minimo Bitvavo ({:.2} EUR)", rules.min_quote));
+            }
+            if !buy && rules.min_base > 0.0 && qty + 1e-12 < rules.min_base {
+                return Err(format!("{bsym}: quantita' ({qty:.8}) sotto il minimo Bitvavo ({:.8})", rules.min_base));
+            }
+            let o = build_bitvavo_order_with_rules(
+                &bsym,
+                buy,
+                amount,
+                qty,
+                limit_px,
+                rules.tick_size,
+                rules.tick_decimals,
+                rules.qty_decimals,
+                rules.notional_decimals,
+            );
+            if o.get("amount").and_then(|v| v.as_str()) == Some("0") || o.get("amountQuote").and_then(|v| v.as_str()) == Some("0") {
                 return Err("quantita' troppo piccola dopo arrotondamento per difetto".into());
             }
             bitvavo("POST", "/order", Some(&o))
@@ -1584,11 +1840,20 @@ pub fn place(broker: &str, sym: &str, buy: bool, amount: f64, qty: f64, limit_px
     }
 }
 
+/// Chiude completamente una posizione su Alpaca (`DELETE /v2/positions/{sym}`) evitando dust frazionario.
+pub fn close_position(broker: &str, sym: &str) -> Result<Value, String> {
+    let bsym = to_broker(broker, sym);
+    match broker {
+        "alpaca_paper" | "alpaca_live" => alpaca(broker, "DELETE", &format!("/v2/positions/{bsym}"), None),
+        _ => Err("close_position non supportato per questo broker".into()),
+    }
+}
+
 /// Annulla tutti gli ordini aperti (kill-switch).
 pub fn cancel_all(broker: &str) -> Result<(), String> {
     match broker {
         "alpaca_paper" | "alpaca_live" => alpaca(broker, "DELETE", "/v2/orders", None).map(|_| ()),
-        "bitvavo" => bitvavo("DELETE", "/orders", None).map(|_| ()),
+        "bitvavo" => bitvavo("DELETE", "/orders?operatorId=1", None).map(|_| ()),
         "binance" | "binance_testnet" => binance_cancel_all(broker),
         "kraken" => kraken_private("/0/private/CancelAll", "").map(|_| ()),
         "trading212_demo" | "trading212_live" | "trading212_demo_us" | "trading212_live_us" => t212_cancel_all(broker),
@@ -1631,10 +1896,12 @@ mod tests {
         assert_eq!(b64_decode("Zm9vYmFy").unwrap(), b"foobar");
         let sig_k = kraken_signature("kQH5HW/8p1uGOVjbgWA7FunAmGO8lsSUXNsu3eow76sz84Q18fWxnyRzBHCd3pd5nE9qa99HAZtuZuj6F1huXg==", "/0/private/AddOrder", "1616492376594", "nonce=1616492376594&ordertype=limit&pair=XBTUSD&price=37500&type=buy&volume=1.25").unwrap();
         assert_eq!(sig_k, "4/dpxb3iT4tp/ZCVEwSnEsLxx0bqyhLpdfOpc6fn7OR8+UClSV5n9E6aSS8MPtnRfp32bAb0nmbRn6H8ndwLUQ==");
-        let inst = vec![("AAPL_US_EQ".into(), "AAPL".into()), ("ENIm_EQ".into(), "ENI".into()), ("SAPd_EQ".into(), "SAP".into())];
+        let inst = vec![("AAPL_US_EQ".into(), "AAPL".into()), ("XOM_US_EQ".into(), "XOM".into()), ("DIA_US_EQ".into(), "DIA".into()), ("ENIm_EQ".into(), "ENI".into()), ("SAPd_EQ".into(), "SAP".into()), ("DIAm_EQ".into(), "DIA".into())];
         assert_eq!(t212_find_ticker(&inst, "AAPL").as_deref(), Some("AAPL_US_EQ"));
         assert_eq!(t212_find_ticker(&inst, "ENI.MI").as_deref(), Some("ENIm_EQ"));
         assert_eq!(t212_find_ticker(&inst, "SAP.DE").as_deref(), Some("SAPd_EQ"));
+        assert_eq!(t212_find_ticker(&inst, "DIA.MI").as_deref(), Some("DIAm_EQ"));
+        assert_eq!(t212_find_ticker(&inst, "XOM.MI"), None);
         assert_eq!(ib_exchange("ENI.MI"), ("ENI".to_string(), "BVME", "EUR"));
         assert_eq!(ib_exchange("NESN.SW"), ("NESN".to_string(), "EBS", "CHF"));
         assert_eq!(ib_exchange("AAPL").1, "SMART");
@@ -1659,6 +1926,19 @@ mod tests {
         let b_lmt = build_bitvavo_order("BTC-EUR", false, 500.0, 0.01, Some(50000.0));
         assert_eq!(b_lmt["orderType"], "limit");
         assert_eq!(b_lmt["price"], "50000");
+        assert_eq!(b_lmt["timeInForce"], "IOC");
+        assert_eq!(b_lmt["operatorId"], 1);
+        assert_eq!(b_lmt["clientOrderId"].as_str().unwrap_or("").len(), 36);
+
+        // FIX C9: su BUY limit qty deve essere amount / lp (non la vecchia qty pre-collar)
+        let a_buy_lmt = build_alpaca_order("LLY", true, 100.0, 0.1, Some(1000.0));
+        assert_eq!(a_buy_lmt["qty"], "0.1");
+        let a_buy_lmt2 = build_alpaca_order("LLY", true, 50.0, 0.05, Some(100.0));
+        assert_eq!(a_buy_lmt2["qty"], "0.5");
+        let b_buy_lmt = build_bitvavo_order_with_rules("ALGO-EUR", true, 10.0, 99.0, Some(0.101234), 0.00001, 5, 6, 2);
+        assert_eq!(b_buy_lmt["price"], "0.10123");
+        assert_eq!(b_buy_lmt["amount"], "98.781041");
+        assert_eq!(bitvavo_message("1", "DELETE", "/orders?operatorId=1", ""), "1DELETE/v2/orders?operatorId=1");
 
         let i_lmt = build_ibkr_order(12345, "ENI.MI", true, 10.0, Some(14.256), "c1");
         assert_eq!(i_lmt["orders"][0]["orderType"], "LMT");

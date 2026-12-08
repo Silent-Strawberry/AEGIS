@@ -90,10 +90,14 @@ async function toggleMode() {
     text: "In REALE il bot prepara gli ordini per i conti reali che hai attivato in Impostazioni conti (richiede la tua approvazione, oppure li invia in automatico se hai abilitato l'Auto-esecuzione sul conto). Senza conti attivi non succede nulla. La pagina Impostazioni simulazioni si nasconde finché non torni in SIMULAZIONE.",
     confirmLabel: 'Passa a REALE', danger: true,
   }))) return;
+  modeSwitch.disabled = true;
   try {
     await changeMode(toReal ? 'reale' : 'simulazione');
     toast(toReal ? 'Modalità REALE attiva.' : 'Modalità SIMULAZIONE attiva: nessun ordine reale.', toReal ? 'warn' : 'success');
   } catch { /* errore gia' mostrato */ }
+  finally {
+    modeSwitch.disabled = false;
+  }
 }
 
 // ---------------- barra in alto ----------------

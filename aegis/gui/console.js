@@ -7,10 +7,22 @@ const nfCache = new Map();
 /** Importo nella valuta del mercato (EUR per l'Europa, USD per gli USA). */
 export function money(v, cur = 'EUR', d = 2) {
   if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
-  const key = `${cur}|${d}`;
+  const c = String(cur || 'EUR').trim().toUpperCase();
+  const key = `${c}|${d}`;
   let f = nfCache.get(key);
-  if (!f) { f = new Intl.NumberFormat('it-IT', { style: 'currency', currency: cur, minimumFractionDigits: d, maximumFractionDigits: d }); nfCache.set(key, f); }
-  return f.format(v);
+  if (f === undefined) {
+    if (/^[A-Z]{3}$/.test(c)) {
+      try {
+        f = new Intl.NumberFormat('it-IT', { style: 'currency', currency: c, minimumFractionDigits: d, maximumFractionDigits: d });
+      } catch {
+        f = null;
+      }
+    } else {
+      f = null;
+    }
+    nfCache.set(key, f);
+  }
+  return f ? f.format(v) : `${num(v, d)} ${c}`;
 }
 
 /** Riquadro che esegue un comando di AEGIS come lavoro e ne mostra l'output man mano. */

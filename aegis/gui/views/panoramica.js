@@ -1,6 +1,6 @@
 // Panoramica (ex Controllo bot, come la dashboard di aegis-trader): stato e comandi del bot, avvisi, notizie
 // in tempo reale, valori live, curva, posizioni e diario del mercato con tutte le azioni del bot.
-import { get, post, withMarket, market, marketName, isReal, nameOf, marketList } from '../api.js';
+import { get, post, withMarket, market, marketName, isReal, nameOf, marketList, syncMode } from '../api.js';
 import { h, card, table, btn, textInput, checkbox, field, openModal, confirmModal, toast } from '../ui.js';
 import { pct, pctSigned, num, date, dateTime, tone, qty } from '../format.js';
 import { icon } from '../icons.js';
@@ -20,7 +20,7 @@ export async function mount(root, { signal } = {}) {
   const real = isReal();
   root.append(desc(`Panoramica · ${marketName()}`, [
     real
-      ? "Sei in modalità REALE: il bot continua a studiare il mercato in simulazione e, per i conti reali che hai attivato in Impostazioni conti, prepara gli ordini da approvare. Nessun ordine parte senza la tua conferma."
+      ? "Sei in modalità REALE: il bot continua a studiare il mercato in simulazione e, per i conti reali attivi in Impostazioni conti, prepara gli ordini da approvare (o li invia automaticamente solo sugli account con Auto-esecuzione attiva)."
       : "Sei in modalità SIMULAZIONE: il bot investe soldi finti seguendo il mercato vero, impara dai suoi errori e non tocca nessun conto reale.",
     'Qui trovi in un colpo d\'occhio lo stato del bot, gli avvisi importanti, le notizie di mercato in tempo reale e il diario con tutto quello che il bot ha fatto.',
   ]));
@@ -264,7 +264,12 @@ export async function mount(root, { signal } = {}) {
   }
 
   async function loadBot() {
-    try { bot = await get('/api/bot', { quiet: true, signal }); paintBot(); paintAlerts(); } catch { /* offline */ }
+    try {
+      bot = await get('/api/bot', { quiet: true, signal });
+      if (bot?.modo) syncMode(bot.modo);
+      paintBot();
+      paintAlerts();
+    } catch { /* offline */ }
   }
   async function loadMkt() {
     try { mkt = await get(withMarket('/api/mercato'), { quiet: true, signal }); paintAlerts(); } catch { /* mostrato nella barra in alto */ }
@@ -292,7 +297,12 @@ export async function mount(root, { signal } = {}) {
       c.body.append(h('div', { class: 'form-actions' }, h('a', { class: 'btn btn-primary', attrs: { href: '#/conti' }, text: 'Vai a Impostazioni conti' })));
       realBox.replaceChildren(c.el);
       paintAlerts();
-    } catch { /* errore silenzioso */ }
+    } catch (e) {
+      if (e?.code === 'aborted' || signal?.aborted) return;
+      const c = card('Conti reali');
+      c.body.append(h('div', { class: 'banner banner-warn' }, h('span', { text: `Impossibile aggiornare i conti reali: ${e?.message ?? e}` })));
+      realBox.replaceChildren(c.el);
+    }
   }
 
   async function loadRep() {
@@ -358,7 +368,7 @@ export async function mount(root, { signal } = {}) {
   async function onCycle() { try { await post('/api/bot/ciclo'); toast('Ciclo avviato: dati e simulazione in aggiornamento.', 'info'); loadBot(); } catch { /* errore mostrato */ } }
   async function onKill() {
     if (!(await confirmModal({ title: 'KILL-SWITCH', text: 'Ferma subito il bot e interrompe i comandi in corso. Le posizioni simulate restano come sono; per i conti reali attivi annulla anche gli ordini aperti.', confirmLabel: 'Ferma tutto', danger: true }))) return;
-    try { await post('/api/bot/kill'); toast('Bot fermato.', 'warn'); loadBot(); } catch { /* errore mostrato */ }
+    try { await post('/api/bot/kill'); syncMode('simulazione'); toast('Bot fermato.', 'warn'); loadBot(); loadReal(); } catch { /* errore mostrato */ }
   }
 
   function paintKaira() {
@@ -502,11 +512,19 @@ export async function mount(root, { signal } = {}) {
   if (signal?.aborted) return;
   loadLive(); loadNews(); loadReal(); loadKaira(false, false); loadEarnings();
   let lastCycle = bot?.ultimoCiclo;
+  let polling = false;
   const t1 = setInterval(async () => {
-    if (signal?.aborted) return;
-    await loadBot();
-    if (signal?.aborted) return;
-    if (bot?.ultimoCiclo !== lastCycle) { lastCycle = bot?.ultimoCiclo; await loadRep(); if (!signal?.aborted) loadLive(); }
+    if (signal?.aborted || polling) return;
+    polling = true;
+    try {
+      await loadBot();
+      if (signal?.aborted) return;
+      if (bot?.ultimoCiclo !== lastCycle) {
+        lastCycle = bot?.ultimoCiclo;
+        await loadRep();
+        if (!signal?.aborted) { loadLive(); loadReal(); }
+      }
+    } finally { polling = false; }
   }, 5000);
   const t2 = setInterval(() => { if (!signal?.aborted) loadLive(); }, 60000);
   const t3 = setInterval(() => { if (!signal?.aborted && !document.hidden) loadNews(); }, 300000);
