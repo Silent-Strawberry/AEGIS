@@ -95,6 +95,13 @@ export const stopJob = id => post(`/api/lavoro/stop?id=${id}`);
 let mode = 'simulazione';
 export const currentMode = () => mode;
 export const isReal = () => mode === 'reale';
+export function syncMode(next) {
+  const norm = next === 'reale' ? 'reale' : 'simulazione';
+  if (norm !== mode) {
+    mode = norm;
+    emit('mode', mode);
+  }
+}
 export async function loadMode() {
   try { const r = await get('/api/modo', { quiet: true }); mode = r?.modo === 'reale' ? 'reale' : 'simulazione'; } catch { /* resta in simulazione */ }
   return mode;

@@ -270,6 +270,12 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
             json!({ "titolo": pn.syms[*s], "peso": v / eq_safe, "ultimo": pn.last[*s][t_last] / fa, "motivo": r.pending.iter().find(|o| o.s == *s).map(|o| o.reason.name()).unwrap_or("mantenimento") })
         })
         .collect();
+    let mut full_universe = st.universe.active_symbols();
+    for sh in &st.universe.safe_haven {
+        if !sh.is_empty() && !full_universe.contains(sh) {
+            full_universe.push(sh.clone());
+        }
+    }
     json!({
         "inizio": state.inizio, "fine": day_to_date(pn.days[t_last]), "capitale": state.capitale, "valore": eq,
         "rendimento": eq / state.capitale - 1.0, "cagr": m.cagr, "maxDrawdown": m.max_dd, "sharpe": m.sharpe,
@@ -279,7 +285,7 @@ pub fn report(pn: &Panel, st: &Settings, state: &LearnState) -> Value {
         "periodi": periods, "periodiSottoIndice": lost, "peggiori": worst, "migliori": best,
         "peggiorCalo": { "valore": dd, "da": day_to_date(pn.days[t0 + dd_a]), "a": day_to_date(pn.days[t0 + dd_b]) },
         "posizioni": pos, "operazioni": recent, "curva": curve, "benchmark": st.universe.benchmark, "obiettivi": goals,
-        "universo": st.universe.symbols,
+        "universo": full_universe,
         "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() },
     })
 }

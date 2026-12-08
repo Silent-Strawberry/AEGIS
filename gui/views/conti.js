@@ -79,34 +79,51 @@ export async function mount(root, { signal } = {}) {
   const files = marketList();
   let active = files.some(m => m.file === market()) ? market() : files[0]?.file;
   const body = h('div');
+  let tabCtrl = null;
+  signal?.addEventListener('abort', () => tabCtrl?.abort(), { once: true });
   root.append(tabs(files.map(m => ({ id: m.file, label: `${m.nome.toUpperCase()}` })), active, id => { active = id; show(); }), body);
   const show = () => {
+    tabCtrl?.abort();
+    tabCtrl = new AbortController();
+    const tabSignal = tabCtrl.signal;
     const m = files.find(x => x.file === active);
     if (!m) {
       body.replaceChildren(h('div', { class: 'empty', text: 'Nessun mercato configurato.' }));
       return;
     }
-    body.replaceChildren(h('div', { class: 'hint', text: MARKET_TEXT[keyOf(active)] ?? '' }), marketAccounts(m));
+    body.replaceChildren(h('div', { class: 'hint', text: MARKET_TEXT[keyOf(active)] ?? '' }), marketAccounts(m, tabSignal));
   };
 
-  function marketAccounts(m) {
+  function marketAccounts(m, tabSignal) {
     const box = h('div');
     const file = m.file;
     const storageKey = `aegis.acct.${file}`;
     let activeAcct = sessionStorage.getItem(storageKey) || '';
     const load = () => {
       const qs = `m=${encodeURIComponent(file)}${activeAcct ? `&a=${encodeURIComponent(activeAcct)}` : ''}`;
-      return loadInto(box, () => get(`/api/reale?${qs}`, { signal, timeoutMs: 60000 }), d => render(d), { signal });
+      return loadInto(box, () => get(`/api/reale?${qs}`, { signal: tabSignal, timeoutMs: 60000 }), d => render(d), { signal: tabSignal });
     };
 
     function render(d) {
       if (!d.brokers.length) {
         return h('section', { class: 'card big-empty' }, h('h2', { text: `Nessun conto reale collegabile per ${m.nome}` }),
-          h('p', { text: 'Il conto reale è disponibile per USA (Alpaca), Europa (Interactive Brokers) e Crypto (Bitvavo).' }));
+          h('p', { text: 'Il conto reale è disponibile per USA (Alpaca, Trading 212, Tradier, IBKR), Europa (IBKR, Trading 212) e Crypto (Bitvavo, Binance, Kraken).' }));
       }
-      activeAcct = d.accountId || 'default';
-      sessionStorage.setItem(storageKey, activeAcct);
+      const acctId = d.accountId || 'default';
+      activeAcct = acctId;
+      sessionStorage.setItem(storageKey, acctId);
       const acctNome = d.accountNome || 'Principale';
+      let busy = false;
+      const runBusy = async (el, fn) => {
+        if (busy) return;
+        busy = true;
+        if (el) el.disabled = true;
+        try { await fn(); }
+        finally {
+          busy = false;
+          if (el) el.disabled = false;
+        }
+      };
       const out = [];
       const b = d.brokers.find(x => x.id === d.broker) ?? d.brokers[0];
       const cur = b.valuta;
@@ -145,7 +162,7 @@ export async function mount(root, { signal } = {}) {
             });
             if (!r) return;
             try {
-              await post('/api/reale/account/rinomina', { m: file, account: activeAcct, nome: r.values.nome.trim() });
+              await post('/api/reale/account/rinomina', { m: file, account: acctId, nome: r.values.nome.trim() });
               toast('Account rinominato.', 'success');
               load();
             } catch { /* errore mostrato */ }
@@ -162,7 +179,7 @@ export async function mount(root, { signal } = {}) {
               danger: true,
             }))) return;
             try {
-              await post('/api/reale/account/elimina', { m: file, account: activeAcct });
+              await post('/api/reale/account/elimina', { m: file, account: acctId });
               activeAcct = '';
               sessionStorage.removeItem(storageKey);
               toast(`Account "${acctNome}" eliminato.`, 'info');
@@ -173,7 +190,7 @@ export async function mount(root, { signal } = {}) {
       });
       acctCard.body.append(h('div', { class: 'chip-row' },
         ...accounts.map(a => {
-          const isSel = a.id === activeAcct;
+          const isSel = a.id === acctId;
           const badge = a.attivo ? (a.autoEsegui ? ' · ATTIVO/AUTO' : ' · ATTIVO') : (a.haChiavi && a.broker !== 'ibkr' && a.broker !== 'ibkr_us' ? ' ✓' : '');
           const propTag = a.proposte ? ` (${a.proposte})` : '';
           return h('button', {
@@ -209,7 +226,7 @@ export async function mount(root, { signal } = {}) {
         actions: [
           btn('Esegui controllo pre-trading', async () => {
             try {
-              const r = await get(`/api/reale/salute?m=${encodeURIComponent(file)}&a=${encodeURIComponent(activeAcct)}`, { signal });
+              const r = await get(`/api/reale/salute?m=${encodeURIComponent(file)}&a=${encodeURIComponent(acctId)}`, { signal: tabSignal });
               const cls = s => (s === 'ok' ? 'gain' : s === 'warn' ? 'warn' : 'loss');
               pfBox.replaceChildren(table([
                 { label: 'Controllo', value: x => x.nome },
@@ -232,6 +249,7 @@ export async function mount(root, { signal } = {}) {
       out.push(pf.el);
 
       // ---- collegamento ----
+      const isIbkr = b.id === 'ibkr' || b.id === 'ibkr_us';
       const isConnected = Boolean(d.conto?.ok);
       const hasConnError = Boolean(d.conto && !d.conto.ok);
       const connPill = isConnected
@@ -244,20 +262,19 @@ export async function mount(root, { signal } = {}) {
           text: `Conto collegato a ${b.nome} · Valore ${money(d.conto.valore, d.conto.valuta)} · Liquidità ${money(d.conto.liquidita, d.conto.valuta)}${d.conto.stato ? ` · Stato: ${d.conto.stato}` : ''}`,
         }))
         : hasConnError
-          ? h('div', { class: `banner ${b.id === 'ibkr' ? 'banner-warn' : 'banner-danger'}` }, h('span', {
+          ? h('div', { class: `banner ${isIbkr ? 'banner-warn' : 'banner-danger'}` }, h('span', {
             text: `Conto NON collegato (${b.nome}): ${d.conto.errore}`,
           }))
           : h('div', { class: 'banner banner-info' }, h('span', {
-            text: `Conto NON collegato: ${b.id === 'ibkr' ? 'avvia il Client Portal Gateway ed esegui l\'accesso su https://localhost:5000.' : 'inserisci API key e API secret qui sotto e premi «Salva e prova».'}`,
+            text: `Conto NON collegato: ${isIbkr ? 'avvia il Client Portal Gateway ed esegui l\'accesso su https://localhost:5000.' : 'inserisci API key e API secret qui sotto e premi «Salva e prova».'}`,
           }));
-      const isIbkr = b.id === 'ibkr' || b.id === 'ibkr_us';
       const isTradier = b.id === 'tradier_sandbox' || b.id === 'tradier_live';
       const cred1Label = isTradier ? 'Account ID' : 'API key';
       const cred2Label = isTradier ? 'Access Token' : 'API secret';
       const conn = card(`Collegamento · ${m.nome} — ${acctNome}`, { cls: 'broker-card', actions: [connPill] });
       const switchBroker = async nextId => {
         if (nextId === b.id) return;
-        try { await post('/api/reale/impostazioni', { m: file, account: activeAcct, broker: nextId, budget: d.budget ?? 0 }); load(); } catch { /* errore mostrato */ }
+        try { await post('/api/reale/impostazioni', { m: file, account: acctId, broker: nextId }); load(); } catch { /* errore mostrato */ }
       };
       const siteChips = h('div', { class: 'chip-row' },
         h('span', { class: 'hint', text: 'Siti disponibili:' }),
@@ -286,19 +303,19 @@ export async function mount(root, { signal } = {}) {
           h('a', { attrs: { href: LINKS[b.id], target: '_blank', rel: 'noopener' }, text: 'Apri il sito del broker' })),
         isIbkr ? null : h('div', { class: 'form-grid' }, field(cred1Label, keyIn), field(cred2Label, secIn)),
         isIbkr ? h('div', { class: 'form-actions' }, btn('Prova il collegamento', () => load(), 'btn-primary')) : h('div', { class: 'form-actions' },
-          btn(b.haChiavi ? 'Sostituisci e prova' : 'Salva e prova', async () => {
+          btn(b.haChiavi ? 'Sostituisci e prova' : 'Salva e prova', ev => runBusy(ev.currentTarget, async () => {
             try {
-              const r = await post('/api/reale/chiavi', { account: activeAcct, broker: b.id, chiave: keyIn.value, segreto: secIn.value }, { timeoutMs: 60000 });
+              const r = await post('/api/reale/chiavi', { m: file, account: acctId, broker: b.id, chiave: keyIn.value, segreto: secIn.value }, { timeoutMs: 60000 });
               keyIn.value = ''; secIn.value = '';
               toast(r.ok ? `Collegato: valore del conto ${money(r.valore, r.valuta)}.` : `Credenziali salvate ma il broker risponde: ${r.errore}`, r.ok ? 'success' : 'error');
               load();
             } catch { /* errore mostrato */ }
-          }, 'btn-primary'),
+          }), 'btn-primary'),
           b.haChiavi ? btn('Verifica collegamento', () => load(), 'btn-ghost') : null,
-          b.haChiavi ? btn('Elimina le chiavi', async () => {
-            if (!(await confirmModal({ title: 'Eliminare le chiavi?', text: 'AEGIS non potrà più leggere il conto né inviare ordini finché non le reinserisci.', confirmLabel: 'Elimina', danger: true }))) return;
-            try { await post('/api/reale/chiavi/elimina', { account: activeAcct, broker: b.id }); load(); } catch { /* errore mostrato */ }
-          }, 'btn-ghost') : null)].filter(Boolean));
+          b.haChiavi ? btn('Elimina le chiavi', ev => runBusy(ev.currentTarget, async () => {
+            if (!(await confirmModal({ title: `Eliminare le chiavi di "${acctNome}"?`, text: `AEGIS non potrà più leggere l'account "${acctNome}" né inviare ordini su ${b.nome} finché non reinserisci le chiavi.`, confirmLabel: 'Elimina', danger: true }))) return;
+            try { await post('/api/reale/chiavi/elimina', { m: file, account: acctId, broker: b.id }); load(); } catch { /* errore mostrato */ }
+          }), 'btn-ghost') : null)].filter(Boolean));
 
       function ibkrSteps() {
         return h('div', null,
@@ -332,11 +349,11 @@ export async function mount(root, { signal } = {}) {
           field('Guardia Fat-Finger (deviazione max %)', fatFinger, 'Blocca una proposta se il prezzo broker diverge oltre ±X% dal riferimento (default 8%, 0 = spento).'),
           field('Stale Data Guard (età max dati, giorni)', staleDays, 'Blocca nuove proposte se l\'ultimo dato storico è più vecchio di N giorni (default 5g, 0 = spento).'),
           field('Circuit Breaker perdita giornaliera (%)', dailyLoss, 'Blocca nuovi acquisti se il conto perde oltre -X% nella giornata (default 5%, 0 = spento).')),
-        h('div', { class: 'form-actions' }, btn('Salva i limiti', async () => {
+        h('div', { class: 'form-actions' }, btn('Salva i limiti', ev => runBusy(ev.currentTarget, async () => {
           const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay), limitCollarBps: n(collar), duplicateWindowSec: n(dupWin), maxPriceDevPct: n(fatFinger) / 100, maxDataAgeDays: n(staleDays), maxDailyLossPct: n(dailyLoss) / 100 };
           if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec, v.maxPriceDevPct, v.maxDataAgeDays, v.maxDailyLossPct].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
-          try { await post('/api/impostazioni', { m: file, account: activeAcct, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
-        }, 'btn-primary')));
+          try { await post('/api/impostazioni', { m: file, account: acctId, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
+        }), 'btn-primary')));
       out.push(lim.el);
 
       // ---- stato del conto ----
@@ -390,7 +407,7 @@ export async function mount(root, { signal } = {}) {
         h('div', { class: 'hint', text: `Modalità invio ordini: ${d.autoEsegui ? 'AUTOMATICA (senza approvazione manuale a ogni ciclo del bot)' : 'MANUALE (richiede la tua approvazione)'}.` }),
         h('div', { class: 'form-actions' },
           d.attivo
-            ? btn('Disattiva il conto', async () => { try { await post('/api/reale/modalita', { m: file, account: activeAcct, attivo: false }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')
+            ? btn('Disattiva il conto', async () => { try { await post('/api/reale/modalita', { m: file, account: acctId, attivo: false }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')
             : btn(d.soldiVeri ? 'Attiva il conto (SOLDI VERI)' : 'Attiva il conto di prova', async () => {
               let conferma = false;
               if (d.soldiVeri) {
@@ -402,11 +419,11 @@ export async function mount(root, { signal } = {}) {
                 if (!r) return;
                 conferma = true;
               }
-              try { await post('/api/reale/modalita', { m: file, account: activeAcct, attivo: true, conferma }); toast('Conto attivato.', 'warn'); load(); } catch { /* errore mostrato */ }
+              try { await post('/api/reale/modalita', { m: file, account: acctId, attivo: true, conferma }); toast('Conto attivato.', 'warn'); load(); } catch { /* errore mostrato */ }
             }, d.soldiVeri ? 'btn-danger' : 'btn-primary'),
           d.attivo && d.autoEsegui
             ? btn('Disattiva auto-esecuzione', async () => {
-              try { await post('/api/reale/auto', { m: file, account: activeAcct, autoEsegui: false }); toast('Auto-esecuzione disattivata: torna approvazione manuale.', 'info'); load(); } catch { /* errore mostrato */ }
+              try { await post('/api/reale/auto', { m: file, account: acctId, autoEsegui: false }); toast('Auto-esecuzione disattivata: torna approvazione manuale.', 'info'); load(); } catch { /* errore mostrato */ }
             }, 'btn-ghost')
             : (d.attivo ? btn('Attiva auto-esecuzione (senza approvazione)', async () => {
               if (d.soldiVeri) {
@@ -422,26 +439,26 @@ export async function mount(root, { signal } = {}) {
                   actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Attiva AUTO-ESECUZIONE', kind: 'danger' }],
                 });
                 if (!r) return;
-                try { await post('/api/reale/auto', { m: file, account: activeAcct, autoEsegui: true, conferma: 'AUTO' }); toast('Auto-esecuzione attivata.', 'warn'); load(); } catch { /* errore mostrato */ }
+                try { await post('/api/reale/auto', { m: file, account: acctId, autoEsegui: true, conferma: 'AUTO' }); toast('Auto-esecuzione attivata.', 'warn'); load(); } catch { /* errore mostrato */ }
               } else {
                 if (!(await confirmModal({
                   title: `Attivare auto-esecuzione su ${b.nome} (${acctNome})?`,
                   text: 'A ogni ciclo del bot (in modalità REALE), gli ordini sul conto di prova partiranno automaticamente senza approvazione manuale. Tutti i guard di sicurezza restano attivi.',
                   confirmLabel: 'Attiva AUTO',
                 }))) return;
-                try { await post('/api/reale/auto', { m: file, account: activeAcct, autoEsegui: true, conferma: true }); toast('Auto-esecuzione attivata sul conto di prova.', 'success'); load(); } catch { /* errore mostrato */ }
+                try { await post('/api/reale/auto', { m: file, account: acctId, autoEsegui: true, conferma: true }); toast('Auto-esecuzione attivata sul conto di prova.', 'success'); load(); } catch { /* errore mostrato */ }
               }
             }, d.soldiVeri ? 'btn-danger' : 'btn-primary') : null),
-          btn('Kill-Switch del conto', async () => {
+          btn('Kill-Switch del conto', ev => runBusy(ev.currentTarget, async () => {
             if (!(await confirmModal({ title: `Kill-Switch account "${acctNome}"`, text: 'Disattiva questo account, spegne l\'auto-esecuzione, annulla tutti gli ordini aperti presso il broker e cancella le proposte. Le posizioni restano come sono.', confirmLabel: 'Ferma tutto', danger: true }))) return;
-            try { const r = await post('/api/reale/kill', { m: file, account: activeAcct }); toast(r.messaggio, 'warn'); load(); } catch { /* errore mostrato */ }
-          }, 'btn-danger')));
+            try { const r = await post('/api/reale/kill', { m: file, account: acctId }); toast(r.messaggio, 'warn'); load(); } catch { /* errore mostrato */ }
+          }), 'btn-danger')));
       out.push(mode.el);
 
       // ---- ordini da approvare ----
-      const prop = card(`Ordini da approvare (${d.proposte.length})`, { actions: [btn('Calcola gli ordini', async () => {
-        try { const r = await post('/api/reale/proponi', { m: file, account: activeAcct }, { timeoutMs: 90000 }); toast(r.proposte ? `${r.proposte} ordini proposti.` : 'Il conto è già allineato al bot.', 'info'); load(); } catch { /* errore mostrato */ }
-      }, 'btn-ghost')] });
+      const prop = card(`Ordini da approvare (${d.proposte.length})`, { actions: [btn('Calcola gli ordini', ev => runBusy(ev.currentTarget, async () => {
+        try { const r = await post('/api/reale/proponi', { m: file, account: acctId }, { timeoutMs: 90000 }); toast(r.proposte ? `${r.proposte} ordini proposti.` : 'Il conto è già allineato al bot.', 'info'); load(); } catch { /* errore mostrato */ }
+      }), 'btn-ghost')] });
       if (d.autoEsegui) {
         prop.body.append(h('div', { class: 'hint warn', text: 'Auto-esecuzione attiva: gli ordini validi partono automaticamente a ogni ciclo del bot; qui compaiono solo proposte bloccate (VETO-AI / Fat-Finger / Circuit-Breaker / Shock) o calcolate manualmente.' }));
       }
@@ -449,10 +466,10 @@ export async function mount(root, { signal } = {}) {
       prop.body.append(radarBanner);
       if (d.proposte.length) {
         Promise.all([
-          get(`/api/news-radar?m=${encodeURIComponent(file)}`, { quiet: true, signal, timeoutMs: 25000 }).catch(() => null),
-          get(`/api/earnings?m=${encodeURIComponent(file)}`, { quiet: true, signal, timeoutMs: 15000 }).catch(() => null),
+          get(`/api/news-radar?m=${encodeURIComponent(file)}`, { quiet: true, signal: tabSignal, timeoutMs: 25000 }).catch(() => null),
+          get(`/api/earnings?m=${encodeURIComponent(file)}`, { quiet: true, signal: tabSignal, timeoutMs: 15000 }).catch(() => null),
         ]).then(([rd, er]) => {
-          if (signal?.aborted) return;
+          if (tabSignal?.aborted) return;
           const propSyms = new Set(d.proposte.map(p => p.titolo));
           const hits = (rd?.spike ?? []).filter(sp => propSyms.has(sp.titolo) || sp.titolo === '^VIX' || sp.severita === 'CRITICA');
           const vetoes = (rd?.kairaVeti ?? []).filter(v => propSyms.has(v.symbol));
@@ -496,33 +513,41 @@ export async function mount(root, { signal } = {}) {
           : o.lato === 'VETO-AI'
             ? h('div', { class: 'inline-row' },
                 h('span', { text: o.motivo }),
-                btn('Sblocca veto', () => promptVetoOverride({ marketFile: file, symbol: o.titolo, thesis: o.motivo, onDone: load }), 'btn-ghost'))
+                btn('Sblocca veto', () => { promptVetoOverride({ marketFile: file, symbol: o.titolo, thesis: o.motivo, onDone: load }).catch(() => {}); }, 'btn-ghost'))
             : o.motivo) },
       ], d.proposte, { emptyText: 'Nessun ordine in attesa.' }));
       const selected = () => [...checks].filter(([, c]) => c.checked && !c.disabled).map(([id]) => id);
+      const nonSendIds = d.proposte.filter(o => isExpired(o) || !(o.lato === 'COMPRA' || o.lato === 'VENDI')).map(o => o.id);
       if (d.proposte.length) {
-        const send = btn('Approva e invia i selezionati', async () => {
+        const send = btn('Approva e invia i selezionati', ev => runBusy(ev.currentTarget, async () => {
           const ids = selected();
           if (!ids.length) { toast('Nessun ordine selezionato.', 'warn'); return; }
           const tot = d.proposte.filter(o => ids.includes(o.id)).reduce((a, o) => a + o.importo, 0);
           const modeLabel = d.limitCollarBps > 0 ? `ordini Limit (collar ±${num(d.limitCollarBps / 100, 2)}%)` : 'ordini a mercato';
-          if (!(await confirmModal({ title: d.soldiVeri ? 'Inviare ordini con SOLDI VERI?' : 'Inviare gli ordini al conto di prova?', text: `${ids.length} ${modeLabel} su ${b.nome}, per circa ${money(tot, cur)} in totale. Il prezzo finale può differire da quello mostrato.`, confirmLabel: 'Invia', danger: d.soldiVeri }))) return;
+          if (!(await confirmModal({ title: d.soldiVeri ? `Inviare ordini con SOLDI VERI [${acctNome}]?` : `Inviare gli ordini al conto di prova [${acctNome}]?`, text: `${ids.length} ${modeLabel} sull'account "${acctNome}" (${b.nome}), per circa ${money(tot, cur)} in totale. Il prezzo finale può differire da quello mostrato.`, confirmLabel: 'Invia', danger: d.soldiVeri }))) return;
           try {
-            const r = await post('/api/reale/approva', { m: file, account: activeAcct, ids }, { timeoutMs: 120000 });
+            const r = await post('/api/reale/approva', { m: file, account: acctId, ids }, { timeoutMs: 120000 });
             toast(`${r.inviati} ordini inviati${r.errori.length ? `, ${r.errori.length} non inviati: ${r.errori.join('; ')}` : ''}.`, r.errori.length ? 'error' : 'success');
             load();
           } catch { /* errore mostrato */ }
-        }, d.soldiVeri ? 'btn-danger' : 'btn-primary');
+        }), d.soldiVeri ? 'btn-danger' : 'btn-primary');
         send.disabled = !real;
         prop.body.append(h('div', { class: 'form-actions' }, send,
-          btn('Rifiuta i selezionati', async () => { try { await post('/api/reale/rifiuta', { m: file, account: activeAcct, ids: selected() }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')),
+          btn('Rifiuta i selezionati', ev => runBusy(ev.currentTarget, async () => {
+            const ids = selected();
+            if (!ids.length) { toast('Nessun ordine selezionato.', 'warn'); return; }
+            try { await post('/api/reale/rifiuta', { m: file, account: acctId, ids }); load(); } catch { /* errore mostrato */ }
+          }), 'btn-ghost'),
+          nonSendIds.length ? btn(`Pulisci scadute/bloccate (${nonSendIds.length})`, ev => runBusy(ev.currentTarget, async () => {
+            try { await post('/api/reale/rifiuta', { m: file, account: acctId, ids: nonSendIds }); load(); } catch { /* errore mostrato */ }
+          }), 'btn-ghost') : null),
         ...(real ? [] : [h('div', { class: 'hint warn', text: 'Per inviare gli ordini passa a REALE con l\'interruttore in alto.' })]));
       }
       out.push(prop.el);
 
       const hist = card('Storico degli ordini inviati', {
         actions: d.storico?.length ? [btn('Esporta CSV', () => {
-          downloadCsv(`ordini-reali-${m.nome.toLowerCase()}-${activeAcct}.csv`,
+          downloadCsv(`ordini-reali-${m.nome.toLowerCase()}-${acctId}.csv`,
             ['Quando', 'Conto', 'Azione', 'Titolo', 'Importo', 'Quantita', 'Esito', 'Dettaglio'],
             d.storico.map(r => [new Date(r.t * 1000).toISOString(), r.broker, r.lato, r.titolo, r.importo, r.quantita, r.esito, r.dettaglio]));
         }, 'btn-ghost')] : undefined,

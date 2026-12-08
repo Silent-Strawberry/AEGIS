@@ -575,9 +575,25 @@ fn protections(st: &Settings) -> Vec<String> {
 
 pub fn settings_json(cfg: &Path) -> Result<Value, String> {
     let st = Settings::load(cfg)?;
-    let first_acct = crate::live::resolve_account_id(cfg, None, false)
-        .unwrap_or_else(|_| crate::live::DEFAULT_ACCOUNT_ID.to_string());
+    let accounts = crate::live::list_accounts(cfg);
+    let first_acct = accounts
+        .first()
+        .map(|a| a.id.clone())
+        .unwrap_or_else(|| crate::live::DEFAULT_ACCOUNT_ID.to_string());
     let live = crate::live::load_for(cfg, &first_acct);
+    let limiti_tutti: Vec<Value> = accounts
+        .iter()
+        .map(|a| {
+            let s = crate::live::load_for(cfg, &a.id);
+            json!({
+                "id": a.id, "nome": a.nome, "broker": s.broker, "attivo": s.attivo, "autoEsegui": s.auto_esegui,
+                "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
+                "limitCollarBps": s.limit_collar_bps, "duplicateWindowSec": s.duplicate_window_sec,
+                "maxPriceDevPct": s.max_price_dev_pct, "maxDataAgeDays": s.max_data_age_days,
+                "maxDailyLossPct": s.max_daily_loss_pct
+            })
+        })
+        .collect();
     let rep = crate::bot::read_report(cfg);
     Ok(json!({
         "file": cfg.to_string_lossy(), "capitale": st.capital, "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() },
@@ -585,6 +601,7 @@ pub fn settings_json(cfg: &Path) -> Result<Value, String> {
         "tasse": { "attive": st.tax.enabled, "aliquota": st.tax.rate, "aliquotaDividendi": st.tax.dividend_rate, "anniZainetto": st.tax.loss_carry_years },
         "protezioni": protections(&st),
         "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno, "limitCollarBps": live.limit_collar_bps, "duplicateWindowSec": live.duplicate_window_sec, "maxPriceDevPct": live.max_price_dev_pct, "maxDataAgeDays": live.max_data_age_days, "maxDailyLossPct": live.max_daily_loss_pct },
+        "limitiTutti": limiti_tutti,
         "fisco": rep.map(|r| json!({ "tasse": r["tasse"], "commissioni": r["commissioni"], "zainetto": r["zainetto"], "inizio": r["inizio"], "fine": r["fine"], "valuta": r["valuta"] })),
     }))
 }
@@ -638,6 +655,10 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             let max_data_age_days = if v.get("maxDataAgeDays").is_some() { Some(num_in(v, "maxDataAgeDays", 0.0, 365.0, "Eta' massima dati (giorni)")? as i64) } else { None };
             let max_daily_loss_pct = if v.get("maxDailyLossPct").is_some() { Some(num_in(v, "maxDailyLossPct", 0.0, 0.5, "Circuit Breaker perdita giornaliera (%)")?) } else { None };
             crate::live::with_state_mut_for(cfg, &acct, |s| {
+                let real_money = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
+                if s.auto_esegui && real_money && !(budget > 0.0 && max_ordine > 0.0 && max_ordini_giorno > 0) {
+                    return Err("con auto-esecuzione attiva su soldi veri devi mantenere Budget > 0, Max ordine > 0 e Max ordini/giorno > 0 (oppure disattiva prima l'auto-esecuzione)".into());
+                }
                 s.budget = budget;
                 s.max_ordine = max_ordine;
                 s.max_ordini_giorno = max_ordini_giorno;

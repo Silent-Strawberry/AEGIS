@@ -211,11 +211,19 @@ pub fn preflight_for(cfg: &Path, account_id: Option<&str>) -> Value {
         None => add("Simulazione che impara", "warn", "Nessuna simulazione trovata per questo mercato: avviala prima di generare proposte.".into()),
     }
 
-    let has_k = !s.broker.is_empty() && broker::has_keys_for(&s.broker, &acct_id);
+    let has_k = !s.broker.is_empty()
+        && broker::has_keys_for(&s.broker, &acct_id)
+        && (!matches!(s.broker.as_str(), "ibkr" | "ibkr_us") || broker::gateway_reachable());
     add(
         "Credenziali / Gateway broker",
         if has_k { "ok" } else { "warn" },
-        if has_k { format!("Configurato per {}", s.broker) } else { format!("Chiavi/accesso non configurati per {}", s.broker) },
+        if has_k {
+            format!("Configurato per {}", s.broker)
+        } else if matches!(s.broker.as_str(), "ibkr" | "ibkr_us") {
+            format!("Gateway non avviato su https://localhost:5000 ({})", s.broker)
+        } else {
+            format!("Chiavi/accesso non configurati per {}", s.broker)
+        },
     );
 
     let limits_ok = s.budget > 0.0 && s.max_ordine > 0.0 && s.max_ordini_giorno > 0;
@@ -270,8 +278,11 @@ pub fn preflight_for(cfg: &Path, account_id: Option<&str>) -> Value {
 
     let errors = checks.iter().filter(|c| c["stato"] == "error").count();
     let warns = checks.iter().filter(|c| c["stato"] == "warn").count();
+    let acct_nome = account_name(cfg, &acct_id);
     json!({
         "ok": errors == 0,
+        "accountId": acct_id,
+        "accountNome": acct_nome,
         "errori": errors,
         "avvisi": warns,
         "controlli": checks
@@ -392,13 +403,13 @@ pub fn reconcile(
     ReconcileReport { capitale_gestito: capital, drift_totale_l1: drift_l1, disallineamenti: dis, voci }
 }
 
-/// Verifica anti-duplicato: vero se lo stesso broker + lato + titolo e' gia' stato inviato nella finestra.
+/// Verifica anti-duplicato: vero se lo stesso broker + lato + titolo e' gia' stato inviato (o ha esito incerto) nella finestra.
 pub fn is_duplicate_recent(storico: &[Record], done: &[Record], broker: &str, lato: &str, titolo: &str, now_ts: i64, window_sec: i64) -> bool {
     if window_sec <= 0 {
         return false;
     }
     storico.iter().chain(done.iter()).any(|r| {
-        r.esito == "INVIATO"
+        (r.esito == "INVIATO" || r.esito == "INCERTO")
             && r.broker == broker
             && r.lato == lato
             && r.titolo == titolo
@@ -498,7 +509,13 @@ pub fn resolve_account_id(cfg: &Path, requested: Option<&str>, strict: bool) -> 
     let list = list_accounts(cfg);
     let req_raw = requested.map(str::trim).filter(|s| !s.is_empty());
     match req_raw {
-        None => Ok(list[0].id.clone()),
+        None => {
+            if strict && list.len() > 1 {
+                Err("specifica l'account su cui operare".into())
+            } else {
+                Ok(list[0].id.clone())
+            }
+        }
         Some(r) => {
             let norm = normalize_account_id(Some(r));
             if list.iter().any(|a| a.id == norm) {
@@ -510,6 +527,15 @@ pub fn resolve_account_id(cfg: &Path, requested: Option<&str>, strict: bool) -> 
             }
         }
     }
+}
+
+pub fn account_name(cfg: &Path, account_id: &str) -> String {
+    let norm = normalize_account_id(Some(account_id));
+    list_accounts(cfg)
+        .into_iter()
+        .find(|a| a.id == norm)
+        .map(|a| a.nome)
+        .unwrap_or(norm)
 }
 
 fn make_account_slug(nome: &str, existing: &[AccountMeta]) -> String {
@@ -627,9 +653,68 @@ pub fn load(cfg: &Path) -> LiveState {
 }
 
 static LIVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Flag atomico di emergenza: impostato immediatamente da `kill()` senza attendere I/O di rete in corso.
-static KILL_SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Generazione globale di Kill-Switch (incrementata dal Kill-Switch generale `/api/bot/kill`, mai resettata).
+static GLOBAL_KILL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Generazioni Kill-Switch per singolo account `(state_path_for(cfg, account_id))` per evitare interferenze cross-account.
+static ACCOUNT_KILL_GEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>> = std::sync::OnceLock::new();
+/// Protezione anti-concorrenza per `approve_for` sullo stesso account.
+static IN_FLIGHT_APPROVALS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = std::sync::OnceLock::new();
 const PROPOSAL_TTL_SEC: i64 = 3600;
+
+fn kill_gen_snapshot(key: &Path) -> (u64, u64) {
+    let g = GLOBAL_KILL_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    let map = ACCOUNT_KILL_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let a = map.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied().unwrap_or(0);
+    (g, a)
+}
+
+fn bump_account_kill(key: &Path) {
+    let map = ACCOUNT_KILL_GEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let v = g.entry(key.to_path_buf()).or_insert(0);
+    *v = v.wrapping_add(1);
+}
+
+pub fn bump_global_kill() {
+    GLOBAL_KILL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+struct InFlightGuard(PathBuf);
+impl InFlightGuard {
+    fn acquire(key: &Path) -> Result<Self, String> {
+        let set = IN_FLIGHT_APPROVALS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.insert(key.to_path_buf()) {
+            return Err("invio ordini gia' in corso per questo account: attendi il completamento".into());
+        }
+        Ok(Self(key.to_path_buf()))
+    }
+}
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(set) = IN_FLIGHT_APPROVALS.get() {
+            set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+}
+
+fn effective_universe(cfg: &Path, rep: &Value) -> Vec<String> {
+    let mut u: Vec<String> = rep["universo"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if let Ok(st) = crate::config::Settings::load(cfg) {
+        if u.is_empty() {
+            u = st.universe.active_symbols();
+        }
+        for sh in st.universe.safe_haven {
+            if !sh.is_empty() && !u.contains(&sh) {
+                u.push(sh);
+            }
+        }
+    }
+    u
+}
 
 /// Carica, modifica e salva atomicamente lo stato live di uno specifico account sotto `LIVE_LOCK`.
 pub fn with_state_mut_for<T>(cfg: &Path, account_id: &str, f: impl FnOnce(&mut LiveState) -> Result<T, String>) -> Result<T, String> {
@@ -676,6 +761,7 @@ fn now() -> i64 {
 /// - i titoli fuori dall'universo non vengono mai toccati;
 /// - un titolo dell'universo presente nel conto ma assente dagli obiettivi viene venduto tutto;
 /// - differenze sotto `min_order` vengono ignorate; prima le vendite, poi gli acquisti piu' grandi.
+#[allow(dead_code)]
 pub fn plan(
     goals: &[(String, f64, String)],
     holdings: &[broker::Holding],
@@ -683,6 +769,21 @@ pub fn plan(
     budget: f64,
     universe: &[String],
     min_floor: f64,
+    price_of: &dyn Fn(&str) -> Option<f64>,
+    t: i64,
+    whole: bool,
+) -> Vec<Proposal> {
+    plan_with_dust(goals, holdings, cash, budget, universe, min_floor, 0.0, price_of, t, whole)
+}
+
+pub fn plan_with_dust(
+    goals: &[(String, f64, String)],
+    holdings: &[broker::Holding],
+    cash: f64,
+    budget: f64,
+    universe: &[String],
+    min_floor: f64,
+    dust_floor: f64,
     price_of: &dyn Fn(&str) -> Option<f64>,
     t: i64,
     whole: bool,
@@ -706,6 +807,20 @@ pub fn plan(
         let held_qty = held.map(|h| h.qty).unwrap_or(0.0);
         let diff = w * capital - cur;
         let full_exit = w <= 0.0 && held_qty > 0.0;
+        if full_exit && dust_floor > 0.0 && cur < dust_floor {
+            out.push(Proposal {
+                id: format!("{t}-{sym}"),
+                lato: "NON DISPONIBILE".into(),
+                titolo: sym.clone(),
+                importo: cur,
+                quantita: held_qty,
+                prezzo: held.map(|h| h.price).unwrap_or(0.0),
+                peso_obiettivo: w,
+                motivo: format!("residuo ({cur:.2}) sotto il minimo del broker ({dust_floor:.2}): liquida manualmente dall'app del broker"),
+                creata: t,
+            });
+            continue;
+        }
         if diff.abs() < min_order && !full_exit {
             continue;
         }
@@ -732,19 +847,37 @@ pub fn plan(
 
 fn live_price_for(broker: &str, sym: &str, exchange_prices: &std::collections::HashMap<String, f64>) -> Option<f64> {
     if broker::is_crypto_exchange(broker) {
-        exchange_prices
-            .get(&broker::to_broker(broker, sym))
-            .copied()
-            .or_else(|| {
-                let target_cur = if broker == "binance_testnet" { "USD" } else { "EUR" };
-                crate::bot::live_in_base(sym, target_cur, &Default::default()).map(|x| x.0)
-            })
+        if !exchange_prices.is_empty() {
+            return exchange_prices.get(&broker::to_broker(broker, sym)).copied();
+        }
+        let target_cur = if broker == "binance_testnet" { "USD" } else { "EUR" };
+        crate::bot::live_in_base(sym, target_cur, &Default::default()).map(|x| x.0)
     } else if broker::is_eur_equity(broker) {
         // azioni europee: prezzo live convertito in euro (franchi svizzeri, sterline)
         crate::bot::live_in_base(sym, "EUR", &Default::default()).map(|x| x.0)
     } else {
         crate::bot::quote(sym).and_then(|q| q["prezzo"].as_f64())
     }
+}
+
+fn ref_price_in_broker_currency(ref_px: f64, rep_cur: &str, broker: &str) -> f64 {
+    let b_cur = broker::info(broker).map(|b| b.currency).unwrap_or(rep_cur);
+    let b_norm = if b_cur == "USDT" { "USD" } else { b_cur };
+    let r_norm = if rep_cur.eq_ignore_ascii_case("USDT") || rep_cur.is_empty() { "USD" } else { rep_cur };
+    if b_norm.eq_ignore_ascii_case(r_norm) {
+        return ref_px;
+    }
+    if let Some(eurusd) = crate::bot::quote("EURUSD=X").and_then(|q| q["prezzo"].as_f64()) {
+        if eurusd > 0.0 {
+            if r_norm.eq_ignore_ascii_case("EUR") && b_norm.eq_ignore_ascii_case("USD") {
+                return ref_px * eurusd;
+            }
+            if r_norm.eq_ignore_ascii_case("USD") && b_norm.eq_ignore_ascii_case("EUR") {
+                return ref_px / eurusd;
+            }
+        }
+    }
+    ref_px
 }
 
 pub(crate) fn apply_ai_vetoes(proposte: &mut [Proposal], vetoes: &[serde_json::Value]) {
@@ -817,6 +950,8 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
 
 pub fn propose_for(cfg: &Path, account_id: &str) -> Result<LiveState, String> {
     let acct_id = normalize_account_id(Some(account_id));
+    let key = state_path_for(cfg, &acct_id);
+    let init_kill = kill_gen_snapshot(&key);
     let s_snap = {
         let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         load_for_unlocked(cfg, &acct_id)
@@ -828,6 +963,10 @@ pub fn propose_for(cfg: &Path, account_id: &str) -> Result<LiveState, String> {
     if let Some(last_d) = rep["fine"].as_str() {
         check_data_freshness(last_d, chrono::Local::now().date_naive(), s_snap.max_data_age_days)?;
     }
+    let universe = effective_universe(cfg, &rep);
+    if universe.is_empty() {
+        return Err("universo titoli mancante nel report di simulazione".into());
+    }
     // Chiamate HTTP di rete eseguite FUORI da LIVE_LOCK (non bloccano mai il Kill-Switch)
     let acct = broker::with_account_scope(&acct_id, || broker::account(&s_snap.broker))?;
     let today_s = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -836,17 +975,27 @@ pub fn propose_for(cfg: &Path, account_id: &str) -> Result<LiveState, String> {
         _ => acct.equity,
     };
     let daily_breaker_err = check_daily_loss_breaker(acct.equity, start_eq, s_snap.max_daily_loss_pct).err();
-    let universe: Vec<String> = rep["universo"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let goals: Vec<(String, f64, String)> = rep["obiettivi"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|o| Some((o["titolo"].as_str()?.to_string(), o["peso"].as_f64()?, o["motivo"].as_str().unwrap_or("").to_string())))
         .collect();
-    let prices = broker::prices_for(&s_snap.broker).unwrap_or_default();
+    let prices = if broker::is_crypto_exchange(&s_snap.broker) {
+        broker::prices_for(&s_snap.broker)?
+    } else {
+        Default::default()
+    };
     let price_of = |sym: &str| -> Option<f64> { live_price_for(&s_snap.broker, sym, &prices) };
     let floor = broker::min_order_amount(&s_snap.broker);
-    let mut proposte = plan(&goals, &acct.holdings, acct.cash, s_snap.budget, &universe, floor, &price_of, now(), broker::whole_shares(&s_snap.broker));
+    let dust_floor = match s_snap.broker.as_str() {
+        "bitvavo" => 5.0,
+        "binance" | "binance_testnet" | "kraken" => 10.0,
+        "alpaca_paper" | "alpaca_live" => 0.01,
+        _ => 0.0,
+    };
+    let eff_cash = if broker::whole_shares(&s_snap.broker) { acct.cash } else { acct.cash * 0.992 };
+    let mut proposte = plan_with_dust(&goals, &acct.holdings, eff_cash, s_snap.budget, &universe, floor, dust_floor, &price_of, now(), broker::whole_shares(&s_snap.broker));
     if let Some(ref why) = daily_breaker_err {
         for p in &mut proposte {
             if p.lato == "COMPRA" {
@@ -861,6 +1010,7 @@ pub fn propose_for(cfg: &Path, account_id: &str) -> Result<LiveState, String> {
         apply_ai_vetoes(&mut proposte, &ai_vetoes);
     }
     if s_snap.max_price_dev_pct > 0.0 {
+        let rep_cur = rep["valuta"].as_str().unwrap_or("USD");
         let mut ref_px: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
         for arr_key in ["posizioni", "obiettivi"] {
             if let Some(arr) = rep[arr_key].as_array() {
@@ -868,7 +1018,7 @@ pub fn propose_for(cfg: &Path, account_id: &str) -> Result<LiveState, String> {
                     let px = item["ultimo"].as_f64().or_else(|| item["prezzo"].as_f64());
                     if let (Some(sym), Some(px)) = (item["titolo"].as_str(), px) {
                         if px.is_finite() && px > 0.0 {
-                            ref_px.insert(sym.to_string(), px);
+                            ref_px.insert(sym.to_string(), ref_price_in_broker_currency(px, rep_cur, &s_snap.broker));
                         }
                     }
                 }
@@ -877,7 +1027,13 @@ pub fn propose_for(cfg: &Path, account_id: &str) -> Result<LiveState, String> {
         for p in &mut proposte {
             if (p.lato == "COMPRA" || p.lato == "VENDI") && p.prezzo > 0.0 {
                 if let Some(&rp) = ref_px.get(&p.titolo) {
-                    if let Err(why) = check_price_deviation(p.prezzo, rp, s_snap.max_price_dev_pct) {
+                    // Le VENDI protettive (stop-loss / ribilanciamenti in calo) tollerano scostamenti fino a max(3x, 35%)
+                    let limit_dev = if p.lato == "VENDI" {
+                        (s_snap.max_price_dev_pct * 3.0).max(0.35)
+                    } else {
+                        s_snap.max_price_dev_pct
+                    };
+                    if let Err(why) = check_price_deviation(p.prezzo, rp, limit_dev) {
                         p.lato = "FAT-FINGER".into();
                         p.motivo = why;
                     }
@@ -888,17 +1044,21 @@ pub fn propose_for(cfg: &Path, account_id: &str) -> Result<LiveState, String> {
     let s = {
         let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = load_for_unlocked(cfg, &acct_id);
+        if s.broker != s_snap.broker || kill_gen_snapshot(&key) != init_kill {
+            return Err("stato dell'account cambiato durante il calcolo delle proposte: operazione annullata".into());
+        }
         s.day_start_equity = Some((today_s, start_eq));
         s.proposte = proposte;
         save_for_unlocked(cfg, &acct_id, &s)?;
         s
     };
-    if !s.proposte.is_empty() {
+    if !s.proposte.is_empty() && !s.auto_esegui && crate::gui_api::is_real() {
         let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
+        let acct_nome = account_name(cfg, &acct_id);
         crate::notify::send_event(
             crate::notify::EventKind::Proposals,
-            stem,
-            &format!("{} nuove proposte pronte su {} (in attesa di approvazione manuale).", s.proposte.len(), s.broker),
+            &format!("{stem}:{acct_id}"),
+            &format!("[{acct_nome}] {} nuove proposte pronte su {} (in attesa di approvazione manuale).", s.proposte.len(), s.broker),
         );
     }
     Ok(s)
@@ -913,7 +1073,9 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
 
 pub fn approve_for(cfg: &Path, account_id: &str, ids: &[String]) -> Result<Vec<Record>, String> {
     let acct_id = normalize_account_id(Some(account_id));
-    KILL_SIGNAL.store(false, std::sync::atomic::Ordering::SeqCst);
+    let key = state_path_for(cfg, &acct_id);
+    let _in_flight = InFlightGuard::acquire(&key)?;
+    let init_kill = kill_gen_snapshot(&key);
     let (s_snap, selected) = {
         let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let s = load_for_unlocked(cfg, &acct_id);
@@ -923,17 +1085,23 @@ pub fn approve_for(cfg: &Path, account_id: &str, ids: &[String]) -> Result<Vec<R
         let sel: Vec<Proposal> = s.proposte.iter().filter(|p| ids.contains(&p.id)).cloned().collect();
         (s, sel)
     };
+    if !ids.is_empty() && selected.is_empty() {
+        return Err("proposte non trovate o aggiornate da un ciclo: ricarica la pagina".into());
+    }
     let has_buy = selected.iter().any(|p| p.lato == "COMPRA");
     // Verifica FAIL-CLOSED del Daily Loss Circuit Breaker e del capitale gia' investito nell'universo
     let mut current_invested_univ = 0.0f64;
-    let daily_breaker_err = if has_buy && (s_snap.max_daily_loss_pct > 0.0 || s_snap.budget > 0.0) {
+    let mut remaining_cash = f64::INFINITY;
+    let rep_opt = crate::bot::read_report(cfg);
+    let universe = rep_opt.as_ref().map(|r| effective_universe(cfg, r)).unwrap_or_default();
+    let daily_breaker_err = if has_buy || s_snap.broker.starts_with("alpaca") {
         let today_s = chrono::Local::now().format("%Y-%m-%d").to_string();
         match broker::with_account_scope(&acct_id, || broker::account(&s_snap.broker)) {
             Ok(acct) => {
-                let universe: Vec<String> = crate::bot::read_report(cfg)
-                    .and_then(|r| r["universo"].as_array().cloned())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
+                if s_snap.broker.starts_with("alpaca") && (acct.status != "ACTIVE" || acct.status.contains("BLOCCATO")) {
+                    return Err(format!("conto Alpaca non abilitato al trading (stato: {})", acct.status));
+                }
+                remaining_cash = acct.cash.max(0.0);
                 current_invested_univ = acct
                     .holdings
                     .iter()
@@ -950,13 +1118,13 @@ pub fn approve_for(cfg: &Path, account_id: &str, ids: &[String]) -> Result<Vec<R
                         acct.equity
                     }
                 };
-                if s_snap.max_daily_loss_pct > 0.0 {
+                if has_buy && s_snap.max_daily_loss_pct > 0.0 {
                     check_daily_loss_breaker(acct.equity, start_eq, s_snap.max_daily_loss_pct).err()
                 } else {
                     None
                 }
             }
-            Err(e) if s_snap.max_daily_loss_pct > 0.0 || s_snap.budget > 0.0 => {
+            Err(e) if has_buy && (s_snap.max_daily_loss_pct > 0.0 || s_snap.budget > 0.0) => {
                 Some(format!("Controllo live (fail-closed): impossibile verificare equity/budget ({e})"))
             }
             Err(_) => None,
@@ -972,6 +1140,8 @@ pub fn approve_for(cfg: &Path, account_id: &str, ids: &[String]) -> Result<Vec<R
     };
     let mut done = Vec::new();
     let mut spent_buy = 0.0f64;
+    let mut sold_any = false;
+    let mut refreshed_after_sell = false;
     for p in selected {
         if p.lato != "COMPRA" && p.lato != "VENDI" {
             let _ = with_state_mut_for(cfg, &acct_id, |st| {
@@ -980,65 +1150,112 @@ pub fn approve_for(cfg: &Path, account_id: &str, ids: &[String]) -> Result<Vec<R
             });
             continue;
         }
+        let buy = p.lato == "COMPRA";
+        if buy && sold_any && !refreshed_after_sell {
+            refreshed_after_sell = true;
+            std::thread::sleep(std::time::Duration::from_millis(if broker::is_crypto_exchange(&s_snap.broker) { 1500 } else { 1000 }));
+            if let Ok(acct) = broker::with_account_scope(&acct_id, || broker::account(&s_snap.broker)) {
+                remaining_cash = acct.cash.max(0.0);
+                current_invested_univ = acct
+                    .holdings
+                    .iter()
+                    .filter(|h| universe.is_empty() || universe.contains(&h.symbol))
+                    .map(|h| h.value.max(0.0))
+                    .sum();
+                spent_buy = 0.0;
+            }
+        }
+        let mut order_amount = p.importo;
+        if buy && remaining_cash.is_finite() && order_amount > remaining_cash * 0.995 {
+            let min_req = broker::min_order_amount(&s_snap.broker);
+            let adj = (remaining_cash * 0.995).floor();
+            if adj >= min_req {
+                order_amount = adj;
+            }
+        }
         let now_t = now();
         let (st_now, refuse) = {
             let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let st = load_for_unlocked(cfg, &acct_id);
-            let why = if KILL_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) || !st.attivo {
+            let mut st = load_for_unlocked(cfg, &acct_id);
+            let claimed = if st.proposte.iter().any(|x| x.id == p.id) {
+                true
+            } else {
+                false
+            };
+            let why = if !claimed {
+                Some("proposta gia' gestita o rimossa da un altro processo".into())
+            } else if kill_gen_snapshot(&key) != init_kill || !st.attivo || !crate::gui_api::is_real() {
                 Some("interrotto dal KILL-SWITCH o modalita' reale disattivata".into())
             } else if p.creata > 0 && now_t - p.creata > PROPOSAL_TTL_SEC {
                 Some(format!("proposta scaduta (> {} min): rigenera le proposte prima di approvare", PROPOSAL_TTL_SEC / 60))
-            } else if p.lato == "COMPRA" && daily_breaker_err.is_some() {
+            } else if buy && daily_breaker_err.is_some() {
                 daily_breaker_err.clone()
-            } else if st.budget > 0.0 && p.lato == "COMPRA" && current_invested_univ + spent_buy + p.importo > st.budget + 1e-6 {
-                Some(format!("esposizione cumulativa ({:.2}) oltre il budget ({:.2})", current_invested_univ + spent_buy + p.importo, st.budget))
-            } else if st.max_ordine > 0.0 && p.importo > st.max_ordine {
+            } else if st.budget > 0.0 && buy && current_invested_univ + spent_buy + order_amount > st.budget + 1e-6 {
+                Some(format!("esposizione cumulativa ({:.2}) oltre il budget ({:.2})", current_invested_univ + spent_buy + order_amount, st.budget))
+            } else if buy && st.max_ordine > 0.0 && order_amount > st.max_ordine {
                 Some(format!("importo oltre il massimo per ordine ({:.2})", st.max_ordine))
-            } else if st.max_ordini_giorno > 0 && sent_today(&st.storico, &[]) >= st.max_ordini_giorno as usize {
+            } else if buy && st.max_ordini_giorno > 0 && sent_today(&st.storico, &[]) >= st.max_ordini_giorno as usize {
                 Some(format!("raggiunto il limite di {} ordini al giorno", st.max_ordini_giorno))
             } else if is_duplicate_recent(&st.storico, &[], &st.broker, &p.lato, &p.titolo, now_t, st.duplicate_window_sec) {
                 Some(format!("ordine duplicato bloccato (gia' inviato negli ultimi {}s)", st.duplicate_window_sec))
             } else {
+                // Claim atomico prima della chiamata di rete: nessun altro thread puo' inviare lo stesso ordine
+                st.proposte.retain(|x| x.id != p.id);
+                let _ = save_for_unlocked(cfg, &acct_id, &st);
                 None
             };
             (st, why)
         };
         let rec = if let Some(why) = refuse {
-            Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: why }
+            Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: order_amount, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: why }
         } else {
             // Verifica Fat-Finger live al momento dell'esecuzione (FUORI da LIVE_LOCK)
             let ff_err = if st_now.max_price_dev_pct > 0.0 && p.prezzo > 0.0 {
-                live_price_for(&st_now.broker, &p.titolo, &bv_prices)
-                    .filter(|px| px.is_finite() && *px > 0.0)
-                    .and_then(|live_px| check_price_deviation(live_px, p.prezzo, st_now.max_price_dev_pct).err())
+                let limit_dev = if !buy { (st_now.max_price_dev_pct * 3.0).max(0.35) } else { st_now.max_price_dev_pct };
+                match live_price_for(&st_now.broker, &p.titolo, &bv_prices).filter(|px| px.is_finite() && *px > 0.0) {
+                    Some(live_px) => check_price_deviation(live_px, p.prezzo, limit_dev).err(),
+                    None if buy && broker::is_crypto_exchange(&st_now.broker) => {
+                        Some("prezzo live del broker non disponibile al momento dell'esecuzione (fail-closed)".into())
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
             if let Some(why) = ff_err {
-                Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: format!("Fat-Finger all'esecuzione: {why}") }
+                Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: order_amount, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: format!("Fat-Finger all'esecuzione: {why}") }
             } else {
-                // Rimuove la proposta prima della chiamata di rete per evitare doppi invii in caso di crash
-                let _ = with_state_mut_for(cfg, &acct_id, |st| {
-                    st.proposte.retain(|x| x.id != p.id);
-                    Ok(())
-                });
-                let buy = p.lato == "COMPRA";
                 let limit_px = broker::collar_limit_price(p.prezzo, buy, st_now.limit_collar_bps);
-                let r = broker::with_account_scope(&acct_id, || broker::place(&st_now.broker, &p.titolo, buy, p.importo, p.quantita, limit_px));
+                let r = broker::with_account_scope(&acct_id, || {
+                    if !buy && p.peso_obiettivo <= 0.0 && limit_px.is_none() && matches!(st_now.broker.as_str(), "alpaca_paper" | "alpaca_live") {
+                        broker::close_position(&st_now.broker, &p.titolo)
+                            .or_else(|_| broker::place(&st_now.broker, &p.titolo, buy, order_amount, p.quantita, limit_px))
+                    } else {
+                        broker::place(&st_now.broker, &p.titolo, buy, order_amount, p.quantita, limit_px)
+                    }
+                });
                 let mode_note = limit_px.map(|lp| format!(" [LMT {lp:.2}]")).unwrap_or_default();
                 let (esito, dettaglio) = match r {
                     Ok(v) => {
                         if buy {
-                            spent_buy += p.importo;
+                            spent_buy += order_amount;
+                            if remaining_cash.is_finite() {
+                                remaining_cash = (remaining_cash - order_amount).max(0.0);
+                            }
+                        } else {
+                            sold_any = true;
+                            current_invested_univ = (current_invested_univ - order_amount).max(0.0);
                         }
+                        let oid = v["id"].as_str().or_else(|| v["orderId"].as_str()).map(|id| format!(" · id:{id}")).unwrap_or_default();
                         (
                             "INVIATO".to_string(),
-                            format!("{}{}", v["status"].as_str().map(|x| format!("stato: {x}")).unwrap_or_else(|| "accettato dal broker".into()), mode_note),
+                            format!("{}{}{}", v["status"].as_str().map(|x| format!("stato: {x}")).unwrap_or_else(|| "accettato dal broker".into()), mode_note, oid),
                         )
                     }
+                    Err(e) if e.contains("broker non raggiungibile") => ("INCERTO".to_string(), e),
                     Err(e) => ("ERRORE".to_string(), e),
                 };
-                Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito, dettaglio }
+                Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: order_amount, quantita: p.quantita, esito, dettaglio }
             }
         };
         // Persiste subito ogni singolo esito nello storico
@@ -1124,7 +1341,8 @@ pub fn kill(cfg: &Path) -> Result<String, String> {
 
 pub fn kill_for(cfg: &Path, account_id: &str) -> Result<String, String> {
     let acct_id = normalize_account_id(Some(account_id));
-    KILL_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
+    let key = state_path_for(cfg, &acct_id);
+    bump_account_kill(&key);
     let broker_name = with_state_mut_for(cfg, &acct_id, |s| {
         s.attivo = false;
         s.auto_esegui = false;
@@ -1137,23 +1355,92 @@ pub fn kill_for(cfg: &Path, account_id: &str) -> Result<String, String> {
         broker::with_account_scope(&acct_id, || broker::cancel_all(&broker_name))
     };
     let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
+    let acct_nome = account_name(cfg, &acct_id);
     crate::notify::send_event(
         crate::notify::EventKind::KillSwitch,
-        stem,
-        &format!("Modalita' reale disattivata e ordini aperti annullati su {broker_name} (account {acct_id})."),
+        &format!("{stem}:{acct_id}"),
+        &format!("[{acct_nome}] Modalita' reale disattivata e ordini aperti annullati su {broker_name}."),
     );
     r.map(|_| "modalita' reale disattivata e ordini aperti annullati".to_string())
 }
 
+#[allow(dead_code)]
 pub fn kill_all_accounts(cfg: &Path) -> Vec<(String, Result<String, String>)> {
-    let mut out = Vec::new();
-    for meta in list_accounts(cfg) {
-        let s = load_for(cfg, &meta.id);
-        if s.attivo || (!s.broker.is_empty() && broker::has_keys_for(&s.broker, &meta.id)) {
-            out.push((meta.nome, kill_for(cfg, &meta.id)));
+    let metas = list_accounts(cfg);
+    let mut to_cancel: Vec<(String, String, String)> = Vec::new();
+    for meta in metas {
+        let key = state_path_for(cfg, &meta.id);
+        bump_account_kill(&key);
+        let Ok(b) = with_state_mut_for(cfg, &meta.id, |s| {
+            let had = s.attivo || (!s.broker.is_empty() && broker::has_keys_for(&s.broker, &meta.id));
+            s.attivo = false;
+            s.auto_esegui = false;
+            s.proposte.clear();
+            Ok(if had { s.broker.clone() } else { String::new() })
+        }) else {
+            continue;
+        };
+        if !b.is_empty() {
+            to_cancel.push((meta.id, meta.nome, b));
         }
     }
-    out
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = to_cancel
+            .into_iter()
+            .map(|(id, nome, broker_name)| {
+                sc.spawn(move || {
+                    let r = if !broker::has_keys_for(&broker_name, &id) {
+                        Ok(())
+                    } else {
+                        broker::with_account_scope(&id, || broker::cancel_all(&broker_name))
+                    };
+                    (nome, r.map(|_| "modalita' reale disattivata e ordini aperti annullati".to_string()))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| ("account".into(), Err("panic nel kill-switch".into())))).collect()
+    })
+}
+
+/// Kill-Switch globale su tutti i mercati: prima incrementa `GLOBAL_KILL_GEN` e disattiva tutti gli account
+/// su disco istantaneamente (senza attendere HTTP), poi cancella in parallelo gli ordini aperti sui broker.
+pub fn kill_all_markets_global(markets: &[String]) -> Vec<(String, String, Result<String, String>)> {
+    bump_global_kill();
+    let mut to_cancel: Vec<(String, String, String, String)> = Vec::new();
+    for m in markets {
+        let cfg = Path::new(m);
+        for meta in list_accounts(cfg) {
+            let key = state_path_for(cfg, &meta.id);
+            bump_account_kill(&key);
+            if let Ok(b) = with_state_mut_for(cfg, &meta.id, |s| {
+                let had = s.attivo || (!s.broker.is_empty() && broker::has_keys_for(&s.broker, &meta.id));
+                s.attivo = false;
+                s.auto_esegui = false;
+                s.proposte.clear();
+                Ok(if had { s.broker.clone() } else { String::new() })
+            }) {
+                if !b.is_empty() {
+                    to_cancel.push((m.clone(), meta.id, meta.nome, b));
+                }
+            }
+        }
+    }
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = to_cancel
+            .into_iter()
+            .map(|(m, id, nome, broker_name)| {
+                sc.spawn(move || {
+                    let r = if !broker::has_keys_for(&broker_name, &id) {
+                        Ok(())
+                    } else {
+                        broker::with_account_scope(&id, || broker::cancel_all(&broker_name))
+                    };
+                    (m, nome, r.map(|_| "modalita' reale disattivata e ordini aperti annullati".to_string()))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| ("".into(), "account".into(), Err("panic nel kill-switch".into())))).collect()
+    })
 }
 
 /// Stato per l'interfaccia (con il conto letto dal broker, se le chiavi ci sono).
@@ -1247,34 +1534,40 @@ pub fn status_for(cfg: &Path, account_id: Option<&str>) -> Value {
 }
 
 pub fn market_accounts_overview(cfg: &Path) -> Vec<Value> {
-    list_accounts(cfg)
-        .into_iter()
-        .map(|m| {
-            let s = load_for(cfg, &m.id);
-            let binfo = broker::info(&s.broker);
-            let ha_chiavi = !s.broker.is_empty() && broker::has_keys_for(&s.broker, &m.id);
-            let conto = if ha_chiavi {
-                match broker::with_account_scope(&m.id, || broker::account(&s.broker)) {
-                    Ok(a) => json!({ "ok": true, "valore": a.equity, "liquidita": a.cash, "valuta": a.currency }),
-                    Err(e) => json!({ "ok": false, "errore": e }),
-                }
-            } else {
-                Value::Null
-            };
-            json!({
-                "id": m.id,
-                "nome": m.nome,
-                "broker": s.broker,
-                "brokerNome": binfo.map(|b| b.name).unwrap_or(s.broker.as_str()),
-                "attivo": s.attivo,
-                "autoEsegui": s.auto_esegui,
-                "soldiVeri": binfo.map(|b| b.real_money).unwrap_or(false),
-                "haChiavi": ha_chiavi,
-                "proposte": s.proposte.len(),
-                "conto": conto,
+    let metas = list_accounts(cfg);
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = metas
+            .into_iter()
+            .map(|m| {
+                sc.spawn(move || {
+                    let s = load_for(cfg, &m.id);
+                    let binfo = broker::info(&s.broker);
+                    let ha_chiavi = !s.broker.is_empty() && broker::has_keys_for(&s.broker, &m.id);
+                    let conto = if ha_chiavi {
+                        match broker::with_account_scope(&m.id, || broker::account(&s.broker)) {
+                            Ok(a) => json!({ "ok": true, "valore": a.equity, "liquidita": a.cash, "valuta": a.currency, "stato": a.status }),
+                            Err(e) => json!({ "ok": false, "errore": e }),
+                        }
+                    } else {
+                        Value::Null
+                    };
+                    json!({
+                        "id": m.id,
+                        "nome": m.nome,
+                        "broker": s.broker,
+                        "brokerNome": binfo.map(|b| b.name).unwrap_or(s.broker.as_str()),
+                        "attivo": s.attivo,
+                        "autoEsegui": s.auto_esegui,
+                        "soldiVeri": binfo.map(|b| b.real_money).unwrap_or(false),
+                        "haChiavi": ha_chiavi,
+                        "proposte": s.proposte.len(),
+                        "conto": conto,
+                    })
+                })
             })
-        })
-        .collect()
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 #[cfg(test)]
@@ -1563,5 +1856,47 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(accounts_index_path(&tmp));
         let _ = std::fs::remove_file(state_path(&tmp));
+    }
+
+    #[test]
+    fn pre_live_safety_guards_dust_yahoo_kill_isolation_and_strict_resolve() {
+        // 1. Dust floor su full_exit evita loop infinito sotto 5 EUR su Bitvavo
+        let universe = vec!["BTC-USD".to_string(), "ALGO-USD".to_string()];
+        let hold = vec![h("ALGO-USD", 30.0, 0.12)]; // 3.60 EUR < 5.0 EUR
+        let px = |_: &str| Some(0.12);
+        let p_dust = plan_with_dust(&[], &hold, 50.0, 100.0, &universe, 5.0, 5.0, &px, 1, false);
+        assert_eq!(p_dust.len(), 1);
+        assert_eq!(p_dust[0].lato, "NON DISPONIBILE");
+
+        // 2. ZEC-USD assente da exchange_prices su Bitvavo NON fa fallback a Yahoo
+        let mut ex_px = std::collections::HashMap::new();
+        ex_px.insert("BTC-EUR".to_string(), 43000.0);
+        assert_eq!(live_price_for("bitvavo", "BTC-USD", &ex_px), Some(43000.0));
+        assert_eq!(live_price_for("bitvavo", "ZEC-USD", &ex_px), None);
+
+        // 3. Kill isolation tra account diversi + bump_global_kill
+        let p_a = PathBuf::from("reale_test_ka.json");
+        let p_b = PathBuf::from("reale_test_kb.json");
+        let snap_a = kill_gen_snapshot(&p_a);
+        let snap_b = kill_gen_snapshot(&p_b);
+        bump_account_kill(&p_a);
+        assert_ne!(kill_gen_snapshot(&p_a), snap_a);
+        assert_eq!(kill_gen_snapshot(&p_b), snap_b);
+        bump_global_kill();
+        assert_ne!(kill_gen_snapshot(&p_b), snap_b);
+
+        // 4. resolve_account_id strict rifiuta None se ci sono >1 account
+        let tmp = std::env::temp_dir().join(format!("aegis_test_strict_{}.toml", std::process::id()));
+        std::fs::write(&tmp, "capital = 1000.0\n").unwrap();
+        let _ = std::fs::remove_file(accounts_index_path(&tmp));
+        let _ = std::fs::remove_file(state_path(&tmp));
+        let _ = add_account(&tmp, "Kaira", "alpaca_live").unwrap();
+        assert!(resolve_account_id(&tmp, None, true).is_err());
+        assert!(resolve_account_id(&tmp, Some("kaira"), true).is_ok());
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(accounts_index_path(&tmp));
+        let _ = std::fs::remove_file(state_path(&tmp));
+        let _ = std::fs::remove_file(state_path_for(&tmp, "kaira"));
     }
 }

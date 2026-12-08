@@ -87,20 +87,23 @@ export async function mount(root, { signal } = {}) {
       }, 'btn-primary')));
 
     // ---- limiti di rischio ----
-    const l = s.limiti;
+    const accts = Array.isArray(s.limitiTutti) && s.limitiTutti.length ? s.limitiTutti : (s.limiti?.broker ? [{ nome: 'Principale', ...s.limiti }] : []);
     riskCard.body.replaceChildren(
       h('h4', { class: 'sub-title', text: 'Protezioni del bot (scelte dalla calibrazione)' }),
       h('ul', { class: 'plain-list' }, s.protezioni.map(t => h('li', { text: t }))),
-      h('h4', { class: 'sub-title', text: 'Limiti del conto reale' }),
-      l.broker ? h('dl', { class: 'kv' },
-        h('dt', { text: 'Budget massimo' }), h('dd', { text: l.budget ? money(l.budget, cur) : 'tutto il conto' }),
-        h('dt', { text: 'Importo massimo per ordine' }), h('dd', { text: l.maxOrdine ? money(l.maxOrdine, cur) : 'nessun limite' }),
-        h('dt', { text: 'Ordini massimi al giorno' }), h('dd', { text: l.maxOrdiniGiorno ? String(l.maxOrdiniGiorno) : 'nessun limite' }),
-        h('dt', { text: 'Collar ordine Limit' }), h('dd', { text: l.limitCollarBps ? `±${num(l.limitCollarBps / 100, 2)}%` : 'a mercato' }),
-        h('dt', { text: 'Anti-duplicato' }), h('dd', { text: l.duplicateWindowSec ? `${l.duplicateWindowSec} s` : 'spento' }),
-        h('dt', { text: 'Guardia Fat-Finger' }), h('dd', { text: l.maxPriceDevPct ? `±${num(l.maxPriceDevPct * 100, 1)}%` : 'spenta' }),
-        h('dt', { text: 'Stale Data Guard' }), h('dd', { text: l.maxDataAgeDays ? `${l.maxDataAgeDays} giorni` : 'spenta' }),
-        h('dt', { text: 'Circuit Breaker giornaliero' }), h('dd', { text: l.maxDailyLossPct ? `-${num(l.maxDailyLossPct * 100, 1)}%` : 'spento' })) : h('div', { class: 'hint', text: 'Nessun conto reale per questo mercato.' }),
+      h('h4', { class: 'sub-title', text: 'Limiti dei conti reali' }),
+      ...(accts.length ? accts.map(l => h('div', null,
+        h('div', { class: 'hint', text: `${l.nome || 'Account'} · ${l.broker || '—'}${l.attivo ? (l.autoEsegui ? ' (ATTIVO · AUTO)' : ' (ATTIVO)') : ' (non attivo)'}` }),
+        h('dl', { class: 'kv' },
+          h('dt', { text: 'Budget massimo' }), h('dd', { text: l.budget ? money(l.budget, cur) : 'tutto il conto' }),
+          h('dt', { text: 'Importo massimo per ordine' }), h('dd', { text: l.maxOrdine ? money(l.maxOrdine, cur) : 'nessun limite' }),
+          h('dt', { text: 'Ordini massimi al giorno' }), h('dd', { text: l.maxOrdiniGiorno ? String(l.maxOrdiniGiorno) : 'nessun limite' }),
+          h('dt', { text: 'Collar ordine Limit' }), h('dd', { text: l.limitCollarBps ? `±${num(l.limitCollarBps / 100, 2)}%` : 'a mercato' }),
+          h('dt', { text: 'Anti-duplicato' }), h('dd', { text: l.duplicateWindowSec ? `${l.duplicateWindowSec} s` : 'spento' }),
+          h('dt', { text: 'Guardia Fat-Finger' }), h('dd', { text: l.maxPriceDevPct ? `±${num(l.maxPriceDevPct * 100, 1)}%` : 'spenta' }),
+          h('dt', { text: 'Stale Data Guard' }), h('dd', { text: l.maxDataAgeDays ? `${l.maxDataAgeDays} giorni` : 'spenta' }),
+          h('dt', { text: 'Circuit Breaker giornaliero' }), h('dd', { text: l.maxDailyLossPct ? `-${num(l.maxDailyLossPct * 100, 1)}%` : 'spento' }))))
+        : [h('div', { class: 'hint', text: 'Nessun conto reale per questo mercato.' })]),
       h('div', { class: 'form-actions' }, h('a', { class: 'btn btn-ghost', attrs: { href: '#/conti' }, text: 'Cambia i limiti in Impostazioni conti' })));
     return [];
   }, { signal });
