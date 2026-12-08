@@ -280,7 +280,7 @@ export async function mount(root, { signal } = {}) {
     c.body.append(table([
       { label: 'Mercato', value: r => r.m.nome },
       { label: 'Conto', value: r => r.d?.brokers?.find(b => b.id === r.d.broker)?.nome ?? '—' },
-      { label: 'Stato', value: r => (!r.d ? '—' : h('span', { class: r.d.attivo ? (r.d.soldiVeri ? 'loss' : 'warn') : 'muted', text: r.d.attivo ? (r.d.soldiVeri ? 'ATTIVO (soldi veri)' : 'ATTIVO (conto di prova)') : 'non attivo' })) },
+      { label: 'Stato', value: r => (!r.d ? '—' : h('span', { class: r.d.attivo ? (r.d.soldiVeri ? 'loss' : 'warn') : 'muted', text: r.d.attivo ? `${r.d.soldiVeri ? 'ATTIVO (soldi veri)' : 'ATTIVO (conto di prova)'}${r.d.autoEsegui ? ' · AUTO' : ''}` : 'non attivo' })) },
       { label: 'Valore', num: true, value: r => (r.d?.conto?.ok ? money(r.d.conto.valore, r.d.conto.valuta) : r.d?.conto?.errore ? 'errore' : '—') },
       { label: 'Ordini da approvare', num: true, value: r => (r.d ? String(r.d.proposte?.length ?? 0) : '—') },
     ], rows));

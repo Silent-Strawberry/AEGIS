@@ -970,6 +970,7 @@ pub struct SseProgressTick {
     pub node_local: Option<bool>,
 }
 
+#[cfg(test)]
 pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
     parse_sse_stream_with_hooks(reader, None, None, |_| {})
 }

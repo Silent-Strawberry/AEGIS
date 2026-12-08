@@ -87,7 +87,7 @@ async function toggleMode() {
   const toReal = !isReal();
   if (toReal && !(await confirmModal({
     title: 'Passare alla modalità REALE?',
-    text: "In REALE il bot prepara gli ordini per i conti reali che hai attivato in Impostazioni conti e puoi inviarli dopo averli approvati uno per uno. Senza conti attivi non succede nulla. La pagina Impostazioni simulazioni si nasconde finché non torni in SIMULAZIONE.",
+    text: "In REALE il bot prepara gli ordini per i conti reali che hai attivato in Impostazioni conti (richiede la tua approvazione, oppure li invia in automatico se hai abilitato l'Auto-esecuzione sul conto). Senza conti attivi non succede nulla. La pagina Impostazioni simulazioni si nasconde finché non torni in SIMULAZIONE.",
     confirmLabel: 'Passa a REALE', danger: true,
   }))) return;
   try {

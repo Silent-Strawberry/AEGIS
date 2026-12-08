@@ -289,17 +289,7 @@ fn bot_cycle(state: &Shared) {
             Ok(c) => lock_state(&state).bot.log("errore", &m, format!("simulazione terminata con codice {c}")),
             Err(e) => lock_state(&state).bot.log("errore", &m, format!("simulazione: {e}")),
         }
-        // conto reale: prepara gli ordini, che partono solo dopo l'approvazione dell'utente
-        if crate::live::load(&cfg).attivo && !crate::gui_api::is_real() {
-            lock_state(&state).bot.log("info", &m, "conto reale attivo ma AEGIS e' in SIMULAZIONE: nessun ordine preparato");
-        } else if crate::live::load(&cfg).attivo {
-            match crate::live::propose(&cfg) {
-                Ok(s) if !s.proposte.is_empty() => lock_state(&state).bot.log("reale", &m, format!("{} ordini da approvare nella vista Conto reale", s.proposte.len())),
-                Ok(_) => lock_state(&state).bot.log("reale", &m, "conto reale gia' allineato al bot: nessun ordine"),
-                Err(e) => lock_state(&state).bot.log("errore", &m, format!("conto reale: {e}")),
-            }
-        }
-        // Radar News & Spike: controlla tensioni e anomalie live sul mercato
+        // Radar News & Spike: controlla tensioni e anomalie live sul mercato (eseguito prima dell'eventuale auto-esecuzione)
         let radar = crate::news_radar::scan(&m);
         let tensione = radar["tensione"].as_u64().unwrap_or(0);
         let n_spike = radar["spike"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -313,6 +303,62 @@ fn bot_cycle(state: &Shared) {
             );
             lock_state(&state).bot.log("spike", &m, &msg);
             crate::notify::send_event(crate::notify::EventKind::MarketSpike, &m, &msg);
+        }
+        // conto reale: prepara gli ordini; li invia automaticamente SOLO se auto_esegui e' attivo sul conto
+        let live_cfg = crate::live::load(&cfg);
+        if live_cfg.attivo && !crate::gui_api::is_real() {
+            lock_state(&state).bot.log("info", &m, "conto reale attivo ma AEGIS e' in SIMULAZIONE: nessun ordine preparato");
+        } else if live_cfg.attivo {
+            match crate::live::propose(&cfg) {
+                Ok(s) if !s.proposte.is_empty() => {
+                    if s.auto_esegui {
+                        let (ids, skipped_shock) = crate::live::select_auto_exec_ids(&s.proposte, tensione);
+                        if skipped_shock > 0 {
+                            lock_state(&state).bot.log(
+                                "spike",
+                                &m,
+                                format!("AUTO-ESECUZIONE: {skipped_shock} acquisti trattenuti per Radar SHOCK CRITICO (tensione {tensione}/100); vendite consentite"),
+                            );
+                        }
+                        if !ids.is_empty() {
+                            match crate::live::approve(&cfg, &ids) {
+                                Ok(done) => {
+                                    let mut n_ok = 0usize;
+                                    let mut n_err = 0usize;
+                                    {
+                                        let mut st = lock_state(&state);
+                                        for r in &done {
+                                            if r.esito == "INVIATO" { n_ok += 1; } else { n_err += 1; }
+                                            st.bot.log(
+                                                if r.esito == "INVIATO" { "reale" } else { "errore" },
+                                                &m,
+                                                format!("AUTO-ORDINE {} {} {} ({:.2}): {} {}", r.lato, r.titolo, r.broker, r.importo, r.esito, r.dettaglio),
+                                            );
+                                        }
+                                    }
+                                    crate::notify::send_event(
+                                        crate::notify::EventKind::Proposals,
+                                        &m,
+                                        &format!("AUTO-ESECUZIONE su {}: {} inviati, {} rifiutati/errori.", s.broker, n_ok, n_err),
+                                    );
+                                }
+                                Err(e) => lock_state(&state).bot.log("errore", &m, format!("auto-esecuzione: {e}")),
+                            }
+                        }
+                        if s.proposte.len() > ids.len() {
+                            lock_state(&state).bot.log(
+                                "reale",
+                                &m,
+                                format!("{} proposte bloccate o trattenute restano in Conto reale per verifica manuale", s.proposte.len() - ids.len()),
+                            );
+                        }
+                    } else {
+                        lock_state(&state).bot.log("reale", &m, format!("{} ordini da approvare nella vista Conto reale", s.proposte.len()));
+                    }
+                }
+                Ok(_) => lock_state(&state).bot.log("reale", &m, "conto reale gia' allineato al bot: nessun ordine"),
+                Err(e) => lock_state(&state).bot.log("errore", &m, format!("conto reale: {e}")),
+            }
         }
         // KAIRA AI Mind: analisi automatica event-driven / periodica in thread separato non bloccante
         let k_cfg = crate::kaira_ai::load_config();
@@ -1389,6 +1435,7 @@ fn handle(mut req: Request, state: Shared) {
                         if crate::broker::brokers_for(&m).contains(&b) && b != s.broker {
                             s.broker = b.to_string();
                             s.attivo = false; // cambiando conto la modalita' reale va riattivata
+                            s.auto_esegui = false;
                             s.proposte.clear();
                         }
                     }
@@ -1417,6 +1464,7 @@ fn handle(mut req: Request, state: Shared) {
                     }
                     s.attivo = on;
                     if !on {
+                        s.auto_esegui = false;
                         s.proposte.clear();
                     }
                     Ok(if on {
@@ -1427,6 +1475,36 @@ fn handle(mut req: Request, state: Shared) {
                 })?;
                 lock_state(&state).bot.log("reale", &m, msg);
                 Ok(json!({ "ok": true }))
+            })
+        }
+        (Method::Post, "/api/reale/auto") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let cfg = PathBuf::from(&m);
+                let on = v["autoEsegui"].as_bool().unwrap_or(false);
+                let confirmed = v["conferma"].as_bool() == Some(true)
+                    || matches!(v["conferma"].as_str(), Some("AUTO") | Some("SI"));
+                let msg = crate::live::with_state_mut(&cfg, |s| {
+                    if on {
+                        if !crate::broker::has_keys(&s.broker) {
+                            return Err("inserisci prima le chiavi API del conto".into());
+                        }
+                        let real = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
+                        crate::live::validate_auto_exec_limits(s, real, confirmed)?;
+                        s.auto_esegui = true;
+                        Ok(format!(
+                            "AUTO-ESECUZIONE attivata su {} ({})",
+                            s.broker,
+                            if real { "soldi veri" } else { "conto di prova" }
+                        ))
+                    } else {
+                        s.auto_esegui = false;
+                        Ok("auto-esecuzione disattivata (torna ad approvazione manuale)".to_string())
+                    }
+                })?;
+                lock_state(&state).bot.log("reale", &m, msg);
+                Ok(json!({ "ok": true, "autoEsegui": on }))
             })
         }
         (Method::Post, "/api/reale/proponi") => {

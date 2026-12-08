@@ -105,7 +105,9 @@ export async function mount(root, { signal } = {}) {
 
       out.push(h('div', { class: `banner ${d.attivo ? (d.soldiVeri ? 'banner-danger' : 'banner-warn') : 'banner-info'}` },
         h('span', { text: d.attivo
-          ? (d.soldiVeri ? `Conto ${b.nome} ATTIVO con soldi veri${real ? '' : ' (nessun ordine finché sei in SIMULAZIONE)'}.` : `Conto di prova ${b.nome} attivo: nessun soldo vero.`)
+          ? (d.soldiVeri
+            ? `Conto ${b.nome} ATTIVO con soldi veri${d.autoEsegui ? ' · AUTO-ESECUZIONE ATTIVA (senza approvazione manuale)' : ''}${real ? '' : ' (nessun ordine finché sei in SIMULAZIONE)'}.`
+            : `Conto di prova ${b.nome} attivo${d.autoEsegui ? ' · AUTO-ESECUZIONE ATTIVA' : ''}: nessun soldo vero.`)
           : `Conto di ${m.nome} non attivo: il bot non prepara ordini per questo mercato.` })));
 
       if (d.notaCalendario) {
@@ -292,35 +294,68 @@ export async function mount(root, { signal } = {}) {
 
       // ---- attivazione ----
       const mode = card('Attivazione del conto');
-      mode.body.append(h('p', { class: 'muted', text: d.soldiVeri
-        ? 'Con il conto attivo il bot, dopo ogni ciclo, prepara gli ordini per allineare il conto vero al suo portafoglio. Nessun ordine parte senza la tua approvazione qui sotto, e solo in modalità REALE.'
-        : 'Conto di prova: puoi provare tutto il percorso (ordini, esecuzioni, posizioni) senza soldi veri. È il passo consigliato prima del conto reale.' }),
-      h('div', { class: 'form-actions' },
-        d.attivo
-          ? btn('Disattiva il conto', async () => { try { await post('/api/reale/modalita', { m: file, attivo: false }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')
-          : btn(d.soldiVeri ? 'Attiva il conto (SOLDI VERI)' : 'Attiva il conto di prova', async () => {
-            let conferma = false;
-            if (d.soldiVeri) {
-              const r = await openModal({
-                title: 'Sei sicuro?',
-                text: `Vuoi attivare il conto con soldi veri su ${b.nome}? Gli ordini che approverai useranno soldi veri fino al budget impostato. I risultati passati e simulati non garantiscono quelli futuri.`,
-                actions: [{ id: 'cancel', label: 'No', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Sì', kind: 'danger' }],
-              });
-              if (!r) return;
-              conferma = true;
-            }
-            try { await post('/api/reale/modalita', { m: file, attivo: true, conferma }); toast('Conto attivato.', 'warn'); load(); } catch { /* errore mostrato */ }
-          }, d.soldiVeri ? 'btn-danger' : 'btn-primary'),
-        btn('Kill-Switch del conto', async () => {
-          if (!(await confirmModal({ title: 'Kill-Switch del conto reale', text: 'Disattiva il conto, annulla tutti gli ordini aperti presso il broker e cancella le proposte. Le posizioni restano come sono.', confirmLabel: 'Ferma tutto', danger: true }))) return;
-          try { const r = await post('/api/reale/kill', { m: file }); toast(r.messaggio, 'warn'); load(); } catch { /* errore mostrato */ }
-        }, 'btn-danger')));
+      mode.body.append(
+        h('p', { class: 'muted', text: d.soldiVeri
+          ? 'Con il conto attivo il bot, dopo ogni ciclo, prepara gli ordini per allineare il conto vero al suo portafoglio. Di default richiede la tua approvazione qui sotto; puoi abilitare qui sotto l\'auto-esecuzione automatica (solo in modalità REALE, sempre protetta dai limiti di rischio).'
+          : 'Conto di prova: puoi provare tutto il percorso (ordini, esecuzioni, posizioni, e anche l\'auto-esecuzione automatica) senza soldi veri. È il passo consigliato prima del conto reale.' }),
+        h('div', { class: 'hint', text: `Modalità invio ordini: ${d.autoEsegui ? 'AUTOMATICA (senza approvazione manuale a ogni ciclo del bot)' : 'MANUALE (richiede la tua approvazione)'}.` }),
+        h('div', { class: 'form-actions' },
+          d.attivo
+            ? btn('Disattiva il conto', async () => { try { await post('/api/reale/modalita', { m: file, attivo: false }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')
+            : btn(d.soldiVeri ? 'Attiva il conto (SOLDI VERI)' : 'Attiva il conto di prova', async () => {
+              let conferma = false;
+              if (d.soldiVeri) {
+                const r = await openModal({
+                  title: 'Sei sicuro?',
+                  text: `Vuoi attivare il conto con soldi veri su ${b.nome}? Gli ordini che approverai (o in auto-esecuzione se la attivi) useranno soldi veri fino al budget impostato. I risultati passati e simulati non garantiscono quelli futuri.`,
+                  actions: [{ id: 'cancel', label: 'No', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Sì', kind: 'danger' }],
+                });
+                if (!r) return;
+                conferma = true;
+              }
+              try { await post('/api/reale/modalita', { m: file, attivo: true, conferma }); toast('Conto attivato.', 'warn'); load(); } catch { /* errore mostrato */ }
+            }, d.soldiVeri ? 'btn-danger' : 'btn-primary'),
+          d.attivo && d.autoEsegui
+            ? btn('Disattiva auto-esecuzione', async () => {
+              try { await post('/api/reale/auto', { m: file, autoEsegui: false }); toast('Auto-esecuzione disattivata: torna approvazione manuale.', 'info'); load(); } catch { /* errore mostrato */ }
+            }, 'btn-ghost')
+            : (d.attivo ? btn('Attiva auto-esecuzione (senza approvazione)', async () => {
+              if (d.soldiVeri) {
+                if (!(d.budget > 0 && d.maxOrdine > 0 && d.maxOrdiniGiorno > 0)) {
+                  toast('Su soldi veri imposta e salva prima: Budget massimo, Importo massimo per ordine e Ordini massimi al giorno.', 'warn');
+                  return;
+                }
+                const r = await openModal({
+                  title: `Attivare AUTO-ESECUZIONE con SOLDI VERI su ${b.nome}?`,
+                  text: `A ogni ciclo del bot (quando AEGIS è in REALE), gli ordini validi partiranno AUTOMATICAMENTE senza chiederti conferma.\n\nLimiti attivi: Budget ${money(d.budget, cur)}, Max ordine ${money(d.maxOrdine, cur)}, Max ${d.maxOrdiniGiorno} ordini/giorno.\nProtezioni sempre attive: Fat-Finger (±${num((d.maxPriceDevPct ?? 0.08) * 100, 1)}%), Anti-duplicato (${d.duplicateWindowSec}s), VETO-AI, Circuit Breaker giornaliero (-${num((d.maxDailyLossPct ?? 0.05) * 100, 1)}%), Radar Shock ≥ 75 e Kill-Switch.`,
+                  fields: [{ name: 'conf', label: 'Scrivi AUTO per confermare', value: '', placeholder: 'AUTO' }],
+                  validate: v => (String(v.conf || '').trim().toUpperCase() !== 'AUTO' ? 'Scrivi esattamente AUTO per confermare.' : null),
+                  actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Attiva AUTO-ESECUZIONE', kind: 'danger' }],
+                });
+                if (!r) return;
+                try { await post('/api/reale/auto', { m: file, autoEsegui: true, conferma: 'AUTO' }); toast('Auto-esecuzione attivata.', 'warn'); load(); } catch { /* errore mostrato */ }
+              } else {
+                if (!(await confirmModal({
+                  title: `Attivare auto-esecuzione su ${b.nome}?`,
+                  text: 'A ogni ciclo del bot (in modalità REALE), gli ordini sul conto di prova partiranno automaticamente senza approvazione manuale. Tutti i guard di sicurezza restano attivi.',
+                  confirmLabel: 'Attiva AUTO',
+                }))) return;
+                try { await post('/api/reale/auto', { m: file, autoEsegui: true, conferma: true }); toast('Auto-esecuzione attivata sul conto di prova.', 'success'); load(); } catch { /* errore mostrato */ }
+              }
+            }, d.soldiVeri ? 'btn-danger' : 'btn-primary') : null),
+          btn('Kill-Switch del conto', async () => {
+            if (!(await confirmModal({ title: 'Kill-Switch del conto reale', text: 'Disattiva il conto, spegne l\'auto-esecuzione, annulla tutti gli ordini aperti presso il broker e cancella le proposte. Le posizioni restano come sono.', confirmLabel: 'Ferma tutto', danger: true }))) return;
+            try { const r = await post('/api/reale/kill', { m: file }); toast(r.messaggio, 'warn'); load(); } catch { /* errore mostrato */ }
+          }, 'btn-danger')));
       out.push(mode.el);
 
       // ---- ordini da approvare ----
       const prop = card(`Ordini da approvare (${d.proposte.length})`, { actions: [btn('Calcola gli ordini', async () => {
         try { const r = await post('/api/reale/proponi', { m: file }, { timeoutMs: 90000 }); toast(r.proposte ? `${r.proposte} ordini proposti.` : 'Il conto è già allineato al bot.', 'info'); load(); } catch { /* errore mostrato */ }
       }, 'btn-ghost')] });
+      if (d.autoEsegui) {
+        prop.body.append(h('div', { class: 'hint warn', text: 'Auto-esecuzione attiva: gli ordini validi partono automaticamente a ogni ciclo del bot; qui compaiono solo proposte bloccate (VETO-AI / Fat-Finger / Circuit-Breaker / Shock) o calcolate manualmente.' }));
+      }
       const radarBanner = h('div');
       prop.body.append(radarBanner);
       if (d.proposte.length) {

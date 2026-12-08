@@ -38,9 +38,13 @@ pub struct Record {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LiveState {
+    #[serde(default)]
     pub broker: String,
     /// Modalita' reale attiva (senza, gli ordini non possono essere approvati).
     pub attivo: bool,
+    /// Esecuzione automatica senza approvazione manuale nei cicli del bot (opt-in esplicito).
+    #[serde(default)]
+    pub auto_esegui: bool,
     /// Massimo capitale che il bot puo' gestire sul conto (0 = tutto il conto).
     pub budget: f64,
     /// Importo massimo di un singolo ordine (0 = nessun limite oltre al budget).
@@ -94,6 +98,7 @@ impl Default for LiveState {
         Self {
             broker: String::new(),
             attivo: false,
+            auto_esegui: false,
             budget: 0.0,
             max_ordine: 0.0,
             max_ordini_giorno: 0,
@@ -228,6 +233,17 @@ pub fn preflight(cfg: &Path) -> Value {
     );
     let (k_st, k_det) = crate::kaira_ai::preflight_summary(&cfg_str);
     add("KAIRA AI Mind", &k_st, k_det);
+
+    let real_money = broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
+    add(
+        "Esecuzione ordini",
+        if s.auto_esegui && real_money { "warn" } else { "ok" },
+        if s.auto_esegui {
+            "AUTOMATICA (senza approvazione manuale; tutti i limiti, Fat-Finger, VETO-AI e Radar Shock restano attivi)".into()
+        } else {
+            "Approvazione manuale richiesta per ogni ordine".into()
+        },
+    );
 
     if let Ok(st_cfg) = crate::config::Settings::load(cfg) {
         let bl_n = st_cfg.universe.blacklist.len();
@@ -797,11 +813,52 @@ pub fn reject(cfg: &Path, ids: &[String]) -> Result<(), String> {
     save(cfg, &s)
 }
 
+/// Seleziona gli ID delle proposte eseguibili automaticamente dal bot.
+/// - Le vendite (`VENDI`) vengono sempre incluse (anche in shock di mercato).
+/// - Gli acquisti (`COMPRA`) vengono esclusi se `radar_tensione >= 75` (SHOCK CRITICO).
+/// - `VETO-AI`, `FAT-FINGER`, `CIRCUIT-BREAKER` non vengono mai inclusi.
+pub fn select_auto_exec_ids(proposte: &[Proposal], radar_tensione: u64) -> (Vec<String>, usize) {
+    let mut ids = Vec::new();
+    let mut skipped_buys = 0usize;
+    for p in proposte {
+        if p.lato == "VENDI" {
+            ids.push(p.id.clone());
+        } else if p.lato == "COMPRA" {
+            if radar_tensione < 75 {
+                ids.push(p.id.clone());
+            } else {
+                skipped_buys += 1;
+            }
+        }
+    }
+    (ids, skipped_buys)
+}
+
+/// Valida prerequisiti e limiti di sicurezza prima di abilitare l'auto-esecuzione.
+pub fn validate_auto_exec_limits(s: &LiveState, real_money: bool, confirmed: bool) -> Result<(), String> {
+    if !s.attivo {
+        return Err("attiva prima il conto in 'Attivazione del conto'".into());
+    }
+    if s.broker.is_empty() {
+        return Err("nessun broker configurato per questo mercato".into());
+    }
+    if real_money {
+        if !confirmed {
+            return Err("conferma esplicita richiesta per abilitare l'auto-esecuzione con soldi veri".into());
+        }
+        if !(s.budget > 0.0 && s.max_ordine > 0.0 && s.max_ordini_giorno > 0) {
+            return Err("su conto con soldi veri devi prima salvare Budget massimo > 0, Importo massimo per ordine > 0 e Ordini massimi al giorno > 0".into());
+        }
+    }
+    Ok(())
+}
+
 /// Kill-switch del conto reale: disattiva subito la modalita' reale, segnala `KILL_SIGNAL` e annulla gli ordini aperti.
 pub fn kill(cfg: &Path) -> Result<String, String> {
     KILL_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
     let broker_name = with_state_mut(cfg, |s| {
         s.attivo = false;
+        s.auto_esegui = false;
         s.proposte.clear();
         Ok(s.broker.clone())
     })?;
@@ -857,7 +914,7 @@ pub fn status(cfg: &Path) -> Value {
         .map(|p| st_cfg.costs.fee(p.importo))
         .sum();
     json!({
-        "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
+        "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "autoEsegui": s.auto_esegui, "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
         "duplicateWindowSec": s.duplicate_window_sec, "limitCollarBps": s.limit_collar_bps,
         "maxPriceDevPct": s.max_price_dev_pct, "maxDataAgeDays": s.max_data_age_days,
         "maxDailyLossPct": s.max_daily_loss_pct,
@@ -1035,5 +1092,60 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(state_path(&tmp));
+    }
+
+    #[test]
+    fn auto_exec_defaults_off_and_resets_on_kill() {
+        let tmp = std::env::temp_dir().join(format!("aegis_test_autokill_{}.toml", std::process::id()));
+        std::fs::write(&tmp, "capital = 1000.0\n").unwrap();
+        let def = LiveState::default();
+        assert!(!def.auto_esegui);
+
+        let st = LiveState { broker: "alpaca_paper".into(), attivo: true, auto_esegui: true, ..Default::default() };
+        save(&tmp, &st).unwrap();
+        let _ = kill(&tmp);
+        let after = load(&tmp);
+        assert!(!after.attivo);
+        assert!(!after.auto_esegui);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(state_path(&tmp));
+    }
+
+    #[test]
+    fn select_auto_exec_ids_skips_blocked_and_buys_in_shock() {
+        let props = vec![
+            Proposal { id: "1-SELL".into(), lato: "VENDI".into(), titolo: "ENI.MI".into(), ..Default::default() },
+            Proposal { id: "2-BUY".into(), lato: "COMPRA".into(), titolo: "AAPL".into(), ..Default::default() },
+            Proposal { id: "3-VETO".into(), lato: "VETO-AI".into(), titolo: "NVDA".into(), ..Default::default() },
+            Proposal { id: "4-FF".into(), lato: "FAT-FINGER".into(), titolo: "MSFT".into(), ..Default::default() },
+            Proposal { id: "5-CB".into(), lato: "CIRCUIT-BREAKER".into(), titolo: "META".into(), ..Default::default() },
+        ];
+        let (ids_ok, skip_ok) = select_auto_exec_ids(&props, 30);
+        assert_eq!(ids_ok, vec!["1-SELL", "2-BUY"]);
+        assert_eq!(skip_ok, 0);
+
+        let (ids_shock, skip_shock) = select_auto_exec_ids(&props, 75);
+        assert_eq!(ids_shock, vec!["1-SELL"]);
+        assert_eq!(skip_shock, 1);
+    }
+
+    #[test]
+    fn validate_auto_exec_limits_enforces_guards_on_real_money() {
+        let mut s = LiveState { broker: "bitvavo".into(), attivo: false, ..Default::default() };
+        assert!(validate_auto_exec_limits(&s, true, true).is_err());
+
+        s.attivo = true;
+        // Paper/demo: ammesso anche senza limiti espliciti se attivo
+        assert!(validate_auto_exec_limits(&s, false, true).is_ok());
+
+        // Soldi veri: richiede conferma e tutti e 3 i limiti > 0
+        assert!(validate_auto_exec_limits(&s, true, false).is_err());
+        assert!(validate_auto_exec_limits(&s, true, true).is_err());
+        s.budget = 100.0;
+        s.max_ordine = 35.0;
+        assert!(validate_auto_exec_limits(&s, true, true).is_err());
+        s.max_ordini_giorno = 5;
+        assert!(validate_auto_exec_limits(&s, true, true).is_ok());
     }
 }
