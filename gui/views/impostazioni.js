@@ -147,7 +147,9 @@ export async function mount(root, { signal } = {}) {
   const loadInfo = () => loadInto(aboutCard.body, () => get('/api/info', opts), i => {
     secCard.body.replaceChildren(
       h('ul', { class: 'plain-list' },
-        h('li', { text: `AEGIS risponde solo da questo PC (http://127.0.0.1:${i.porta}): nessun altro dispositivo della rete può collegarsi.` }),
+        h('li', { text: i.tailscaleUrl
+          ? `AEGIS risponde localmente (http://127.0.0.1:${i.porta}) e sulla tua rete Tailscale (${i.tailscaleUrl}): la LAN locale resta chiusa.`
+          : `AEGIS risponde solo da questo PC (http://127.0.0.1:${i.porta}): nessun altro dispositivo della rete può collegarsi.` }),
         h('li', { text: 'Ogni comando della pagina richiede il codice segreto della sessione, che cambia a ogni avvio: un altro sito aperto nel browser non può comandare AEGIS.' }),
         h('li', { text: `Le chiavi API dei broker sono cifrate con la protezione dati di Windows, legate al tuo utente, in ${i.chiavi}.` }),
         h('li', { text: 'Gli ordini reali partono solo in modalità REALE, con il conto attivato e dopo la tua approvazione; il Kill-Switch annulla gli ordini aperti.' })),
@@ -181,6 +183,7 @@ export async function mount(root, { signal } = {}) {
       h('dl', { class: 'kv' },
         h('dt', { text: 'Modalità' }), h('dd', { text: i.modo === 'reale' ? 'REALE' : 'SIMULAZIONE' }),
         h('dt', { text: 'Indirizzo' }), h('dd', { text: `http://127.0.0.1:${i.porta}` }),
+        ...(i.tailscaleUrl ? [h('dt', { text: 'Accesso Tailscale' }), h('dd', { text: i.tailscaleUrl })] : []),
         h('dt', { text: 'Cartella dei dati' }), h('dd', { text: i.cartella }),
         h('dt', { text: 'Mercati' }), h('dd', { text: marketList().map(m => `${m.nome} (${m.file})`).join(', ') })),
     ];
