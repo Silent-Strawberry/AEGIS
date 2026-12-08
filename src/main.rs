@@ -773,8 +773,12 @@ fn real_main() -> Result<(), String> {
     if matches!(a.cmd.as_str(), "server" | "gui" | "interfaccia") {
         goto_home(); // prima di cercare/creare aegis.toml nella cartella corrente
     }
+    let explicit_cfg = a.opt.contains_key("config");
     let cfg: PathBuf = a.opt.get("config").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("aegis.toml"));
     if !cfg.exists() {
+        if explicit_cfg {
+            return Err(format!("file di configurazione non trovato: {}", cfg.display()));
+        }
         Settings::default().save(&cfg)?;
         eprintln!("Creato {} con i valori predefiniti.", cfg.display());
     }
