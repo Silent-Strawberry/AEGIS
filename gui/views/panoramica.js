@@ -173,8 +173,8 @@ export async function mount(root, { signal } = {}) {
       const dd = vals[vals.length - 1] / Math.max(...vals) - 1;
       if (dd <= -0.1) add('warn', 'alert-triangle', `Il conto simulato è ${pct(-dd, 1)} sotto il suo massimo.`);
     }
-    if (realState?.proposte?.length) add('warn', 'wallet', `${realState.proposte.length} ordini del conto reale aspettano la tua approvazione in Impostazioni conti.`);
-    if (real && realState && !realState.attivo) add('info', 'wallet', `Modalità REALE, ma il conto reale di ${marketName()} non è attivo: nessun ordine verrà preparato.`);
+    if (realState?.proposteCount) add('warn', 'wallet', `${realState.proposteCount} ordini del conto reale aspettano la tua approvazione in Impostazioni conti.`);
+    if (real && realState && !realState.attivo) add('info', 'wallet', `Modalità REALE, ma nessun account reale di ${marketName()} è attivo: nessun ordine verrà preparato.`);
     if (radarData?.tensione >= 50) add('loss', 'alert-triangle', `Radar ${radarData.stato} (${radarData.tensione}/100): ${radarData.suggerimento}`);
     for (const v of (radarData?.kairaVeti ?? []).slice(0, 3)) {
       add('loss', 'alert-triangle', `VETO KAIRA AI su ${v.symbol}: ${v.thesis || 'rischio elevato segnalato'}`);
@@ -271,22 +271,28 @@ export async function mount(root, { signal } = {}) {
   }
   async function loadReal() {
     if (!real) { realBox.replaceChildren(); return; }
-    // in REALE: stato del conto reale di ogni mercato con le chiavi inserite
-    const rows = await Promise.all(marketList().map(async m => {
-      try { return { m, d: await get(`/api/reale?m=${encodeURIComponent(m.file)}`, { quiet: true, signal, timeoutMs: 60000 }) }; } catch { return { m, d: null }; }
-    }));
-    realState = rows.find(r => r.m.file === market())?.d ?? null;
-    const c = card('Conti reali');
-    c.body.append(table([
-      { label: 'Mercato', value: r => r.m.nome },
-      { label: 'Conto', value: r => r.d?.brokers?.find(b => b.id === r.d.broker)?.nome ?? '—' },
-      { label: 'Stato', value: r => (!r.d ? '—' : h('span', { class: r.d.attivo ? (r.d.soldiVeri ? 'loss' : 'warn') : 'muted', text: r.d.attivo ? `${r.d.soldiVeri ? 'ATTIVO (soldi veri)' : 'ATTIVO (conto di prova)'}${r.d.autoEsegui ? ' · AUTO' : ''}` : 'non attivo' })) },
-      { label: 'Valore', num: true, value: r => (r.d?.conto?.ok ? money(r.d.conto.valore, r.d.conto.valuta) : r.d?.conto?.errore ? 'errore' : '—') },
-      { label: 'Ordini da approvare', num: true, value: r => (r.d ? String(r.d.proposte?.length ?? 0) : '—') },
-    ], rows));
-    c.body.append(h('div', { class: 'form-actions' }, h('a', { class: 'btn btn-primary', attrs: { href: '#/conti' }, text: 'Vai a Impostazioni conti' })));
-    realBox.replaceChildren(c.el);
-    paintAlerts();
+    // in REALE: stato di tutti gli account configurati su ogni mercato
+    try {
+      const resp = await get('/api/reale/tutti', { quiet: true, signal, timeoutMs: 60000 });
+      const rows = resp.conti ?? [];
+      const curRows = rows.filter(r => r.file === market());
+      realState = {
+        attivo: curRows.some(r => r.attivo),
+        proposteCount: curRows.reduce((s, r) => s + (r.proposte ?? 0), 0),
+      };
+      const c = card('Conti reali');
+      c.body.append(table([
+        { label: 'Mercato', value: r => r.mercato },
+        { label: 'Account', value: r => r.nome },
+        { label: 'Broker', value: r => r.brokerNome ?? r.broker ?? '—' },
+        { label: 'Stato', value: r => h('span', { class: r.attivo ? (r.soldiVeri ? 'loss' : 'warn') : 'muted', text: r.attivo ? `${r.soldiVeri ? 'ATTIVO (soldi veri)' : 'ATTIVO (conto di prova)'}${r.autoEsegui ? ' · AUTO' : ''}` : 'non attivo' }) },
+        { label: 'Valore', num: true, value: r => (r.conto?.ok ? money(r.conto.valore, r.conto.valuta) : r.conto?.errore ? 'errore' : '—') },
+        { label: 'Ordini da approvare', num: true, value: r => String(r.proposte ?? 0) },
+      ], rows));
+      c.body.append(h('div', { class: 'form-actions' }, h('a', { class: 'btn btn-primary', attrs: { href: '#/conti' }, text: 'Vai a Impostazioni conti' })));
+      realBox.replaceChildren(c.el);
+      paintAlerts();
+    } catch { /* errore silenzioso */ }
   }
 
   async function loadRep() {

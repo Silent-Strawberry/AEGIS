@@ -575,7 +575,9 @@ fn protections(st: &Settings) -> Vec<String> {
 
 pub fn settings_json(cfg: &Path) -> Result<Value, String> {
     let st = Settings::load(cfg)?;
-    let live = crate::live::load(cfg);
+    let first_acct = crate::live::resolve_account_id(cfg, None, false)
+        .unwrap_or_else(|_| crate::live::DEFAULT_ACCOUNT_ID.to_string());
+    let live = crate::live::load_for(cfg, &first_acct);
     let rep = crate::bot::read_report(cfg);
     Ok(json!({
         "file": cfg.to_string_lossy(), "capitale": st.capital, "valuta": if st.base_currency.is_empty() { "USD".to_string() } else { st.base_currency.to_uppercase() },
@@ -625,6 +627,8 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             set_toml(cfg, "", "capital", &format!("{c:?}"))
         }
         "limiti" => {
+            let acct_req = body["account"].as_str().or_else(|| v["account"].as_str());
+            let acct = crate::live::resolve_account_id(cfg, acct_req, true)?;
             let budget = num_in(v, "budget", 0.0, 1e9, "Budget massimo")?;
             let max_ordine = num_in(v, "maxOrdine", 0.0, 1e9, "Importo massimo per ordine")?;
             let max_ordini_giorno = num_in(v, "maxOrdiniGiorno", 0.0, 1000.0, "Ordini massimi al giorno")? as u32;
@@ -633,7 +637,7 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             let max_price_dev_pct = if v.get("maxPriceDevPct").is_some() { Some(num_in(v, "maxPriceDevPct", 0.0, 0.5, "Guardia Fat-Finger (%)")?) } else { None };
             let max_data_age_days = if v.get("maxDataAgeDays").is_some() { Some(num_in(v, "maxDataAgeDays", 0.0, 365.0, "Eta' massima dati (giorni)")? as i64) } else { None };
             let max_daily_loss_pct = if v.get("maxDailyLossPct").is_some() { Some(num_in(v, "maxDailyLossPct", 0.0, 0.5, "Circuit Breaker perdita giornaliera (%)")?) } else { None };
-            crate::live::with_state_mut(cfg, |s| {
+            crate::live::with_state_mut_for(cfg, &acct, |s| {
                 s.budget = budget;
                 s.max_ordine = max_ordine;
                 s.max_ordini_giorno = max_ordini_giorno;
