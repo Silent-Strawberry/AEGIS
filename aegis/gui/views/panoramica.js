@@ -358,7 +358,7 @@ export async function mount(root, { signal } = {}) {
       title: real ? 'Avviare il bot?' : 'Avviare il bot (in simulazione)?',
       text: `Il bot gestirà: ${withSim.map(m => m.nome).join(', ')}. Ad ogni ciclo aggiorna i dati e fa avanzare la simulazione.${real ? ' Per i conti reali attivi prepara gli ordini, che partono solo se li approvi.' : ' Nessun ordine reale.'}`,
       fields: [{ name: 'intervallo', label: 'Un ciclo ogni (minuti)', value: String(bot?.intervalloMinuti ?? 30) }],
-      validate: v => (!(Number(v.intervallo) >= 5) ? 'Almeno 5 minuti.' : null),
+      validate: v => (!(Number(v.intervallo) >= 1) ? 'Almeno 1 minuto.' : null),
       actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Avvia', kind: 'primary' }],
     });
     if (!r) return;

@@ -48,7 +48,7 @@ export async function mount(root, { signal } = {}) {
       c.file = m.file;
       return c;
     });
-    const every = select([['5', '5 minuti'], ['15', '15 minuti'], ['30', '30 minuti'], ['60', '1 ora'], ['240', '4 ore'], ['1440', '1 giorno']].map(([v, l]) => ({ value: v, label: l })), String(b.intervalloMinuti ?? 30));
+    const every = select([['1', '1 minuto'], ['5', '5 minuti'], ['15', '15 minuti'], ['30', '30 minuti'], ['60', '1 ora'], ['240', '4 ore'], ['1440', '1 giorno']].map(([v, l]) => ({ value: v, label: l })), String(b.intervalloMinuti ?? 30));
     const start = async () => {
       const files = checks.filter(c => c.input.checked && !c.input.disabled).map(c => c.file);
       if (!files.length) { toast('Scegli almeno un mercato con una simulazione avviata.', 'warn'); return; }

@@ -330,15 +330,15 @@ export async function mount(root, { signal } = {}) {
 
       // ---- budget e limiti ----
       const lim = card('Budget, limiti di rischio ed esecuzione');
-      const autoLim = checkbox('Adatta automaticamente i limiti al capitale del conto', Boolean(d.autoLimiti));
+      const autoLim = checkbox('Adatta automaticamente il budget al capitale del conto', Boolean(d.autoLimiti));
       const autoBudgetPct = textInput({ value: d.autoBudgetPct !== undefined ? inputNumber(Math.round(d.autoBudgetPct * 1000) / 10, 1) : '100', placeholder: '100', inputmode: 'decimal' });
-      const autoMaxOrdPct = textInput({ value: d.autoMaxOrdinePct !== undefined ? inputNumber(Math.round(d.autoMaxOrdinePct * 1000) / 10, 1) : '35', placeholder: '35', inputmode: 'decimal' });
-      const budget = textInput({ value: d.budget ? inputNumber(d.budget, 2) : '', placeholder: 'tutto il conto', inputmode: 'decimal' });
-      const maxOrd = textInput({ value: d.maxOrdine ? inputNumber(d.maxOrdine, 2) : '', placeholder: 'nessun limite', inputmode: 'decimal' });
-      const maxDay = textInput({ value: d.maxOrdiniGiorno ? String(d.maxOrdiniGiorno) : '', placeholder: 'nessun limite', inputmode: 'numeric' });
+      const autoMaxOrdPct = textInput({ value: d.autoMaxOrdinePct ? inputNumber(Math.round(d.autoMaxOrdinePct * 1000) / 10, 1) : '', placeholder: '0 = illimitato (fino al budget)', inputmode: 'decimal' });
+      const budget = textInput({ value: d.budget ? inputNumber(d.budget, 2) : '', placeholder: '0 = tutto il conto', inputmode: 'decimal' });
+      const maxOrd = textInput({ value: d.maxOrdine ? inputNumber(d.maxOrdine, 2) : '', placeholder: '0 = illimitato', inputmode: 'decimal' });
+      const maxDay = textInput({ value: d.maxOrdiniGiorno ? String(d.maxOrdiniGiorno) : '', placeholder: '0 = illimitato', inputmode: 'numeric' });
       const syncAutoFields = () => {
         const on = autoLim.input.checked;
-        budget.disabled = on; maxOrd.disabled = on; maxDay.disabled = on;
+        budget.disabled = on; maxOrd.disabled = on;
         autoBudgetPct.disabled = !on; autoMaxOrdPct.disabled = !on;
       };
       autoLim.input.addEventListener('change', syncAutoFields);
@@ -351,15 +351,15 @@ export async function mount(root, { signal } = {}) {
       const n = el => { const t = el.value.trim(); if (!t) return 0; const v = parseNumber(t); return v === null ? Number.NaN : v; };
       lim.body.append(
         autoLim,
-        h('div', { class: 'hint', text: 'Con i limiti automatici attivi, AEGIS adegua Budget massimo, Importo massimo per ordine e Ordini/giorno al saldo reale del conto a ogni aggiornamento e ciclo del bot (anche in caso di depositi, prelievi o guadagni/perdite).' }),
+        h('div', { class: 'hint', text: 'Con il budget automatico attivo, AEGIS adegua il capitale gestibile al saldo reale del conto a ogni aggiornamento e ciclo del bot (anche in caso di depositi, prelievi o guadagni/perdite), senza imporre tetti artificiali al numero di ordini.' }),
         h('div', { class: 'form-grid' },
           field('Quota capitale usabile dal bot (%)', autoBudgetPct, 'Percentuale del valore del conto assegnata al bot (5%–100%, default 100%).'),
-          field('Max per singolo ordine (% del budget)', autoMaxOrdPct, 'Limite massimo per singolo acquisto in % del budget (5%–100%, default 35%).'),
-          field(`Budget massimo per il bot (${cur})`, budget, 'Il bot non userà mai più di questo importo sul conto.'),
-          field(`Importo massimo per ordine (${cur})`, maxOrd, 'Gli ordini più grandi vengono rifiutati invece di partire.'),
-          field('Ordini massimi al giorno', maxDay, 'Oltre questo numero gli ordini del giorno vengono rifiutati.'),
+          field('Max per singolo ordine (% del budget)', autoMaxOrdPct, '0 = illimitato (fino al budget, consigliato). Oppure tra 5% e 100%.'),
+          field(`Budget massimo per il bot (${cur})`, budget, '0 = tutto il conto disponibile. Se impostato, il bot non userà più di questo importo.'),
+          field(`Importo massimo per ordine (${cur})`, maxOrd, '0 = illimitato (nessun limite oltre al budget).'),
+          field('Ordini massimi al giorno', maxDay, '0 = illimitato (nessun limite giornaliero al numero di ordini).'),
           field('Collar ordine Limit (punti base)', collar, '0 = ordine a mercato. Es. 35 = ordine Limit ±0,35% dal prezzo di riferimento (protegge dallo slippage).'),
-          field('Anti-duplicato ordini (secondi)', dupWin, 'Blocca l\'invio duplicato dello stesso ordine entro N secondi (default 300s).'),
+          field('Anti-duplicato ordini (secondi)', dupWin, 'Blocca l\'invio duplicato dello stesso ordine entro N secondi (default 300s, 0 = spento).'),
           field('Guardia Fat-Finger (deviazione max %)', fatFinger, 'Blocca una proposta se il prezzo broker diverge oltre ±X% dal riferimento (default 8%, 0 = spento).'),
           field('Stale Data Guard (età max dati, giorni)', staleDays, 'Blocca nuove proposte se l\'ultimo dato storico è più vecchio di N giorni (default 5g, 0 = spento).'),
           field('Circuit Breaker perdita giornaliera (%)', dailyLoss, 'Blocca nuovi acquisti se il conto perde oltre -X% nella giornata (default 5%, 0 = spento).')),
@@ -373,8 +373,8 @@ export async function mount(root, { signal } = {}) {
             maxDataAgeDays: n(staleDays), maxDailyLossPct: n(dailyLoss) / 100,
           };
           if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec, v.maxPriceDevPct, v.maxDataAgeDays, v.maxDailyLossPct].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
-          if (v.autoLimiti && (!(v.autoBudgetPct >= 0.05 && v.autoBudgetPct <= 1.0) || !(v.autoMaxOrdinePct >= 0.05 && v.autoMaxOrdinePct <= 1.0))) {
-            toast('Le percentuali automatiche devono essere comprese tra 5% e 100%.', 'warn');
+          if (v.autoLimiti && (!(v.autoBudgetPct >= 0.05 && v.autoBudgetPct <= 1.0) || !(v.autoMaxOrdinePct === 0 || (v.autoMaxOrdinePct >= 0.05 && v.autoMaxOrdinePct <= 1.0)))) {
+            toast('La quota capitale deve essere 5%–100% e il max ordine deve essere 0 (illimitato) oppure 5%–100%.', 'warn');
             return;
           }
           try { await post('/api/impostazioni', { m: file, account: acctId, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
@@ -452,13 +452,12 @@ export async function mount(root, { signal } = {}) {
             }, 'btn-ghost')
             : (d.attivo ? btn('Attiva auto-esecuzione (senza approvazione)', async () => {
               if (d.soldiVeri) {
-                if (!(d.budget > 0 && d.maxOrdine > 0 && d.maxOrdiniGiorno > 0)) {
-                  toast('Su soldi veri imposta e salva prima: Budget massimo, Importo massimo per ordine e Ordini massimi al giorno.', 'warn');
-                  return;
-                }
+                const bTxt = d.budget > 0 ? money(d.budget, cur) : 'tutto il conto';
+                const moTxt = d.maxOrdine > 0 ? money(d.maxOrdine, cur) : 'illimitato';
+                const mdTxt = d.maxOrdiniGiorno > 0 ? `${d.maxOrdiniGiorno} ordini/giorno` : 'illimitato';
                 const r = await openModal({
                   title: `Attivare AUTO-ESECUZIONE con SOLDI VERI su ${b.nome} (${acctNome})?`,
-                  text: `A ogni ciclo del bot (quando AEGIS è in REALE), gli ordini validi partiranno AUTOMATICAMENTE senza chiederti conferma.\n\nLimiti attivi: Budget ${money(d.budget, cur)}, Max ordine ${money(d.maxOrdine, cur)}, Max ${d.maxOrdiniGiorno} ordini/giorno.\nProtezioni sempre attive: Fat-Finger (±${num((d.maxPriceDevPct ?? 0.08) * 100, 1)}%), Anti-duplicato (${d.duplicateWindowSec}s), VETO-AI, Circuit Breaker giornaliero (-${num((d.maxDailyLossPct ?? 0.05) * 100, 1)}%), Radar Shock ≥ 75 e Kill-Switch.`,
+                  text: `A ogni ciclo del bot (quando AEGIS è in REALE), gli ordini validi partiranno AUTOMATICAMENTE senza chiederti conferma.\n\nLimiti attivi: Budget ${bTxt}, Max ordine ${moTxt}, Max/giorno: ${mdTxt}.\nProtezioni sempre attive: Fat-Finger (±${num((d.maxPriceDevPct ?? 0.08) * 100, 1)}%), Anti-duplicato (${d.duplicateWindowSec}s), VETO-AI, Circuit Breaker giornaliero (-${num((d.maxDailyLossPct ?? 0.05) * 100, 1)}%), Radar Shock ≥ 75 e Kill-Switch.`,
                   fields: [{ name: 'conf', label: 'Scrivi AUTO per confermare', value: '', placeholder: 'AUTO' }],
                   validate: v => (String(v.conf || '').trim().toUpperCase() !== 'AUTO' ? 'Scrivi esattamente AUTO per confermare.' : null),
                   actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Attiva AUTO-ESECUZIONE', kind: 'danger' }],

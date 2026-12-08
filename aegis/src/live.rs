@@ -77,13 +77,13 @@ pub struct LiveState {
     /// Riferimento equity di inizio giornata `(YYYY-MM-DD, equity)` per il circuit breaker giornaliero.
     #[serde(default)]
     pub day_start_equity: Option<(String, f64)>,
-    /// Adatta automaticamente budget, max_ordine e max_ordini_giorno al capitale reale del conto.
+    /// Adatta automaticamente il budget al capitale reale del conto (e opzionalmente max_ordine se auto_max_ordine_pct > 0), senza imporre tetti artificiali al numero di ordini.
     #[serde(default)]
     pub auto_limiti: bool,
     /// Percentuale del capitale del conto assegnata al bot in modalita' auto_limiti (default 1.0 = 100%).
     #[serde(default = "default_auto_budget_pct")]
     pub auto_budget_pct: f64,
-    /// Percentuale massima del budget per singolo ordine in modalita' auto_limiti (default 0.35 = 35%).
+    /// Percentuale massima del budget per singolo ordine in modalita' auto_limiti (default 0.0 = illimitato / fino al budget).
     #[serde(default = "default_auto_max_ordine_pct")]
     pub auto_max_ordine_pct: f64,
     pub proposte: Vec<Proposal>,
@@ -95,7 +95,7 @@ fn default_auto_budget_pct() -> f64 {
 }
 
 fn default_auto_max_ordine_pct() -> f64 {
-    0.35
+    0.0
 }
 
 fn default_max_price_dev() -> f64 {
@@ -136,24 +136,28 @@ impl Default for LiveState {
 
 /// Calcola automaticamente `(budget, max_ordine, max_ordini_giorno)` proporzionali al capitale live del conto.
 /// Restituisce `None` se `equity <= 0` (non sovrascrive mai i limiti esistenti se il conto e' temporaneamente a 0).
-pub fn compute_auto_limits(equity: f64, budget_pct: f64, max_ord_pct: f64, min_order_floor: f64, top_n: usize) -> Option<(f64, f64, u32)> {
+pub fn compute_auto_limits(equity: f64, budget_pct: f64, max_ord_pct: f64, min_order_floor: f64, _top_n: usize) -> Option<(f64, f64, u32)> {
     if !equity.is_finite() || equity <= 0.0 {
         return None;
     }
     let bp = budget_pct.clamp(0.05, 1.0);
-    let mp = max_ord_pct.clamp(0.05, 1.0);
     let budget = ((equity * bp) * 100.0).floor() / 100.0;
     if budget <= 0.0 {
         return None;
     }
-    let raw_mo = (budget * mp).max(min_order_floor).min(budget);
-    let max_ord = (raw_mo * 100.0).floor() / 100.0;
-    let max_day = (top_n as u32).saturating_add(4).clamp(8, 25);
-    Some((budget, max_ord.max(0.01).min(budget), max_day))
+    let max_ord = if !max_ord_pct.is_finite() || max_ord_pct <= 0.0 {
+        0.0
+    } else {
+        let mp = max_ord_pct.clamp(0.05, 1.0);
+        let raw_mo = (budget * mp).max(min_order_floor).min(budget);
+        ((raw_mo * 100.0).floor() / 100.0).max(0.01).min(budget)
+    };
+    // Nessun tetto artificiale sul numero di ordini giornalieri (0 = illimitato)
+    Some((budget, max_ord, 0))
 }
 
-/// Se `auto_limiti` e' attivo sull'account, aggiorna su disco `budget`, `max_ordine` e `max_ordini_giorno`
-/// in proporzione al capitale live `equity` (se > 0).
+/// Se `auto_limiti` e' attivo sull'account, aggiorna su disco `budget` (e `max_ordine` se `auto_max_ordine_pct > 0`)
+/// in proporzione al capitale live `equity` (se > 0), lasciando `max_ordini_giorno` invariato.
 pub fn sync_auto_limits(cfg: &Path, account_id: &str, equity: f64) -> Option<(f64, f64, u32)> {
     let top_n = crate::config::Settings::load(cfg).map(|c| c.params.top_n).unwrap_or(10);
     let acct_id = normalize_account_id(Some(account_id));
@@ -163,14 +167,13 @@ pub fn sync_auto_limits(cfg: &Path, account_id: &str, equity: f64) -> Option<(f6
         return None;
     }
     let floor = broker::min_order_amount(&s.broker);
-    let (b, mo, md) = compute_auto_limits(equity, s.auto_budget_pct, s.auto_max_ordine_pct, floor, top_n)?;
-    if (s.budget - b).abs() >= 0.01 || (s.max_ordine - mo).abs() >= 0.01 || s.max_ordini_giorno != md {
+    let (b, mo, _) = compute_auto_limits(equity, s.auto_budget_pct, s.auto_max_ordine_pct, floor, top_n)?;
+    if (s.budget - b).abs() >= 0.01 || (s.max_ordine - mo).abs() >= 0.01 {
         s.budget = b;
         s.max_ordine = mo;
-        s.max_ordini_giorno = md;
         let _ = save_for_unlocked(cfg, &acct_id, &s);
     }
-    Some((b, mo, md))
+    Some((b, mo, s.max_ordini_giorno))
 }
 
 /// Verifica il Circuit Breaker di perdita giornaliera massima: restituisce `Err` se l'equity attuale
@@ -285,9 +288,14 @@ pub fn preflight_for(cfg: &Path, account_id: Option<&str>) -> Value {
         },
     );
 
-    let limits_ok = s.auto_limiti || (s.budget > 0.0 && s.max_ordine > 0.0 && s.max_ordini_giorno > 0);
+    let limits_ok = s.auto_limiti || s.budget > 0.0 || s.max_daily_loss_pct > 0.0 || s.max_price_dev_pct > 0.0;
     let auto_tag = if s.auto_limiti {
-        format!("[AUTO {:.0}%/{:.0}%] ", s.auto_budget_pct * 100.0, s.auto_max_ordine_pct * 100.0)
+        let mo_tag = if s.auto_max_ordine_pct > 0.0 {
+            format!("{:.0}%", s.auto_max_ordine_pct * 100.0)
+        } else {
+            "illimitato".to_string()
+        };
+        format!("[AUTO budget {:.0}% / max ord: {mo_tag}] ", s.auto_budget_pct * 100.0)
     } else {
         String::new()
     };
@@ -298,8 +306,8 @@ pub fn preflight_for(cfg: &Path, account_id: Option<&str>) -> Value {
             "{}Budget: {}, Max ordine: {}, Max/giorno: {}, Anti-dup: {}s, Fat-Finger: {:.1}%, Collar Limit: {} bps",
             auto_tag,
             if s.budget > 0.0 { format!("{:.2}", s.budget) } else { "tutto il conto".into() },
-            if s.max_ordine > 0.0 { format!("{:.2}", s.max_ordine) } else { "nessuno".into() },
-            if s.max_ordini_giorno > 0 { s.max_ordini_giorno.to_string() } else { "nessuno".into() },
+            if s.max_ordine > 0.0 { format!("{:.2}", s.max_ordine) } else { "illimitato".into() },
+            if s.max_ordini_giorno > 0 { s.max_ordini_giorno.to_string() } else { "illimitato".into() },
             s.duplicate_window_sec,
             s.max_price_dev_pct * 100.0,
             s.limit_collar_bps
@@ -1337,8 +1345,8 @@ pub fn approve_for(cfg: &Path, account_id: &str, ids: &[String]) -> Result<Vec<R
             st.proposte.retain(|x| x.id != p.id);
             st.storico.push(rec.clone());
             let n = st.storico.len();
-            if n > 500 {
-                st.storico.drain(0..n - 500);
+            if n > 5000 {
+                st.storico.drain(0..n - 5000);
             }
             Ok(())
         });
@@ -1396,13 +1404,8 @@ pub fn validate_auto_exec_limits(s: &LiveState, real_money: bool, confirmed: boo
     if s.broker.is_empty() {
         return Err("nessun broker configurato per questo mercato".into());
     }
-    if real_money {
-        if !confirmed {
-            return Err("conferma esplicita richiesta per abilitare l'auto-esecuzione con soldi veri".into());
-        }
-        if !(s.budget > 0.0 && s.max_ordine > 0.0 && s.max_ordini_giorno > 0) {
-            return Err("su conto con soldi veri devi prima salvare Budget massimo > 0, Importo massimo per ordine > 0 e Ordini massimi al giorno > 0".into());
-        }
+    if real_money && !confirmed {
+        return Err("conferma esplicita richiesta per abilitare l'auto-esecuzione con soldi veri".into());
     }
     Ok(())
 }
@@ -1610,7 +1613,7 @@ pub fn status_for(cfg: &Path, account_id: Option<&str>) -> Value {
         "riepilogoProposte": { "acquisti": tot_acquisti, "vendite": tot_vendite, "commissioniStimate": comm_stimate },
         "modoGenerale": crate::gui_api::mode(), "conto": account, "riconciliazione": recon, "azioniIntere": broker::whole_shares(&s.broker),
         "soldiVeri": broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false),
-        "proposte": s.proposte, "storico": s.storico.iter().rev().take(100).cloned().collect::<Vec<_>>(),
+        "proposte": s.proposte, "storico": s.storico.iter().rev().take(200).cloned().collect::<Vec<_>>(),
         "simulazione": crate::bot::read_report(cfg).is_some(),
     })
 }
@@ -1860,17 +1863,16 @@ mod tests {
         assert!(validate_auto_exec_limits(&s, true, true).is_err());
 
         s.attivo = true;
-        // Paper/demo: ammesso anche senza limiti espliciti se attivo
+        // Paper/demo: ammesso anche senza conferma esplicita se attivo
         assert!(validate_auto_exec_limits(&s, false, true).is_ok());
 
-        // Soldi veri: richiede conferma e tutti e 3 i limiti > 0
+        // Soldi veri: richiede conferma esplicita, ma NON impone tetti artificiali su budget/ordine/ordini al giorno
         assert!(validate_auto_exec_limits(&s, true, false).is_err());
-        assert!(validate_auto_exec_limits(&s, true, true).is_err());
-        s.budget = 100.0;
-        s.max_ordine = 35.0;
-        assert!(validate_auto_exec_limits(&s, true, true).is_err());
-        s.max_ordini_giorno = 5;
         assert!(validate_auto_exec_limits(&s, true, true).is_ok());
+
+        // Broker mancante: rifiutato
+        s.broker.clear();
+        assert!(validate_auto_exec_limits(&s, true, true).is_err());
     }
 
     #[test]
@@ -1984,24 +1986,32 @@ mod tests {
 
     #[test]
     fn auto_limits_scales_proportionally_and_preserves_on_zero_equity() {
-        // 1. $53.76 con 100% budget, 35% max ordine, top_n = 12
+        // 1. $53.76 con 100% budget, 0% max ordine (illimitato) -> maxOrd = 0, maxDay = 0
+        let (b0, mo0, md0) = compute_auto_limits(53.76, 1.0, 0.0, 1.0, 12).unwrap();
+        assert!((b0 - 53.76).abs() < 1e-9);
+        assert!((mo0 - 0.0).abs() < 1e-9);
+        assert_eq!(md0, 0);
+
+        // 2. $53.76 con 100% budget, 35% max ordine -> maxDay = 0 (nessun tetto artificiale)
         let (b, mo, md) = compute_auto_limits(53.76, 1.0, 0.35, 1.0, 12).unwrap();
         assert!((b - 53.76).abs() < 1e-9);
         assert!((mo - 18.81).abs() < 1e-9);
-        assert_eq!(md, 16);
+        assert_eq!(md, 0);
 
-        // 2. Cresce a $500 -> scala proporzionalmente
-        let (b2, mo2, _) = compute_auto_limits(500.0, 1.0, 0.35, 1.0, 12).unwrap();
+        // 3. Cresce a $500 -> scala proporzionalmente
+        let (b2, mo2, md2) = compute_auto_limits(500.0, 1.0, 0.35, 1.0, 12).unwrap();
         assert!((b2 - 500.0).abs() < 1e-9);
         assert!((mo2 - 175.0).abs() < 1e-9);
+        assert_eq!(md2, 0);
 
-        // 3. Conto piccolo €10 su Bitvavo (min 5€): maxOrdine non scende sotto il minimo floor (5€)
-        let (b3, mo3, _) = compute_auto_limits(10.0, 1.0, 0.35, 5.0, 6).unwrap();
+        // 4. Conto piccolo €10 su Bitvavo (min 5€): maxOrdine non scende sotto il minimo floor (5€)
+        let (b3, mo3, md3) = compute_auto_limits(10.0, 1.0, 0.35, 5.0, 6).unwrap();
         assert!((b3 - 10.0).abs() < 1e-9);
         assert!((mo3 - 5.0).abs() < 1e-9);
+        assert_eq!(md3, 0);
 
-        // 4. Equity 0 -> None (preserva limiti esistenti su disco)
-        assert!(compute_auto_limits(0.0, 1.0, 0.35, 1.0, 12).is_none());
+        // 5. Equity 0 -> None (preserva limiti esistenti su disco)
+        assert!(compute_auto_limits(0.0, 1.0, 0.0, 1.0, 12).is_none());
 
         let tmp = std::env::temp_dir().join(format!("aegis_test_autolim_{}.toml", std::process::id()));
         std::fs::write(&tmp, "capital = 1000.0\n[params]\ntop_n = 12\n").unwrap();
@@ -2010,9 +2020,10 @@ mod tests {
         with_state_mut_for(&tmp, DEFAULT_ACCOUNT_ID, |s| {
             s.broker = "alpaca_live".into();
             s.auto_limiti = true;
+            s.auto_max_ordine_pct = 0.0;
             s.budget = 55.0;
             s.max_ordine = 15.0;
-            s.max_ordini_giorno = 10;
+            s.max_ordini_giorno = 0;
             Ok(())
         }).unwrap();
         assert!(sync_auto_limits(&tmp, DEFAULT_ACCOUNT_ID, 0.0).is_none());
@@ -2021,8 +2032,18 @@ mod tests {
         assert!(sync_auto_limits(&tmp, DEFAULT_ACCOUNT_ID, 200.0).is_some());
         let after = load_for(&tmp, DEFAULT_ACCOUNT_ID);
         assert!((after.budget - 200.0).abs() < 1e-9);
-        assert!((after.max_ordine - 70.0).abs() < 1e-9);
-        assert_eq!(after.max_ordini_giorno, 16);
+        assert!((after.max_ordine - 0.0).abs() < 1e-9);
+        assert_eq!(after.max_ordini_giorno, 0);
+
+        // Tetto manuale esplicito su max_ordini_giorno viene rispettato e non sovrascritto da sync_auto_limits
+        with_state_mut_for(&tmp, DEFAULT_ACCOUNT_ID, |s| {
+            s.max_ordini_giorno = 50;
+            Ok(())
+        }).unwrap();
+        assert!(sync_auto_limits(&tmp, DEFAULT_ACCOUNT_ID, 300.0).is_some());
+        let after_manual = load_for(&tmp, DEFAULT_ACCOUNT_ID);
+        assert!((after_manual.budget - 300.0).abs() < 1e-9);
+        assert_eq!(after_manual.max_ordini_giorno, 50);
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(accounts_index_path(&tmp));
