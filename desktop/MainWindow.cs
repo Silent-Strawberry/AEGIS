@@ -17,7 +17,11 @@ internal sealed class MainWindow : Form
     readonly EventWaitHandle _show;
     readonly Label _status;
     readonly CancellationTokenSource _cts = new();
+    readonly NotifyIcon _tray;
+    readonly ContextMenuStrip _trayMenu;
     WebView2? _web;
+    bool _allowClose;
+    bool _trayNotified;
 
     public MainWindow(EventWaitHandle show)
     {
@@ -37,17 +41,47 @@ internal sealed class MainWindow : Form
             Text = "Avvio di AEGIS…",
         };
         Controls.Add(_status);
-        // seconda apertura dell'app: porta avanti questa finestra
+        _trayMenu = new ContextMenuStrip();
+        var openItem = new ToolStripMenuItem("Apri AEGIS", null, (_, _) => RestoreFromTray())
+        {
+            Font = new Font(SystemFonts.MenuFont ?? Font, FontStyle.Bold),
+        };
+        var browserItem = new ToolStripMenuItem("Apri nel browser", null, (_, _) => OpenInBrowser(_engine.Url));
+        var exitItem = new ToolStripMenuItem("Esci (chiudi AEGIS)", null, (_, _) =>
+        {
+            _allowClose = true;
+            Close();
+        });
+        _trayMenu.Items.AddRange([openItem, browserItem, new ToolStripSeparator(), exitItem]);
+        _tray = new NotifyIcon
+        {
+            Icon = Icon ?? SystemIcons.Application,
+            Text = "AEGIS — attivo in background",
+            ContextMenuStrip = _trayMenu,
+            Visible = true,
+        };
+        _tray.DoubleClick += (_, _) => RestoreFromTray();
+        _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) RestoreFromTray(); };
+        // seconda apertura dell'app: porta avanti questa finestra (anche se ridotta nell'area di notifica)
         var wait = new Thread(() =>
         {
             while (true)
             {
                 try { _show.WaitOne(); } catch { return; }
                 if (IsDisposed) return;
-                try { BeginInvoke(() => { if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal; Activate(); }); } catch { return; }
+                try { BeginInvoke(RestoreFromTray); } catch { return; }
             }
         }) { IsBackground = true };
         wait.Start();
+    }
+
+    void RestoreFromTray()
+    {
+        if (IsDisposed) return;
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        BringToFront();
+        Activate();
     }
 
     protected override async void OnLoad(EventArgs e)
@@ -127,8 +161,27 @@ internal sealed class MainWindow : Form
         catch (Exception e) when (e is Win32Exception or InvalidOperationException) { /* nessun browser */ }
     }
 
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            if (!_trayNotified)
+            {
+                _trayNotified = true;
+                _tray.ShowBalloonTip(2500, "AEGIS", "AEGIS resta attivo nell'area di notifica. Clicca l'icona per riaprirlo o tasto destro → Esci.", ToolTipIcon.Info);
+            }
+            return;
+        }
+        base.OnFormClosing(e);
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        _tray.Visible = false;
+        _tray.Dispose();
+        _trayMenu.Dispose();
         _cts.Cancel();
         _engine.Dispose();
         base.OnFormClosed(e);
