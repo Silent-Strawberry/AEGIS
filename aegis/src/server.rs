@@ -1023,20 +1023,18 @@ fn handle(mut req: Request, state: Shared) {
     let path = url.split('?').next().unwrap_or("/").to_string();
     let q = query(&url);
     let method = req.method().clone();
-    // solo richieste dirette a questo PC (blocca il "DNS rebinding" e richieste prive di Host)
+    // accetta richieste locali (127.0.0.1/localhost) e, se attivo, dalla tailnet Tailscale (100.64.0.0/10 o *.ts.net)
     let expected_port = *PORT.get().unwrap_or(&0);
+    let allow_ts = TAILSCALE_IP.get().and_then(|o| o.as_ref()).is_some();
+    if !is_allowed_peer(req.remote_addr(), allow_ts) {
+        let _ = req.respond(Response::from_string("indirizzo sorgente non ammesso").with_status_code(403));
+        return;
+    }
     let host_ok = req
         .headers()
         .iter()
         .find(|h| h.field.equiv("Host"))
-        .map(|h| {
-            let v = h.value.as_str();
-            if expected_port > 0 {
-                v == format!("127.0.0.1:{expected_port}") || v == format!("localhost:{expected_port}") || v == "127.0.0.1" || v == "localhost"
-            } else {
-                v.starts_with("127.0.0.1:") || v.starts_with("localhost:") || v == "127.0.0.1" || v == "localhost"
-            }
-        })
+        .map(|h| is_allowed_host(h.value.as_str(), expected_port, allow_ts))
         .unwrap_or(false);
     if !host_ok {
         let _ = req.respond(Response::from_string("host non ammesso").with_status_code(403));
@@ -1373,7 +1371,16 @@ fn handle(mut req: Request, state: Shared) {
             })
         }
         (Method::Post, "/api/backup") => crate::gui_api::backup(),
-        (Method::Get, "/api/info") => Ok(crate::gui_api::info(*PORT.get().unwrap_or(&0))),
+        (Method::Get, "/api/info") => {
+            let port = *PORT.get().unwrap_or(&0);
+            let mut info = crate::gui_api::info(port);
+            let ts_url = TAILSCALE_IP
+                .get()
+                .and_then(|o| o.as_ref())
+                .map(|ip| format!("http://{ip}:{port}/"));
+            info["tailscaleUrl"] = json!(ts_url);
+            Ok(info)
+        }
         (Method::Get, "/api/bot") => Ok(bot_status(&state)),
         (Method::Get, "/api/simulazione") => market_file(&q).map(|m| {
             crate::bot::read_report(Path::new(&m)).unwrap_or_else(|| {
@@ -1650,15 +1657,124 @@ fn handle(mut req: Request, state: Shared) {
     }
 }
 
-/// Avvia l'interfaccia grafica su http://127.0.0.1:<port>/ (solo dal PC stesso).
+/// Avvia l'interfaccia grafica su http://127.0.0.1:<port>/ e, se Tailscale e' presente,
+/// anche sull'IPv4 Tailscale locale (100.64.0.0/10) senza mai esporre la LAN.
 static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+static TAILSCALE_IP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+pub(crate) fn is_tailscale_ipv4(ip: &str) -> bool {
+    ip.trim()
+        .parse::<std::net::Ipv4Addr>()
+        .map(|a| {
+            let o = a.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        })
+        .unwrap_or(false)
+}
+
+fn is_allowed_peer(addr: Option<&std::net::SocketAddr>, allow_tailscale: bool) -> bool {
+    let Some(a) = addr else { return true };
+    if a.ip().is_loopback() {
+        return true;
+    }
+    if allow_tailscale {
+        if let std::net::IpAddr::V4(v4) = a.ip() {
+            let o = v4.octets();
+            return o[0] == 100 && (64..=127).contains(&o[1]);
+        }
+    }
+    false
+}
+
+pub(crate) fn is_allowed_host(host_hdr: &str, expected_port: u16, allow_tailscale: bool) -> bool {
+    let v = host_hdr.trim();
+    if v.is_empty() {
+        return false;
+    }
+    let (host, port_opt) = if let Some(rest) = v.strip_prefix('[') {
+        let Some((ip6, tail)) = rest.split_once(']') else { return false };
+        if tail.is_empty() {
+            (ip6, None)
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            let Ok(p) = p_str.parse::<u16>() else { return false };
+            (ip6, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p_str)) = v.rsplit_once(':') {
+        let Ok(p) = p_str.parse::<u16>() else { return false };
+        (h, Some(p))
+    } else {
+        (v, None)
+    };
+    if expected_port > 0 {
+        if let Some(p) = port_opt {
+            if p != expected_port {
+                return false;
+            }
+        }
+    }
+    let low = host.to_ascii_lowercase();
+    if matches!(low.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    allow_tailscale && (is_tailscale_ipv4(&low) || (low.ends_with(".ts.net") && low.len() > 7))
+}
+
+fn detect_tailscale_ipv4() -> Option<String> {
+    if let Ok(dis) = std::env::var("AEGIS_TAILSCALE") {
+        let v = dis.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return None;
+        }
+    }
+    if let Ok(ip) = std::env::var("AEGIS_TAILSCALE_IP") {
+        let t = ip.trim().to_string();
+        if is_tailscale_ipv4(&t) {
+            return Some(t);
+        }
+    }
+    let candidates = [
+        "tailscale",
+        r"C:\Program Files\Tailscale\tailscale.exe",
+    ];
+    for bin in candidates {
+        if let Ok(out) = Command::new(bin).args(["ip", "-4"]).output() {
+            if out.status.success() {
+                if let Some(line) = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| is_tailscale_ipv4(l))
+                {
+                    return Some(line.to_string());
+                }
+            }
+        }
+    }
+    None
+}
 
 pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
     let _ = PORT.set(port);
+    let ts_ip = detect_tailscale_ipv4();
+    let _ = TAILSCALE_IP.set(ts_ip.clone());
     let addr = format!("127.0.0.1:{port}");
     let server = Server::http(&addr).map_err(|e| format!("impossibile aprire {addr}: {e} (AEGIS e' gia' aperto?)"))?;
     let url = format!("http://{addr}/");
     println!("Interfaccia grafica di AEGIS su {url}  (Ctrl+C per chiudere)");
+    let ts_server = ts_ip.as_ref().and_then(|ip| {
+        let ts_addr = format!("{ip}:{port}");
+        match Server::http(&ts_addr) {
+            Ok(s) => {
+                println!("Accesso Tailscale attivo su http://{ts_addr}/");
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("Avviso Tailscale: impossibile aprire {ts_addr}: {e}");
+                None
+            }
+        }
+    });
     if open_browser {
         #[cfg(windows)]
         let _ = Command::new("cmd").args(["/c", "start", "", &url]).spawn();
@@ -1682,6 +1798,16 @@ pub fn run(port: u16, open_browser: bool) -> Result<(), String> {
             match req {
                 Ok(r) => handle(r, st.clone()),
                 Err(_) => break,
+            }
+        });
+    }
+    if let Some(ts_srv) = ts_server {
+        let tx_ts = tx.clone();
+        std::thread::spawn(move || {
+            for req in ts_srv.incoming_requests() {
+                if tx_ts.send(req).is_err() {
+                    break;
+                }
             }
         });
     }
@@ -1716,5 +1842,24 @@ mod tests {
         assert!(raw.len() < 4096, "snapshot too big: {} bytes", raw.len());
         assert!(snap["bot"].is_object());
         assert!(snap["mercati"].is_array());
+    }
+
+    #[test]
+    fn tailscale_host_and_ip_guards_restrict_to_loopback_and_cgnat() {
+        assert!(is_tailscale_ipv4("100.82.162.14"));
+        assert!(is_tailscale_ipv4("100.64.0.1"));
+        assert!(is_tailscale_ipv4("100.127.255.254"));
+        assert!(!is_tailscale_ipv4("100.63.255.254"));
+        assert!(!is_tailscale_ipv4("100.128.0.1"));
+        assert!(!is_tailscale_ipv4("192.168.1.15"));
+
+        assert!(is_allowed_host("127.0.0.1:8791", 8791, false));
+        assert!(is_allowed_host("localhost:8791", 8791, false));
+        assert!(!is_allowed_host("100.82.162.14:8791", 8791, false));
+        assert!(is_allowed_host("100.82.162.14:8791", 8791, true));
+        assert!(is_allowed_host("nerv.tail1234.ts.net:8791", 8791, true));
+        assert!(!is_allowed_host("100.82.162.14:9999", 8791, true));
+        assert!(!is_allowed_host("192.168.1.15:8791", 8791, true));
+        assert!(!is_allowed_host("evil.com:8791", 8791, true));
     }
 }
