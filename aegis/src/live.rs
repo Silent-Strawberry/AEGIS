@@ -176,8 +176,16 @@ pub fn market_calendar_status(cfg_file: &str, date: chrono::NaiveDate) -> (bool,
 
 /// Diagnostica Pre-Flight (Self-Test pre-trading): controlla tutti i presidi di sicurezza
 /// prima di attivare o inviare ordini su un conto paper o reale.
+#[allow(dead_code)]
 pub fn preflight(cfg: &Path) -> Value {
-    let s = load(cfg);
+    preflight_for(cfg, None)
+}
+
+/// Diagnostica Pre-Flight (Self-Test pre-trading) per un singolo account: controlla tutti i presidi di sicurezza
+/// prima di attivare o inviare ordini su un conto paper o reale.
+pub fn preflight_for(cfg: &Path, account_id: Option<&str>) -> Value {
+    let acct_id = resolve_account_id(cfg, account_id, false).unwrap_or_else(|_| DEFAULT_ACCOUNT_ID.to_string());
+    let s = load_for(cfg, &acct_id);
     let today = chrono::Local::now().date_naive();
     let cfg_str = cfg.to_string_lossy().to_string();
     let (closed, cal_note) = market_calendar_status(&cfg_str, today);
@@ -203,7 +211,7 @@ pub fn preflight(cfg: &Path) -> Value {
         None => add("Simulazione che impara", "warn", "Nessuna simulazione trovata per questo mercato: avviala prima di generare proposte.".into()),
     }
 
-    let has_k = !s.broker.is_empty() && broker::has_keys(&s.broker);
+    let has_k = !s.broker.is_empty() && broker::has_keys_for(&s.broker, &acct_id);
     add(
         "Credenziali / Gateway broker",
         if has_k { "ok" } else { "warn" },
@@ -398,13 +406,209 @@ pub fn is_duplicate_recent(storico: &[Record], done: &[Record], broker: &str, la
     })
 }
 
+pub const DEFAULT_ACCOUNT_ID: &str = "default";
+const MAX_ACCOUNTS_PER_MARKET: usize = 20;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountMeta {
+    pub id: String,
+    pub nome: String,
+}
+
+pub fn normalize_account_id(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("").trim().to_ascii_lowercase();
+    let clean: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if clean.is_empty() || clean == DEFAULT_ACCOUNT_ID {
+        DEFAULT_ACCOUNT_ID.to_string()
+    } else {
+        clean
+    }
+}
+
 pub fn state_path(cfg: &Path) -> PathBuf {
     let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
     PathBuf::from(format!("reale_{stem}.json"))
 }
 
-pub fn load(cfg: &Path) -> LiveState {
-    let mut s: LiveState = std::fs::read_to_string(state_path(cfg)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+pub fn accounts_index_path(cfg: &Path) -> PathBuf {
+    let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
+    PathBuf::from(format!("reale_{stem}_accounts.json"))
+}
+
+pub fn state_path_for(cfg: &Path, account_id: &str) -> PathBuf {
+    let id = normalize_account_id(Some(account_id));
+    if id == DEFAULT_ACCOUNT_ID {
+        state_path(cfg)
+    } else {
+        let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
+        PathBuf::from(format!("reale_{stem}__{id}.json"))
+    }
+}
+
+fn default_accounts_list() -> Vec<AccountMeta> {
+    vec![AccountMeta { id: DEFAULT_ACCOUNT_ID.to_string(), nome: "Principale".to_string() }]
+}
+
+fn list_accounts_unlocked(cfg: &Path) -> Vec<AccountMeta> {
+    let Ok(txt) = std::fs::read_to_string(accounts_index_path(cfg)) else {
+        return default_accounts_list();
+    };
+    let Ok(raw) = serde_json::from_str::<Vec<AccountMeta>>(&txt) else {
+        return default_accounts_list();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in raw {
+        let id = normalize_account_id(Some(&m.id));
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let nome = m.nome.trim();
+        let nome = if nome.is_empty() {
+            if id == DEFAULT_ACCOUNT_ID { "Principale".to_string() } else { id.clone() }
+        } else {
+            nome.chars().take(48).collect()
+        };
+        out.push(AccountMeta { id, nome });
+    }
+    if out.is_empty() { default_accounts_list() } else { out }
+}
+
+fn save_accounts_index_unlocked(cfg: &Path, list: &[AccountMeta]) -> Result<(), String> {
+    let dst = accounts_index_path(cfg);
+    let tmp = dst.with_extension(format!("json.{}.tmp", std::process::id()));
+    let data = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &dst).or_else(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(&dst, &data)
+    }).map_err(|e| e.to_string())
+}
+
+pub fn list_accounts(cfg: &Path) -> Vec<AccountMeta> {
+    let _g = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    list_accounts_unlocked(cfg)
+}
+
+pub fn resolve_account_id(cfg: &Path, requested: Option<&str>, strict: bool) -> Result<String, String> {
+    let list = list_accounts(cfg);
+    let req_raw = requested.map(str::trim).filter(|s| !s.is_empty());
+    match req_raw {
+        None => Ok(list[0].id.clone()),
+        Some(r) => {
+            let norm = normalize_account_id(Some(r));
+            if list.iter().any(|a| a.id == norm) {
+                Ok(norm)
+            } else if strict {
+                Err("account non trovato".into())
+            } else {
+                Ok(list[0].id.clone())
+            }
+        }
+    }
+}
+
+fn make_account_slug(nome: &str, existing: &[AccountMeta]) -> String {
+    let mut base: String = nome
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    while base.contains("__") {
+        base = base.replace("__", "_");
+    }
+    let base = base.trim_matches('_').chars().take(20).collect::<String>();
+    let base = if base.is_empty() || base == DEFAULT_ACCOUNT_ID { "conto".to_string() } else { base };
+    if !existing.iter().any(|a| a.id == base) {
+        return base;
+    }
+    for n in 2..=999 {
+        let cand = format!("{base}_{n}");
+        if !existing.iter().any(|a| a.id == cand) {
+            return cand;
+        }
+    }
+    format!("conto_{}", now())
+}
+
+pub fn add_account(cfg: &Path, nome: &str, broker_id: &str) -> Result<AccountMeta, String> {
+    let nome_clean: String = nome.trim().chars().take(48).collect();
+    if nome_clean.is_empty() {
+        return Err("inserisci un nome per il nuovo account".into());
+    }
+    let allowed = broker::brokers_for(&cfg.to_string_lossy());
+    if allowed.is_empty() {
+        return Err("nessun broker configurabile per questo mercato".into());
+    }
+    let chosen_broker = if broker_id.trim().is_empty() {
+        allowed[0].to_string()
+    } else if allowed.contains(&broker_id.trim()) {
+        broker_id.trim().to_string()
+    } else {
+        return Err("broker non valido per questo mercato".into());
+    };
+    let _g = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = list_accounts_unlocked(cfg);
+    if list.len() >= MAX_ACCOUNTS_PER_MARKET {
+        return Err(format!("raggiunto il limite di {MAX_ACCOUNTS_PER_MARKET} account per questo mercato"));
+    }
+    let id = make_account_slug(&nome_clean, &list);
+    let st = LiveState { broker: chosen_broker, ..Default::default() };
+    save_for_unlocked(cfg, &id, &st)?;
+    let meta = AccountMeta { id, nome: nome_clean };
+    list.push(meta.clone());
+    save_accounts_index_unlocked(cfg, &list)?;
+    Ok(meta)
+}
+
+pub fn rename_account(cfg: &Path, account_id: &str, new_nome: &str) -> Result<AccountMeta, String> {
+    let nome_clean: String = new_nome.trim().chars().take(48).collect();
+    if nome_clean.is_empty() {
+        return Err("il nome dell'account non puo' essere vuoto".into());
+    }
+    let id = normalize_account_id(Some(account_id));
+    let _g = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = list_accounts_unlocked(cfg);
+    let item = list.iter_mut().find(|a| a.id == id).ok_or("account non trovato")?;
+    item.nome = nome_clean.clone();
+    let updated = item.clone();
+    save_accounts_index_unlocked(cfg, &list)?;
+    Ok(updated)
+}
+
+pub fn delete_account(cfg: &Path, account_id: &str) -> Result<(), String> {
+    let id = normalize_account_id(Some(account_id));
+    let _g = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = list_accounts_unlocked(cfg);
+    if list.len() <= 1 {
+        return Err("deve rimanere almeno un account per questo mercato".into());
+    }
+    let pos = list.iter().position(|a| a.id == id).ok_or("account non trovato")?;
+    let st = load_for_unlocked(cfg, &id);
+    if st.attivo {
+        return Err("disattiva prima questo account prima di eliminarlo".into());
+    }
+    list.remove(pos);
+    save_accounts_index_unlocked(cfg, &list)?;
+    let path = state_path_for(cfg, &id);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.to_string());
+        }
+    }
+    for b in broker::brokers_for(&cfg.to_string_lossy()) {
+        let _ = broker::delete_keys_for(b, &id);
+    }
+    Ok(())
+}
+
+fn load_for_unlocked(cfg: &Path, account_id: &str) -> LiveState {
+    let mut s: LiveState = std::fs::read_to_string(state_path_for(cfg, account_id)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let allowed = broker::brokers_for(&cfg.to_string_lossy());
     if !allowed.contains(&s.broker.as_str()) {
         s.broker = allowed.first().map(|x| x.to_string()).unwrap_or_default();
@@ -413,22 +617,37 @@ pub fn load(cfg: &Path) -> LiveState {
     s
 }
 
+pub fn load_for(cfg: &Path, account_id: &str) -> LiveState {
+    load_for_unlocked(cfg, account_id)
+}
+
+#[allow(dead_code)]
+pub fn load(cfg: &Path) -> LiveState {
+    load_for_unlocked(cfg, DEFAULT_ACCOUNT_ID)
+}
+
 static LIVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Flag atomico di emergenza: impostato immediatamente da `kill()` senza attendere I/O di rete in corso.
 static KILL_SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PROPOSAL_TTL_SEC: i64 = 3600;
 
-/// Carica, modifica e salva atomicamente lo stato live sotto `LIVE_LOCK` (evita race con `propose`/`approve`).
-pub fn with_state_mut<T>(cfg: &Path, f: impl FnOnce(&mut LiveState) -> Result<T, String>) -> Result<T, String> {
+/// Carica, modifica e salva atomicamente lo stato live di uno specifico account sotto `LIVE_LOCK`.
+pub fn with_state_mut_for<T>(cfg: &Path, account_id: &str, f: impl FnOnce(&mut LiveState) -> Result<T, String>) -> Result<T, String> {
     let _g = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut s = load(cfg);
+    let mut s = load_for_unlocked(cfg, account_id);
     let out = f(&mut s)?;
-    save(cfg, &s)?;
+    save_for_unlocked(cfg, account_id, &s)?;
     Ok(out)
 }
 
-pub fn save(cfg: &Path, s: &LiveState) -> Result<(), String> {
-    let dst = state_path(cfg);
+/// Carica, modifica e salva atomicamente lo stato live sotto `LIVE_LOCK` (evita race con `propose`/`approve`).
+#[allow(dead_code)]
+pub fn with_state_mut<T>(cfg: &Path, f: impl FnOnce(&mut LiveState) -> Result<T, String>) -> Result<T, String> {
+    with_state_mut_for(cfg, DEFAULT_ACCOUNT_ID, f)
+}
+
+fn save_for_unlocked(cfg: &Path, account_id: &str, s: &LiveState) -> Result<(), String> {
+    let dst = state_path_for(cfg, account_id);
     let tmp = dst.with_extension(format!("json.{}.tmp", std::process::id()));
     let data = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
@@ -436,6 +655,16 @@ pub fn save(cfg: &Path, s: &LiveState) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         std::fs::write(&dst, &data)
     }).map_err(|e| e.to_string())
+}
+
+#[allow(dead_code)]
+pub fn save_for(cfg: &Path, account_id: &str, s: &LiveState) -> Result<(), String> {
+    save_for_unlocked(cfg, account_id, s)
+}
+
+#[allow(dead_code)]
+pub fn save(cfg: &Path, s: &LiveState) -> Result<(), String> {
+    save_for_unlocked(cfg, DEFAULT_ACCOUNT_ID, s)
 }
 
 fn now() -> i64 {
@@ -540,15 +769,16 @@ pub(crate) fn apply_ai_vetoes(proposte: &mut [Proposal], vetoes: &[serde_json::V
     }
 }
 
-/// Ripristina in `COMPRA` eventuali proposte `VETO-AI` sul simbolo sbloccato manualmente.
+/// Ripristina in `COMPRA` eventuali proposte `VETO-AI` sul simbolo sbloccato manualmente per uno specifico account.
 /// Non tocca mai `VENDI`, `FAT-FINGER` o `CIRCUIT-BREAKER`.
-pub fn clear_veto_on_proposal(cfg: &Path, symbol: &str, reason: &str) -> Result<bool, String> {
+pub fn clear_veto_on_proposal_for(cfg: &Path, account_id: &str, symbol: &str, reason: &str) -> Result<bool, String> {
     let sym = symbol.trim();
     if sym.is_empty() {
         return Ok(false);
     }
+    let id = normalize_account_id(Some(account_id));
     let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut s = load(cfg);
+    let mut s = load_for_unlocked(cfg, &id);
     let mut changed = false;
     for p in s.proposte.iter_mut() {
         if p.lato == "VETO-AI" && p.titolo.trim().eq_ignore_ascii_case(sym) {
@@ -559,16 +789,37 @@ pub fn clear_veto_on_proposal(cfg: &Path, symbol: &str, reason: &str) -> Result<
         }
     }
     if changed {
-        save(cfg, &s)?;
+        save_for_unlocked(cfg, &id, &s)?;
     }
     Ok(changed)
 }
 
+#[allow(dead_code)]
+pub fn clear_veto_on_proposal(cfg: &Path, symbol: &str, reason: &str) -> Result<bool, String> {
+    clear_veto_on_proposal_for(cfg, DEFAULT_ACCOUNT_ID, symbol, reason)
+}
+
+pub fn clear_veto_on_all_accounts(cfg: &Path, symbol: &str, reason: &str) -> Result<bool, String> {
+    let mut any = false;
+    for meta in list_accounts(cfg) {
+        if clear_veto_on_proposal_for(cfg, &meta.id, symbol, reason)? {
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
 /// Calcola gli ordini che porterebbero il conto vero sul portafoglio obiettivo del bot e li salva come proposte.
+#[allow(dead_code)]
 pub fn propose(cfg: &Path) -> Result<LiveState, String> {
+    propose_for(cfg, DEFAULT_ACCOUNT_ID)
+}
+
+pub fn propose_for(cfg: &Path, account_id: &str) -> Result<LiveState, String> {
+    let acct_id = normalize_account_id(Some(account_id));
     let s_snap = {
         let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        load(cfg)
+        load_for_unlocked(cfg, &acct_id)
     };
     if s_snap.broker.is_empty() {
         return Err("nessun conto reale configurato per questo mercato: scegli un broker in Impostazioni conti".into());
@@ -578,7 +829,7 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
         check_data_freshness(last_d, chrono::Local::now().date_naive(), s_snap.max_data_age_days)?;
     }
     // Chiamate HTTP di rete eseguite FUORI da LIVE_LOCK (non bloccano mai il Kill-Switch)
-    let acct = broker::account(&s_snap.broker)?;
+    let acct = broker::with_account_scope(&acct_id, || broker::account(&s_snap.broker))?;
     let today_s = chrono::Local::now().format("%Y-%m-%d").to_string();
     let start_eq = match &s_snap.day_start_equity {
         Some((d, eq)) if d == &today_s && *eq > 0.0 => *eq,
@@ -636,10 +887,10 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
     }
     let s = {
         let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = load(cfg);
+        let mut s = load_for_unlocked(cfg, &acct_id);
         s.day_start_equity = Some((today_s, start_eq));
         s.proposte = proposte;
-        save(cfg, &s)?;
+        save_for_unlocked(cfg, &acct_id, &s)?;
         s
     };
     if !s.proposte.is_empty() {
@@ -655,11 +906,17 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
 
 /// Invia gli ordini approvati dall'utente. Richiede la modalita' reale attiva.
 /// Non mantiene `LIVE_LOCK` durante l'I/O di rete (il Kill-Switch non viene mai bloccato) e salva lo stato dopo ogni ordine.
+#[allow(dead_code)]
 pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
+    approve_for(cfg, DEFAULT_ACCOUNT_ID, ids)
+}
+
+pub fn approve_for(cfg: &Path, account_id: &str, ids: &[String]) -> Result<Vec<Record>, String> {
+    let acct_id = normalize_account_id(Some(account_id));
     KILL_SIGNAL.store(false, std::sync::atomic::Ordering::SeqCst);
     let (s_snap, selected) = {
         let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let s = load(cfg);
+        let s = load_for_unlocked(cfg, &acct_id);
         if !s.attivo {
             return Err("modalita' reale non attiva: attivala prima di approvare ordini".into());
         }
@@ -671,7 +928,7 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
     let mut current_invested_univ = 0.0f64;
     let daily_breaker_err = if has_buy && (s_snap.max_daily_loss_pct > 0.0 || s_snap.budget > 0.0) {
         let today_s = chrono::Local::now().format("%Y-%m-%d").to_string();
-        match broker::account(&s_snap.broker) {
+        match broker::with_account_scope(&acct_id, || broker::account(&s_snap.broker)) {
             Ok(acct) => {
                 let universe: Vec<String> = crate::bot::read_report(cfg)
                     .and_then(|r| r["universo"].as_array().cloned())
@@ -686,7 +943,7 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
                 let start_eq = match &s_snap.day_start_equity {
                     Some((d, eq)) if d == &today_s && *eq > 0.0 => *eq,
                     _ => {
-                        let _ = with_state_mut(cfg, |st| {
+                        let _ = with_state_mut_for(cfg, &acct_id, |st| {
                             st.day_start_equity = Some((today_s.clone(), acct.equity));
                             Ok(())
                         });
@@ -717,7 +974,7 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
     let mut spent_buy = 0.0f64;
     for p in selected {
         if p.lato != "COMPRA" && p.lato != "VENDI" {
-            let _ = with_state_mut(cfg, |st| {
+            let _ = with_state_mut_for(cfg, &acct_id, |st| {
                 st.proposte.retain(|x| x.id != p.id);
                 Ok(())
             });
@@ -726,7 +983,7 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
         let now_t = now();
         let (st_now, refuse) = {
             let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let st = load(cfg);
+            let st = load_for_unlocked(cfg, &acct_id);
             let why = if KILL_SIGNAL.load(std::sync::atomic::Ordering::SeqCst) || !st.attivo {
                 Some("interrotto dal KILL-SWITCH o modalita' reale disattivata".into())
             } else if p.creata > 0 && now_t - p.creata > PROPOSAL_TTL_SEC {
@@ -761,13 +1018,13 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
                 Record { t: now(), broker: st_now.broker.clone(), lato: p.lato.clone(), titolo: p.titolo.clone(), importo: p.importo, quantita: p.quantita, esito: "RIFIUTATO".into(), dettaglio: format!("Fat-Finger all'esecuzione: {why}") }
             } else {
                 // Rimuove la proposta prima della chiamata di rete per evitare doppi invii in caso di crash
-                let _ = with_state_mut(cfg, |st| {
+                let _ = with_state_mut_for(cfg, &acct_id, |st| {
                     st.proposte.retain(|x| x.id != p.id);
                     Ok(())
                 });
                 let buy = p.lato == "COMPRA";
                 let limit_px = broker::collar_limit_price(p.prezzo, buy, st_now.limit_collar_bps);
-                let r = broker::place(&st_now.broker, &p.titolo, buy, p.importo, p.quantita, limit_px);
+                let r = broker::with_account_scope(&acct_id, || broker::place(&st_now.broker, &p.titolo, buy, p.importo, p.quantita, limit_px));
                 let mode_note = limit_px.map(|lp| format!(" [LMT {lp:.2}]")).unwrap_or_default();
                 let (esito, dettaglio) = match r {
                     Ok(v) => {
@@ -785,7 +1042,7 @@ pub fn approve(cfg: &Path, ids: &[String]) -> Result<Vec<Record>, String> {
             }
         };
         // Persiste subito ogni singolo esito nello storico
-        let _ = with_state_mut(cfg, |st| {
+        let _ = with_state_mut_for(cfg, &acct_id, |st| {
             st.proposte.retain(|x| x.id != p.id);
             st.storico.push(rec.clone());
             let n = st.storico.len();
@@ -806,11 +1063,17 @@ fn sent_today(storico: &[Record], done: &[Record]) -> usize {
     storico.iter().chain(done.iter()).filter(|r| r.esito == "INVIATO" && day(r.t) == Some(today)).count()
 }
 
+#[allow(dead_code)]
 pub fn reject(cfg: &Path, ids: &[String]) -> Result<(), String> {
+    reject_for(cfg, DEFAULT_ACCOUNT_ID, ids)
+}
+
+pub fn reject_for(cfg: &Path, account_id: &str, ids: &[String]) -> Result<(), String> {
+    let acct_id = normalize_account_id(Some(account_id));
     let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut s = load(cfg);
+    let mut s = load_for_unlocked(cfg, &acct_id);
     s.proposte.retain(|p| !ids.contains(&p.id));
-    save(cfg, &s)
+    save_for_unlocked(cfg, &acct_id, &s)
 }
 
 /// Seleziona gli ID delle proposte eseguibili automaticamente dal bot.
@@ -854,36 +1117,88 @@ pub fn validate_auto_exec_limits(s: &LiveState, real_money: bool, confirmed: boo
 }
 
 /// Kill-switch del conto reale: disattiva subito la modalita' reale, segnala `KILL_SIGNAL` e annulla gli ordini aperti.
+#[allow(dead_code)]
 pub fn kill(cfg: &Path) -> Result<String, String> {
+    kill_for(cfg, DEFAULT_ACCOUNT_ID)
+}
+
+pub fn kill_for(cfg: &Path, account_id: &str) -> Result<String, String> {
+    let acct_id = normalize_account_id(Some(account_id));
     KILL_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
-    let broker_name = with_state_mut(cfg, |s| {
+    let broker_name = with_state_mut_for(cfg, &acct_id, |s| {
         s.attivo = false;
         s.auto_esegui = false;
         s.proposte.clear();
         Ok(s.broker.clone())
     })?;
-    let r = if broker_name.is_empty() || !broker::has_keys(&broker_name) { Ok(()) } else { broker::cancel_all(&broker_name) };
+    let r = if broker_name.is_empty() || !broker::has_keys_for(&broker_name, &acct_id) {
+        Ok(())
+    } else {
+        broker::with_account_scope(&acct_id, || broker::cancel_all(&broker_name))
+    };
     let stem = cfg.file_stem().and_then(|x| x.to_str()).unwrap_or("aegis");
     crate::notify::send_event(
         crate::notify::EventKind::KillSwitch,
         stem,
-        &format!("Modalita' reale disattivata e ordini aperti annullati su {broker_name}."),
+        &format!("Modalita' reale disattivata e ordini aperti annullati su {broker_name} (account {acct_id})."),
     );
     r.map(|_| "modalita' reale disattivata e ordini aperti annullati".to_string())
 }
 
+pub fn kill_all_accounts(cfg: &Path) -> Vec<(String, Result<String, String>)> {
+    let mut out = Vec::new();
+    for meta in list_accounts(cfg) {
+        let s = load_for(cfg, &meta.id);
+        if s.attivo || (!s.broker.is_empty() && broker::has_keys_for(&s.broker, &meta.id)) {
+            out.push((meta.nome, kill_for(cfg, &meta.id)));
+        }
+    }
+    out
+}
+
 /// Stato per l'interfaccia (con il conto letto dal broker, se le chiavi ci sono).
+#[allow(dead_code)]
 pub fn status(cfg: &Path) -> Value {
-    let s = load(cfg);
+    status_for(cfg, None)
+}
+
+pub fn status_for(cfg: &Path, account_id: Option<&str>) -> Value {
+    let accounts_meta = list_accounts(cfg);
+    let acct_id = resolve_account_id(cfg, account_id, false).unwrap_or_else(|_| DEFAULT_ACCOUNT_ID.to_string());
+    let acct_nome = accounts_meta
+        .iter()
+        .find(|a| a.id == acct_id)
+        .map(|a| a.nome.clone())
+        .unwrap_or_else(|| "Principale".to_string());
+    let s = load_for(cfg, &acct_id);
     let allowed = broker::brokers_for(&cfg.to_string_lossy());
     let brokers: Vec<Value> = allowed
         .iter()
         .filter_map(|id| broker::info(id))
-        .map(|b| json!({ "id": b.id, "nome": b.name, "soldiVeri": b.real_money, "valuta": b.currency, "haChiavi": broker::has_keys(b.id) }))
+        .map(|b| json!({ "id": b.id, "nome": b.name, "soldiVeri": b.real_money, "valuta": b.currency, "haChiavi": broker::has_keys_for(b.id, &acct_id) }))
+        .collect();
+    let accounts_json: Vec<Value> = accounts_meta
+        .iter()
+        .map(|m| {
+            let st = load_for(cfg, &m.id);
+            let binfo = broker::info(&st.broker);
+            let ha_chiavi = !st.broker.is_empty() && broker::has_keys_for(&st.broker, &m.id);
+            json!({
+                "id": m.id,
+                "nome": m.nome,
+                "broker": st.broker,
+                "brokerNome": binfo.map(|b| b.name).unwrap_or(st.broker.as_str()),
+                "attivo": st.attivo,
+                "autoEsegui": st.auto_esegui,
+                "soldiVeri": binfo.map(|b| b.real_money).unwrap_or(false),
+                "haChiavi": ha_chiavi,
+                "proposte": st.proposte.len(),
+            })
+        })
         .collect();
     let mut recon: Value = Value::Null;
-    let account = if !s.broker.is_empty() && broker::has_keys(&s.broker) {
-        match broker::account(&s.broker) {
+    let account = if !s.broker.is_empty() && broker::has_keys_for(&s.broker, &acct_id) {
+        match broker::with_account_scope(&acct_id, || broker::account(&s.broker)) {
             Ok(a) => {
                 if let Some(rep) = crate::bot::read_report(cfg) {
                     let universe: Vec<String> = rep["universo"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -914,6 +1229,9 @@ pub fn status(cfg: &Path) -> Value {
         .map(|p| st_cfg.costs.fee(p.importo))
         .sum();
     json!({
+        "accountId": acct_id,
+        "accountNome": acct_nome,
+        "accounts": accounts_json,
         "broker": s.broker, "brokers": brokers, "attivo": s.attivo, "autoEsegui": s.auto_esegui, "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
         "duplicateWindowSec": s.duplicate_window_sec, "limitCollarBps": s.limit_collar_bps,
         "maxPriceDevPct": s.max_price_dev_pct, "maxDataAgeDays": s.max_data_age_days,
@@ -926,6 +1244,37 @@ pub fn status(cfg: &Path) -> Value {
         "proposte": s.proposte, "storico": s.storico.iter().rev().take(100).cloned().collect::<Vec<_>>(),
         "simulazione": crate::bot::read_report(cfg).is_some(),
     })
+}
+
+pub fn market_accounts_overview(cfg: &Path) -> Vec<Value> {
+    list_accounts(cfg)
+        .into_iter()
+        .map(|m| {
+            let s = load_for(cfg, &m.id);
+            let binfo = broker::info(&s.broker);
+            let ha_chiavi = !s.broker.is_empty() && broker::has_keys_for(&s.broker, &m.id);
+            let conto = if ha_chiavi {
+                match broker::with_account_scope(&m.id, || broker::account(&s.broker)) {
+                    Ok(a) => json!({ "ok": true, "valore": a.equity, "liquidita": a.cash, "valuta": a.currency }),
+                    Err(e) => json!({ "ok": false, "errore": e }),
+                }
+            } else {
+                Value::Null
+            };
+            json!({
+                "id": m.id,
+                "nome": m.nome,
+                "broker": s.broker,
+                "brokerNome": binfo.map(|b| b.name).unwrap_or(s.broker.as_str()),
+                "attivo": s.attivo,
+                "autoEsegui": s.auto_esegui,
+                "soldiVeri": binfo.map(|b| b.real_money).unwrap_or(false),
+                "haChiavi": ha_chiavi,
+                "proposte": s.proposte.len(),
+                "conto": conto,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1147,5 +1496,72 @@ mod tests {
         assert!(validate_auto_exec_limits(&s, true, true).is_err());
         s.max_ordini_giorno = 5;
         assert!(validate_auto_exec_limits(&s, true, true).is_ok());
+    }
+
+    #[test]
+    fn multi_account_lifecycle_and_isolation() {
+        let tmp = std::env::temp_dir().join(format!("aegis_test_multi_{}.toml", std::process::id()));
+        std::fs::write(&tmp, "capital = 1000.0\n").unwrap();
+        let _ = std::fs::remove_file(accounts_index_path(&tmp));
+        let _ = std::fs::remove_file(state_path(&tmp));
+
+        // 1. Default legacy presente
+        let initial = list_accounts(&tmp);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].id, "default");
+        assert_eq!(initial[0].nome, "Principale");
+
+        // 2. Aggiunta secondo account con broker specifico + slug unico anche con nomi uguali
+        let a2 = add_account(&tmp, "Conto 100€", "alpaca_paper").unwrap();
+        assert_eq!(a2.id, "conto_100");
+        assert_eq!(a2.nome, "Conto 100€");
+        let a3 = add_account(&tmp, "Conto 100€", "alpaca_live").unwrap();
+        assert_eq!(a3.id, "conto_100_2");
+
+        // 3. Isolamento stato, budget e proposte tra account
+        with_state_mut_for(&tmp, &a2.id, |st| {
+            st.budget = 100.0;
+            st.attivo = true;
+            st.proposte.push(Proposal { id: "p-nvda".into(), lato: "VETO-AI".into(), titolo: "NVDA".into(), ..Default::default() });
+            Ok(())
+        }).unwrap();
+        with_state_mut_for(&tmp, DEFAULT_ACCOUNT_ID, |st| {
+            st.broker = "alpaca_paper".into();
+            st.budget = 5000.0;
+            Ok(())
+        }).unwrap();
+
+        assert!((load_for(&tmp, DEFAULT_ACCOUNT_ID).budget - 5000.0).abs() < 1e-9);
+        assert!((load_for(&tmp, &a2.id).budget - 100.0).abs() < 1e-9);
+        assert!(load_for(&tmp, DEFAULT_ACCOUNT_ID).proposte.is_empty());
+        assert_eq!(load_for(&tmp, &a2.id).proposte.len(), 1);
+
+        // 4. Override veto su tutti gli account sblocca a2
+        assert!(clear_veto_on_all_accounts(&tmp, "NVDA", "OK").unwrap());
+        assert_eq!(load_for(&tmp, &a2.id).proposte[0].lato, "COMPRA");
+
+        // 5. Rinomina
+        let ren = rename_account(&tmp, &a2.id, "Conto Test 100€").unwrap();
+        assert_eq!(ren.nome, "Conto Test 100€");
+
+        // 6. Rifiuta eliminazione se attivo
+        assert!(delete_account(&tmp, &a2.id).is_err());
+
+        // 7. kill_all_accounts disattiva a2, poi eliminazione riesce e rimuove il file JSON
+        let killed = kill_all_accounts(&tmp);
+        assert!(!killed.is_empty());
+        assert!(!load_for(&tmp, &a2.id).attivo);
+
+        delete_account(&tmp, &a2.id).unwrap();
+        assert!(!state_path_for(&tmp, &a2.id).exists());
+        delete_account(&tmp, &a3.id).unwrap();
+        assert!(!state_path_for(&tmp, &a3.id).exists());
+
+        // 8. Rifiuta eliminazione dell'ultimo account rimasto
+        assert!(delete_account(&tmp, DEFAULT_ACCOUNT_ID).is_err());
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(accounts_index_path(&tmp));
+        let _ = std::fs::remove_file(state_path(&tmp));
     }
 }

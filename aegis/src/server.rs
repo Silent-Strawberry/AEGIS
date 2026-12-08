@@ -304,12 +304,18 @@ fn bot_cycle(state: &Shared) {
             lock_state(&state).bot.log("spike", &m, &msg);
             crate::notify::send_event(crate::notify::EventKind::MarketSpike, &m, &msg);
         }
-        // conto reale: prepara gli ordini; li invia automaticamente SOLO se auto_esegui e' attivo sul conto
-        let live_cfg = crate::live::load(&cfg);
-        if live_cfg.attivo && !crate::gui_api::is_real() {
-            lock_state(&state).bot.log("info", &m, "conto reale attivo ma AEGIS e' in SIMULAZIONE: nessun ordine preparato");
-        } else if live_cfg.attivo {
-            match crate::live::propose(&cfg) {
+        // conti reali: itera su tutti gli account attivi del mercato; prepara gli ordini e li invia automaticamente SOLO se auto_esegui e' attivo
+        for acct_meta in crate::live::list_accounts(&cfg) {
+            let live_cfg = crate::live::load_for(&cfg, &acct_meta.id);
+            if !live_cfg.attivo {
+                continue;
+            }
+            let tag = format!("[{}]", acct_meta.nome);
+            if !crate::gui_api::is_real() {
+                lock_state(&state).bot.log("info", &m, format!("{tag} conto reale attivo ma AEGIS e' in SIMULAZIONE: nessun ordine preparato"));
+                continue;
+            }
+            match crate::live::propose_for(&cfg, &acct_meta.id) {
                 Ok(s) if !s.proposte.is_empty() => {
                     if s.auto_esegui {
                         let (ids, skipped_shock) = crate::live::select_auto_exec_ids(&s.proposte, tensione);
@@ -317,11 +323,11 @@ fn bot_cycle(state: &Shared) {
                             lock_state(&state).bot.log(
                                 "spike",
                                 &m,
-                                format!("AUTO-ESECUZIONE: {skipped_shock} acquisti trattenuti per Radar SHOCK CRITICO (tensione {tensione}/100); vendite consentite"),
+                                format!("{tag} AUTO-ESECUZIONE: {skipped_shock} acquisti trattenuti per Radar SHOCK CRITICO (tensione {tensione}/100); vendite consentite"),
                             );
                         }
                         if !ids.is_empty() {
-                            match crate::live::approve(&cfg, &ids) {
+                            match crate::live::approve_for(&cfg, &acct_meta.id, &ids) {
                                 Ok(done) => {
                                     let mut n_ok = 0usize;
                                     let mut n_err = 0usize;
@@ -332,32 +338,32 @@ fn bot_cycle(state: &Shared) {
                                             st.bot.log(
                                                 if r.esito == "INVIATO" { "reale" } else { "errore" },
                                                 &m,
-                                                format!("AUTO-ORDINE {} {} {} ({:.2}): {} {}", r.lato, r.titolo, r.broker, r.importo, r.esito, r.dettaglio),
+                                                format!("{tag} AUTO-ORDINE {} {} {} ({:.2}): {} {}", r.lato, r.titolo, r.broker, r.importo, r.esito, r.dettaglio),
                                             );
                                         }
                                     }
                                     crate::notify::send_event(
                                         crate::notify::EventKind::Proposals,
                                         &m,
-                                        &format!("AUTO-ESECUZIONE su {}: {} inviati, {} rifiutati/errori.", s.broker, n_ok, n_err),
+                                        &format!("{tag} AUTO-ESECUZIONE su {}: {} inviati, {} rifiutati/errori.", s.broker, n_ok, n_err),
                                     );
                                 }
-                                Err(e) => lock_state(&state).bot.log("errore", &m, format!("auto-esecuzione: {e}")),
+                                Err(e) => lock_state(&state).bot.log("errore", &m, format!("{tag} auto-esecuzione: {e}")),
                             }
                         }
                         if s.proposte.len() > ids.len() {
                             lock_state(&state).bot.log(
                                 "reale",
                                 &m,
-                                format!("{} proposte bloccate o trattenute restano in Conto reale per verifica manuale", s.proposte.len() - ids.len()),
+                                format!("{tag} {} proposte bloccate o trattenute restano in Conto reale per verifica manuale", s.proposte.len() - ids.len()),
                             );
                         }
                     } else {
-                        lock_state(&state).bot.log("reale", &m, format!("{} ordini da approvare nella vista Conto reale", s.proposte.len()));
+                        lock_state(&state).bot.log("reale", &m, format!("{tag} {} ordini da approvare nella vista Conto reale", s.proposte.len()));
                     }
                 }
-                Ok(_) => lock_state(&state).bot.log("reale", &m, "conto reale gia' allineato al bot: nessun ordine"),
-                Err(e) => lock_state(&state).bot.log("errore", &m, format!("conto reale: {e}")),
+                Ok(_) => lock_state(&state).bot.log("reale", &m, format!("{tag} conto reale gia' allineato al bot: nessun ordine")),
+                Err(e) => lock_state(&state).bot.log("errore", &m, format!("{tag} conto reale: {e}")),
             }
         }
         // KAIRA AI Mind: analisi automatica event-driven / periodica in thread separato non bloccante
@@ -575,7 +581,13 @@ fn bot_loop(state: Shared) {
         // sessione del Client Portal Gateway di Interactive Brokers: va tenuta viva ogni pochi minuti
         if last_tickle.elapsed() > Duration::from_secs(240) {
             last_tickle = Instant::now();
-            if crate::markets().iter().any(|(_, m)| { let s = crate::live::load(Path::new(m)); s.attivo && matches!(s.broker.as_str(), "ibkr" | "ibkr_us") }) {
+            if crate::markets().iter().any(|(_, m)| {
+                let p = Path::new(m);
+                crate::live::list_accounts(p).iter().any(|a| {
+                    let s = crate::live::load_for(p, &a.id);
+                    s.attivo && matches!(s.broker.as_str(), "ibkr" | "ibkr_us")
+                })
+            }) {
                 std::thread::spawn(crate::broker::ib_tickle);
             }
         }
@@ -1247,7 +1259,7 @@ fn handle(mut req: Request, state: Shared) {
                 let sym = v["simbolo"].as_str().unwrap_or("").trim();
                 let motivo = v["motivo"].as_str().unwrap_or("").trim();
                 let res = crate::kaira_ai::override_veto(&m, sym, motivo)?;
-                let _ = crate::live::clear_veto_on_proposal(Path::new(&m), sym, motivo);
+                let _ = crate::live::clear_veto_on_all_accounts(Path::new(&m), sym, motivo);
                 lock_state(&state).bot.log("ai", &m, format!("Override manuale VETO-AI su {}: {}", sym.to_uppercase(), motivo));
                 Ok(res)
             })
@@ -1389,8 +1401,19 @@ fn handle(mut req: Request, state: Shared) {
             })
         }),
         (Method::Get, "/api/live") => market_file(&q).and_then(|m| live_json(&m)),
-        (Method::Get, "/api/reale") => market_file(&q).map(|m| crate::live::status(Path::new(&m))),
-        (Method::Get, "/api/reale/salute") => market_file(&q).map(|m| crate::live::preflight(Path::new(&m))),
+        (Method::Get, "/api/reale") => market_file(&q).map(|m| crate::live::status_for(Path::new(&m), q.get("a").map(String::as_str))),
+        (Method::Get, "/api/reale/salute") => market_file(&q).map(|m| crate::live::preflight_for(Path::new(&m), q.get("a").map(String::as_str))),
+        (Method::Get, "/api/reale/tutti") => {
+            let mut rows = Vec::new();
+            for (nome, file) in crate::markets() {
+                for mut item in crate::live::market_accounts_overview(Path::new(&file)) {
+                    item["mercato"] = json!(nome);
+                    item["file"] = json!(file);
+                    rows.push(item);
+                }
+            }
+            Ok(json!({ "conti": rows }))
+        }
         (Method::Get, "/api/stato-globale") => {
             let mut rows = Vec::new();
             for (label, file) in [("Europa", "aegis_europa.toml"), ("USA", "aegis.toml"), ("Crypto", "aegis_crypto.toml")] {
@@ -1420,24 +1443,60 @@ fn handle(mut req: Request, state: Shared) {
             let m = v["m"].as_str().unwrap_or("aegis");
             crate::notify::send_test(m).map(|msg| json!({ "ok": true, "messaggio": msg }))
         }
+        (Method::Post, "/api/reale/account/aggiungi") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let nome = v["nome"].as_str().unwrap_or("");
+                let broker_id = v["broker"].as_str().unwrap_or("");
+                let meta = crate::live::add_account(Path::new(&m), nome, broker_id)?;
+                lock_state(&state).bot.log("reale", &m, format!("aggiunto nuovo account '{}' ({})", meta.nome, meta.id));
+                Ok(json!({ "ok": true, "account": meta }))
+            })
+        }
+        (Method::Post, "/api/reale/account/rinomina") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let acct = v["account"].as_str().unwrap_or("");
+                let nome = v["nome"].as_str().unwrap_or("");
+                let meta = crate::live::rename_account(Path::new(&m), acct, nome)?;
+                Ok(json!({ "ok": true, "account": meta }))
+            })
+        }
+        (Method::Post, "/api/reale/account/elimina") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let acct = v["account"].as_str().unwrap_or("");
+                crate::live::delete_account(Path::new(&m), acct)?;
+                lock_state(&state).bot.log("reale", &m, format!("eliminato account ({acct})"));
+                Ok(json!({ "ok": true }))
+            })
+        }
         (Method::Post, "/api/reale/chiavi") => {
             let v = read_body(&mut req);
             let b = v["broker"].as_str().unwrap_or("").to_string();
-            crate::broker::save_keys(&b, v["chiave"].as_str().unwrap_or(""), v["segreto"].as_str().unwrap_or("")).and_then(|_| {
-                lock_state(&state).bot.log("reale", "", format!("chiavi API salvate per {b} (cifrate su questo PC)"));
-                crate::broker::account(&b).map(|a| json!({ "ok": true, "valore": a.equity, "valuta": a.currency })).or_else(|e| Ok(json!({ "ok": false, "errore": e })))
+            let acct = crate::live::normalize_account_id(v["account"].as_str());
+            crate::broker::save_keys_for(&b, &acct, v["chiave"].as_str().unwrap_or(""), v["segreto"].as_str().unwrap_or("")).and_then(|_| {
+                lock_state(&state).bot.log("reale", "", format!("chiavi API salvate per {b} (account {acct}, cifrate su questo PC)"));
+                crate::broker::with_account_scope(&acct, || crate::broker::account(&b))
+                    .map(|a| json!({ "ok": true, "valore": a.equity, "valuta": a.currency }))
+                    .or_else(|e| Ok(json!({ "ok": false, "errore": e })))
             })
         }
         (Method::Post, "/api/reale/chiavi/elimina") => {
             let v = read_body(&mut req);
-            crate::broker::delete_keys(v["broker"].as_str().unwrap_or("")).map(|_| json!({ "ok": true }))
+            let acct = crate::live::normalize_account_id(v["account"].as_str());
+            crate::broker::delete_keys_for(v["broker"].as_str().unwrap_or(""), &acct).map(|_| json!({ "ok": true }))
         }
         (Method::Post, "/api/reale/impostazioni") => {
             let v = read_body(&mut req);
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             market_file(&mq).and_then(|m| {
                 let cfg = PathBuf::from(&m);
-                crate::live::with_state_mut(&cfg, |s| {
+                let acct = crate::live::resolve_account_id(&cfg, v["account"].as_str(), true)?;
+                crate::live::with_state_mut_for(&cfg, &acct, |s| {
                     if let Some(b) = v["broker"].as_str() {
                         if crate::broker::brokers_for(&m).contains(&b) && b != s.broker {
                             s.broker = b.to_string();
@@ -1458,15 +1517,16 @@ fn handle(mut req: Request, state: Shared) {
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             market_file(&mq).and_then(|m| {
                 let cfg = PathBuf::from(&m);
+                let acct = crate::live::resolve_account_id(&cfg, v["account"].as_str(), true)?;
                 let on = v["attivo"].as_bool().unwrap_or(false);
-                let msg = crate::live::with_state_mut(&cfg, |s| {
+                let msg = crate::live::with_state_mut_for(&cfg, &acct, |s| {
                     let real = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
                     let confirmed = v["conferma"].as_bool() == Some(true)
                         || matches!(v["conferma"].as_str(), Some("SI") | Some("ATTIVA"));
                     if on && real && !confirmed {
                         return Err("conferma richiesta per attivare il conto con soldi veri".into());
                     }
-                    if on && !crate::broker::has_keys(&s.broker) {
+                    if on && !crate::broker::has_keys_for(&s.broker, &acct) {
                         return Err("inserisci prima le chiavi API del conto".into());
                     }
                     s.attivo = on;
@@ -1475,9 +1535,9 @@ fn handle(mut req: Request, state: Shared) {
                         s.proposte.clear();
                     }
                     Ok(if on {
-                        format!("modalita' REALE attivata su {} ({})", s.broker, if real { "soldi veri" } else { "conto di prova" })
+                        format!("[{acct}] modalita' REALE attivata su {} ({})", s.broker, if real { "soldi veri" } else { "conto di prova" })
                     } else {
-                        "modalita' reale disattivata".to_string()
+                        format!("[{acct}] modalita' reale disattivata")
                     })
                 })?;
                 lock_state(&state).bot.log("reale", &m, msg);
@@ -1489,25 +1549,26 @@ fn handle(mut req: Request, state: Shared) {
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             market_file(&mq).and_then(|m| {
                 let cfg = PathBuf::from(&m);
+                let acct = crate::live::resolve_account_id(&cfg, v["account"].as_str(), true)?;
                 let on = v["autoEsegui"].as_bool().unwrap_or(false);
                 let confirmed = v["conferma"].as_bool() == Some(true)
                     || matches!(v["conferma"].as_str(), Some("AUTO") | Some("SI"));
-                let msg = crate::live::with_state_mut(&cfg, |s| {
+                let msg = crate::live::with_state_mut_for(&cfg, &acct, |s| {
                     if on {
-                        if !crate::broker::has_keys(&s.broker) {
+                        if !crate::broker::has_keys_for(&s.broker, &acct) {
                             return Err("inserisci prima le chiavi API del conto".into());
                         }
                         let real = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
                         crate::live::validate_auto_exec_limits(s, real, confirmed)?;
                         s.auto_esegui = true;
                         Ok(format!(
-                            "AUTO-ESECUZIONE attivata su {} ({})",
+                            "[{acct}] AUTO-ESECUZIONE attivata su {} ({})",
                             s.broker,
                             if real { "soldi veri" } else { "conto di prova" }
                         ))
                     } else {
                         s.auto_esegui = false;
-                        Ok("auto-esecuzione disattivata (torna ad approvazione manuale)".to_string())
+                        Ok(format!("[{acct}] auto-esecuzione disattivata (torna ad approvazione manuale)"))
                     }
                 })?;
                 lock_state(&state).bot.log("reale", &m, msg);
@@ -1517,7 +1578,11 @@ fn handle(mut req: Request, state: Shared) {
         (Method::Post, "/api/reale/proponi") => {
             let v = read_body(&mut req);
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
-            market_file(&mq).and_then(|m| crate::live::propose(Path::new(&m)).map(|s| json!({ "ok": true, "proposte": s.proposte.len() })))
+            market_file(&mq).and_then(|m| {
+                let cfg = PathBuf::from(&m);
+                let acct = crate::live::resolve_account_id(&cfg, v["account"].as_str(), true)?;
+                crate::live::propose_for(&cfg, &acct).map(|s| json!({ "ok": true, "proposte": s.proposte.len() }))
+            })
         }
         (Method::Post, "/api/reale/approva") | (Method::Post, "/api/reale/rifiuta") => {
             let approve = path.ends_with("approva");
@@ -1525,18 +1590,20 @@ fn handle(mut req: Request, state: Shared) {
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             let ids: Vec<String> = v["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             market_file(&mq).and_then(|m| {
+                let cfg = PathBuf::from(&m);
+                let acct = crate::live::resolve_account_id(&cfg, v["account"].as_str(), true)?;
                 if approve {
                     if !crate::gui_api::is_real() {
                         return Err("AEGIS e' in SIMULAZIONE: passa a REALE con l'interruttore in alto per inviare ordini".to_string());
                     }
-                    let done = crate::live::approve(Path::new(&m), &ids)?;
+                    let done = crate::live::approve_for(&cfg, &acct, &ids)?;
                     let mut st = lock_state(&state);
                     for r in &done {
-                        st.bot.log(if r.esito == "INVIATO" { "reale" } else { "errore" }, &m, format!("ordine {} {} {} ({:.2}): {} {}", r.lato, r.titolo, r.broker, r.importo, r.esito, r.dettaglio));
+                        st.bot.log(if r.esito == "INVIATO" { "reale" } else { "errore" }, &m, format!("[{acct}] ordine {} {} {} ({:.2}): {} {}", r.lato, r.titolo, r.broker, r.importo, r.esito, r.dettaglio));
                     }
                     Ok(json!({ "ok": true, "inviati": done.iter().filter(|r| r.esito == "INVIATO").count(), "errori": done.iter().filter(|r| r.esito != "INVIATO").map(|r| format!("{}: {}", r.titolo, r.dettaglio)).collect::<Vec<_>>() }))
                 } else {
-                    crate::live::reject(Path::new(&m), &ids).map(|_| json!({ "ok": true }))
+                    crate::live::reject_for(&cfg, &acct, &ids).map(|_| json!({ "ok": true }))
                 }
             })
         }
@@ -1544,8 +1611,10 @@ fn handle(mut req: Request, state: Shared) {
             let v = read_body(&mut req);
             let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
             market_file(&mq).and_then(|m| {
-                let r = crate::live::kill(Path::new(&m));
-                lock_state(&state).bot.log("kill", &m, format!("KILL-SWITCH del conto reale: {}", r.clone().unwrap_or_else(|e| e)));
+                let cfg = PathBuf::from(&m);
+                let acct = crate::live::resolve_account_id(&cfg, v["account"].as_str(), true)?;
+                let r = crate::live::kill_for(&cfg, &acct);
+                lock_state(&state).bot.log("kill", &m, format!("KILL-SWITCH account [{acct}]: {}", r.clone().unwrap_or_else(|e| e)));
                 r.map(|x| json!({ "ok": true, "messaggio": x }))
             })
         }
@@ -1607,10 +1676,8 @@ fn handle(mut req: Request, state: Shared) {
             let _ = crate::gui_api::set_mode("simulazione");
             for (_, m) in crate::markets() {
                 let cfg = PathBuf::from(&m);
-                let ls = crate::live::load(&cfg);
-                if ls.attivo || (!ls.broker.is_empty() && crate::broker::has_keys(&ls.broker)) {
-                    let r = crate::live::kill(&cfg);
-                    lock_state(&state).bot.log("kill", &m, format!("conto reale: {}", r.unwrap_or_else(|e| e)));
+                for (acct_nome, r) in crate::live::kill_all_accounts(&cfg) {
+                    lock_state(&state).bot.log("kill", &m, format!("conto reale [{acct_nome}]: {}", r.unwrap_or_else(|e| e)));
                 }
             }
             Ok(json!({ "ok": true }))

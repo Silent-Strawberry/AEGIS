@@ -159,36 +159,80 @@ fn save_all(v: &Value) -> Result<(), String> {
 
 static KEYS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn save_keys(broker: &str, key: &str, secret: &str) -> Result<(), String> {
+std::thread_local! {
+    static ACTIVE_ACCOUNT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub fn key_slot(broker: &str, account_id: &str) -> String {
+    let a = account_id.trim();
+    if a.is_empty() || a == "default" {
+        broker.to_string()
+    } else {
+        format!("{broker}@{a}")
+    }
+}
+
+/// Esegue `f` usando le chiavi DPAPI isolate dell'account indicato (ripristino garantito anche in caso di panic).
+pub fn with_account_scope<T>(account_id: &str, f: impl FnOnce() -> T) -> T {
+    struct Reset(String);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_ACCOUNT.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = ACTIVE_ACCOUNT.with(|c| std::mem::replace(&mut *c.borrow_mut(), account_id.trim().to_string()));
+    let _guard = Reset(prev);
+    f()
+}
+
+pub fn save_keys_for(broker: &str, account_id: &str, key: &str, secret: &str) -> Result<(), String> {
     if info(broker).is_none() {
         return Err("broker sconosciuto".into());
     }
     if key.trim().is_empty() || secret.trim().is_empty() {
         return Err("inserisci chiave e segreto".into());
     }
+    let slot = key_slot(broker, account_id);
     let _g = KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load_all();
-    all[broker] = json!({ "key": key.trim(), "secret": secret.trim() });
+    all[slot] = json!({ "key": key.trim(), "secret": secret.trim() });
     save_all(&all)
 }
 
-pub fn delete_keys(broker: &str) -> Result<(), String> {
+#[allow(dead_code)]
+pub fn save_keys(broker: &str, key: &str, secret: &str) -> Result<(), String> {
+    save_keys_for(broker, "default", key, secret)
+}
+
+pub fn delete_keys_for(broker: &str, account_id: &str) -> Result<(), String> {
+    let slot = key_slot(broker, account_id);
     let _g = KEYS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = load_all();
     if let Some(o) = all.as_object_mut() {
-        o.remove(broker);
+        o.remove(&slot);
     }
     save_all(&all)
 }
 
+#[allow(dead_code)]
+pub fn delete_keys(broker: &str) -> Result<(), String> {
+    delete_keys_for(broker, "default")
+}
+
 /// Interactive Brokers non usa chiavi: l'accesso si fa nel Client Portal Gateway.
+pub fn has_keys_for(broker: &str, account_id: &str) -> bool {
+    matches!(broker, "ibkr" | "ibkr_us") || load_all().get(&key_slot(broker, account_id)).is_some()
+}
+
+#[allow(dead_code)]
 pub fn has_keys(broker: &str) -> bool {
-    matches!(broker, "ibkr" | "ibkr_us") || load_all().get(broker).is_some()
+    has_keys_for(broker, "default")
 }
 
 fn keys(broker: &str) -> Result<(String, String), String> {
+    let slot = ACTIVE_ACCOUNT.with(|c| key_slot(broker, &c.borrow()));
     let all = load_all();
-    let k = all.get(broker).ok_or("chiavi API non inserite per questo conto")?;
+    let k = all.get(&slot).ok_or("chiavi API non inserite per questo conto")?;
     Ok((k["key"].as_str().unwrap_or("").to_string(), k["secret"].as_str().unwrap_or("").to_string()))
 }
 
@@ -1652,5 +1696,29 @@ mod tests {
         assert!((lp_gbx - 100.0).abs() < 1e-4);
         assert!(ib_eur_to_native_limit(f64::NAN, 1.0).is_err());
         assert!(ib_eur_to_native_limit(10.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn account_key_slot_and_scope_isolation() {
+        assert_eq!(key_slot("bitvavo", ""), "bitvavo");
+        assert_eq!(key_slot("bitvavo", "default"), "bitvavo");
+        assert_eq!(key_slot("bitvavo", "conto_100"), "bitvavo@conto_100");
+
+        let outer = with_account_scope("conto_a", || {
+            let inner = with_account_scope("conto_b", || ACTIVE_ACCOUNT.with(|c| c.borrow().clone()));
+            assert_eq!(inner, "conto_b");
+            ACTIVE_ACCOUNT.with(|c| c.borrow().clone())
+        });
+        assert_eq!(outer, "conto_a");
+        assert_eq!(ACTIVE_ACCOUNT.with(|c| c.borrow().clone()), "");
+
+        // Verifica ripristino anche dopo panic
+        let res = std::panic::catch_unwind(|| {
+            with_account_scope("conto_panic", || -> () {
+                panic!("simulated panic");
+            });
+        });
+        assert!(res.is_err());
+        assert_eq!(ACTIVE_ACCOUNT.with(|c| c.borrow().clone()), "");
     }
 }

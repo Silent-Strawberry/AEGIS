@@ -66,8 +66,8 @@ const keyOf = file => (/crypto/i.test(file) ? 'crypto' : /europa/i.test(file) ? 
 
 export async function mount(root, { signal } = {}) {
   const real = isReal();
-  root.append(desc('Impostazioni conti: collega i tuoi conti reali', [
-    'Qui colleghi un conto vero per ogni mercato. Il conto copia il portafoglio del bot che impara: dopo ogni ciclo AEGIS calcola gli ordini che servono per allineare il conto al bot e te li PROPONE. Un ordine parte solo se lo approvi tu, e solo con l\'interruttore in alto su REALE.',
+  root.append(desc('Impostazioni conti: collega più account per ogni mercato', [
+    'Qui colleghi uno o più account broker indipendenti per ogni mercato (es. conto principale, conto test, broker diversi). Ogni account ha chiavi API cifrate, budget, limiti e auto-esecuzione separati e copia il portafoglio del bot che impara.',
     real ? 'Sei in modalità REALE: gli ordini approvati partono davvero.' : 'Sei in modalità SIMULAZIONE: puoi collegare i conti e vedere le proposte, ma nessun ordine può essere inviato finché non passi a REALE.',
   ], [
     'Passi consigliati: 1) collega il conto di prova (paper), 2) imposta budget e limiti, 3) attiva il conto, 4) passa a REALE e approva i primi ordini, 5) solo dopo qualche settimana passa al conto con soldi veri.',
@@ -92,23 +92,112 @@ export async function mount(root, { signal } = {}) {
   function marketAccounts(m) {
     const box = h('div');
     const file = m.file;
-    const load = () => loadInto(box, () => get(`/api/reale?m=${encodeURIComponent(file)}`, { signal, timeoutMs: 60000 }), d => render(d), { signal });
+    const storageKey = `aegis.acct.${file}`;
+    let activeAcct = sessionStorage.getItem(storageKey) || '';
+    const load = () => {
+      const qs = `m=${encodeURIComponent(file)}${activeAcct ? `&a=${encodeURIComponent(activeAcct)}` : ''}`;
+      return loadInto(box, () => get(`/api/reale?${qs}`, { signal, timeoutMs: 60000 }), d => render(d), { signal });
+    };
 
     function render(d) {
       if (!d.brokers.length) {
         return h('section', { class: 'card big-empty' }, h('h2', { text: `Nessun conto reale collegabile per ${m.nome}` }),
           h('p', { text: 'Il conto reale è disponibile per USA (Alpaca), Europa (Interactive Brokers) e Crypto (Bitvavo).' }));
       }
+      activeAcct = d.accountId || 'default';
+      sessionStorage.setItem(storageKey, activeAcct);
+      const acctNome = d.accountNome || 'Principale';
       const out = [];
       const b = d.brokers.find(x => x.id === d.broker) ?? d.brokers[0];
       const cur = b.valuta;
+      const accounts = Array.isArray(d.accounts) && d.accounts.length
+        ? d.accounts
+        : [{ id: activeAcct, nome: acctNome, broker: b.id, brokerNome: b.nome, attivo: d.attivo, autoEsegui: d.autoEsegui, haChiavi: b.haChiavi, proposte: d.proposte?.length ?? 0 }];
+
+      // ---- selettore account del portafoglio ----
+      const acctCard = card(`Account di ${m.nome} (${accounts.length})`, {
+        actions: [
+          btn('+ Aggiungi account', async () => {
+            const brokerPick = select(d.brokers.map(x => ({ value: x.id, label: x.nome })), b.id);
+            const r = await openModal({
+              title: `Nuovo account per ${m.nome}`,
+              text: 'Ogni account ha credenziali API cifrate, budget, limiti, proposte e auto-esecuzione indipendenti.',
+              fields: [{ name: 'nome', label: 'Nome account', value: '', placeholder: 'es. Conto 100€, Alpaca Live, Bitvavo Test' }],
+              body: field('Sito / Broker iniziale', brokerPick),
+              validate: v => (!String(v.nome || '').trim() ? 'Inserisci un nome per il nuovo account.' : null),
+              actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Crea account', kind: 'primary' }],
+            });
+            if (!r) return;
+            try {
+              const res = await post('/api/reale/account/aggiungi', { m: file, nome: r.values.nome.trim(), broker: brokerPick.value });
+              activeAcct = res.account.id;
+              sessionStorage.setItem(storageKey, activeAcct);
+              toast(`Account "${res.account.nome}" creato.`, 'success');
+              load();
+            } catch { /* errore mostrato */ }
+          }, 'btn-primary'),
+          btn('Rinomina', async () => {
+            const r = await openModal({
+              title: 'Rinomina account',
+              fields: [{ name: 'nome', label: 'Nuovo nome account', value: acctNome, placeholder: 'Nome account' }],
+              validate: v => (!String(v.nome || '').trim() ? 'Inserisci un nome valido.' : null),
+              actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Salva', kind: 'primary' }],
+            });
+            if (!r) return;
+            try {
+              await post('/api/reale/account/rinomina', { m: file, account: activeAcct, nome: r.values.nome.trim() });
+              toast('Account rinominato.', 'success');
+              load();
+            } catch { /* errore mostrato */ }
+          }, 'btn-ghost'),
+          accounts.length > 1 ? btn('Elimina', async () => {
+            if (d.attivo) {
+              toast('Disattiva prima questo account in "Attivazione del conto" prima di eliminarlo.', 'warn');
+              return;
+            }
+            if (!(await confirmModal({
+              title: `Eliminare l'account "${acctNome}"?`,
+              text: 'Verranno rimossi stato, storico locale e chiavi API cifrate associate a questo account su questo mercato.',
+              confirmLabel: 'Elimina account',
+              danger: true,
+            }))) return;
+            try {
+              await post('/api/reale/account/elimina', { m: file, account: activeAcct });
+              activeAcct = '';
+              sessionStorage.removeItem(storageKey);
+              toast(`Account "${acctNome}" eliminato.`, 'info');
+              load();
+            } catch { /* errore mostrato */ }
+          }, 'btn-ghost') : null,
+        ].filter(Boolean),
+      });
+      acctCard.body.append(h('div', { class: 'chip-row' },
+        ...accounts.map(a => {
+          const isSel = a.id === activeAcct;
+          const badge = a.attivo ? (a.autoEsegui ? ' · ATTIVO/AUTO' : ' · ATTIVO') : (a.haChiavi && a.broker !== 'ibkr' && a.broker !== 'ibkr_us' ? ' ✓' : '');
+          const propTag = a.proposte ? ` (${a.proposte})` : '';
+          return h('button', {
+            class: `chip ${isSel ? (a.attivo ? 'gain' : 'warn') : ''}`.trim(),
+            attrs: { type: 'button' },
+            text: `${a.nome} · ${a.brokerNome || a.broker}${badge}${propTag}`,
+            on: {
+              click: () => {
+                if (a.id === activeAcct) return;
+                activeAcct = a.id;
+                sessionStorage.setItem(storageKey, activeAcct);
+                load();
+              },
+            },
+          });
+        })));
+      out.push(acctCard.el);
 
       out.push(h('div', { class: `banner ${d.attivo ? (d.soldiVeri ? 'banner-danger' : 'banner-warn') : 'banner-info'}` },
         h('span', { text: d.attivo
           ? (d.soldiVeri
-            ? `Conto ${b.nome} ATTIVO con soldi veri${d.autoEsegui ? ' · AUTO-ESECUZIONE ATTIVA (senza approvazione manuale)' : ''}${real ? '' : ' (nessun ordine finché sei in SIMULAZIONE)'}.`
-            : `Conto di prova ${b.nome} attivo${d.autoEsegui ? ' · AUTO-ESECUZIONE ATTIVA' : ''}: nessun soldo vero.`)
-          : `Conto di ${m.nome} non attivo: il bot non prepara ordini per questo mercato.` })));
+            ? `[${acctNome}] Conto ${b.nome} ATTIVO con soldi veri${d.autoEsegui ? ' · AUTO-ESECUZIONE ATTIVA (senza approvazione manuale)' : ''}${real ? '' : ' (nessun ordine finché sei in SIMULAZIONE)'}.`
+            : `[${acctNome}] Conto di prova ${b.nome} attivo${d.autoEsegui ? ' · AUTO-ESECUZIONE ATTIVA' : ''}: nessun soldo vero.`)
+          : `[${acctNome}] Account di ${m.nome} non attivo: il bot non prepara ordini per questo account.` })));
 
       if (d.notaCalendario) {
         out.push(h('div', { class: `hint ${d.giornoFestivo ? 'warn' : ''}`, text: `Calendario: ${d.notaCalendario}.` }));
@@ -120,7 +209,7 @@ export async function mount(root, { signal } = {}) {
         actions: [
           btn('Esegui controllo pre-trading', async () => {
             try {
-              const r = await get(`/api/reale/salute?m=${encodeURIComponent(file)}`, { signal });
+              const r = await get(`/api/reale/salute?m=${encodeURIComponent(file)}&a=${encodeURIComponent(activeAcct)}`, { signal });
               const cls = s => (s === 'ok' ? 'gain' : s === 'warn' ? 'warn' : 'loss');
               pfBox.replaceChildren(table([
                 { label: 'Controllo', value: x => x.nome },
@@ -165,10 +254,10 @@ export async function mount(root, { signal } = {}) {
       const isTradier = b.id === 'tradier_sandbox' || b.id === 'tradier_live';
       const cred1Label = isTradier ? 'Account ID' : 'API key';
       const cred2Label = isTradier ? 'Access Token' : 'API secret';
-      const conn = card(`Collegamento · ${m.nome}`, { cls: 'broker-card', actions: [connPill] });
+      const conn = card(`Collegamento · ${m.nome} — ${acctNome}`, { cls: 'broker-card', actions: [connPill] });
       const switchBroker = async nextId => {
         if (nextId === b.id) return;
-        try { await post('/api/reale/impostazioni', { m: file, broker: nextId, budget: d.budget ?? 0 }); load(); } catch { /* errore mostrato */ }
+        try { await post('/api/reale/impostazioni', { m: file, account: activeAcct, broker: nextId, budget: d.budget ?? 0 }); load(); } catch { /* errore mostrato */ }
       };
       const siteChips = h('div', { class: 'chip-row' },
         h('span', { class: 'hint', text: 'Siti disponibili:' }),
@@ -199,7 +288,7 @@ export async function mount(root, { signal } = {}) {
         isIbkr ? h('div', { class: 'form-actions' }, btn('Prova il collegamento', () => load(), 'btn-primary')) : h('div', { class: 'form-actions' },
           btn(b.haChiavi ? 'Sostituisci e prova' : 'Salva e prova', async () => {
             try {
-              const r = await post('/api/reale/chiavi', { broker: b.id, chiave: keyIn.value, segreto: secIn.value }, { timeoutMs: 60000 });
+              const r = await post('/api/reale/chiavi', { account: activeAcct, broker: b.id, chiave: keyIn.value, segreto: secIn.value }, { timeoutMs: 60000 });
               keyIn.value = ''; secIn.value = '';
               toast(r.ok ? `Collegato: valore del conto ${money(r.valore, r.valuta)}.` : `Credenziali salvate ma il broker risponde: ${r.errore}`, r.ok ? 'success' : 'error');
               load();
@@ -208,7 +297,7 @@ export async function mount(root, { signal } = {}) {
           b.haChiavi ? btn('Verifica collegamento', () => load(), 'btn-ghost') : null,
           b.haChiavi ? btn('Elimina le chiavi', async () => {
             if (!(await confirmModal({ title: 'Eliminare le chiavi?', text: 'AEGIS non potrà più leggere il conto né inviare ordini finché non le reinserisci.', confirmLabel: 'Elimina', danger: true }))) return;
-            try { await post('/api/reale/chiavi/elimina', { broker: b.id }); load(); } catch { /* errore mostrato */ }
+            try { await post('/api/reale/chiavi/elimina', { account: activeAcct, broker: b.id }); load(); } catch { /* errore mostrato */ }
           }, 'btn-ghost') : null)].filter(Boolean));
 
       function ibkrSteps() {
@@ -246,7 +335,7 @@ export async function mount(root, { signal } = {}) {
         h('div', { class: 'form-actions' }, btn('Salva i limiti', async () => {
           const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay), limitCollarBps: n(collar), duplicateWindowSec: n(dupWin), maxPriceDevPct: n(fatFinger) / 100, maxDataAgeDays: n(staleDays), maxDailyLossPct: n(dailyLoss) / 100 };
           if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec, v.maxPriceDevPct, v.maxDataAgeDays, v.maxDailyLossPct].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
-          try { await post('/api/impostazioni', { m: file, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
+          try { await post('/api/impostazioni', { m: file, account: activeAcct, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
         }, 'btn-primary')));
       out.push(lim.el);
 
@@ -301,23 +390,23 @@ export async function mount(root, { signal } = {}) {
         h('div', { class: 'hint', text: `Modalità invio ordini: ${d.autoEsegui ? 'AUTOMATICA (senza approvazione manuale a ogni ciclo del bot)' : 'MANUALE (richiede la tua approvazione)'}.` }),
         h('div', { class: 'form-actions' },
           d.attivo
-            ? btn('Disattiva il conto', async () => { try { await post('/api/reale/modalita', { m: file, attivo: false }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')
+            ? btn('Disattiva il conto', async () => { try { await post('/api/reale/modalita', { m: file, account: activeAcct, attivo: false }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')
             : btn(d.soldiVeri ? 'Attiva il conto (SOLDI VERI)' : 'Attiva il conto di prova', async () => {
               let conferma = false;
               if (d.soldiVeri) {
                 const r = await openModal({
                   title: 'Sei sicuro?',
-                  text: `Vuoi attivare il conto con soldi veri su ${b.nome}? Gli ordini che approverai (o in auto-esecuzione se la attivi) useranno soldi veri fino al budget impostato. I risultati passati e simulati non garantiscono quelli futuri.`,
+                  text: `Vuoi attivare l'account "${acctNome}" con soldi veri su ${b.nome}? Gli ordini che approverai (o in auto-esecuzione se la attivi) useranno soldi veri fino al budget impostato. I risultati passati e simulati non garantiscono quelli futuri.`,
                   actions: [{ id: 'cancel', label: 'No', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Sì', kind: 'danger' }],
                 });
                 if (!r) return;
                 conferma = true;
               }
-              try { await post('/api/reale/modalita', { m: file, attivo: true, conferma }); toast('Conto attivato.', 'warn'); load(); } catch { /* errore mostrato */ }
+              try { await post('/api/reale/modalita', { m: file, account: activeAcct, attivo: true, conferma }); toast('Conto attivato.', 'warn'); load(); } catch { /* errore mostrato */ }
             }, d.soldiVeri ? 'btn-danger' : 'btn-primary'),
           d.attivo && d.autoEsegui
             ? btn('Disattiva auto-esecuzione', async () => {
-              try { await post('/api/reale/auto', { m: file, autoEsegui: false }); toast('Auto-esecuzione disattivata: torna approvazione manuale.', 'info'); load(); } catch { /* errore mostrato */ }
+              try { await post('/api/reale/auto', { m: file, account: activeAcct, autoEsegui: false }); toast('Auto-esecuzione disattivata: torna approvazione manuale.', 'info'); load(); } catch { /* errore mostrato */ }
             }, 'btn-ghost')
             : (d.attivo ? btn('Attiva auto-esecuzione (senza approvazione)', async () => {
               if (d.soldiVeri) {
@@ -326,32 +415,32 @@ export async function mount(root, { signal } = {}) {
                   return;
                 }
                 const r = await openModal({
-                  title: `Attivare AUTO-ESECUZIONE con SOLDI VERI su ${b.nome}?`,
+                  title: `Attivare AUTO-ESECUZIONE con SOLDI VERI su ${b.nome} (${acctNome})?`,
                   text: `A ogni ciclo del bot (quando AEGIS è in REALE), gli ordini validi partiranno AUTOMATICAMENTE senza chiederti conferma.\n\nLimiti attivi: Budget ${money(d.budget, cur)}, Max ordine ${money(d.maxOrdine, cur)}, Max ${d.maxOrdiniGiorno} ordini/giorno.\nProtezioni sempre attive: Fat-Finger (±${num((d.maxPriceDevPct ?? 0.08) * 100, 1)}%), Anti-duplicato (${d.duplicateWindowSec}s), VETO-AI, Circuit Breaker giornaliero (-${num((d.maxDailyLossPct ?? 0.05) * 100, 1)}%), Radar Shock ≥ 75 e Kill-Switch.`,
                   fields: [{ name: 'conf', label: 'Scrivi AUTO per confermare', value: '', placeholder: 'AUTO' }],
                   validate: v => (String(v.conf || '').trim().toUpperCase() !== 'AUTO' ? 'Scrivi esattamente AUTO per confermare.' : null),
                   actions: [{ id: 'cancel', label: 'Annulla', kind: 'ghost', cancel: true }, { id: 'ok', label: 'Attiva AUTO-ESECUZIONE', kind: 'danger' }],
                 });
                 if (!r) return;
-                try { await post('/api/reale/auto', { m: file, autoEsegui: true, conferma: 'AUTO' }); toast('Auto-esecuzione attivata.', 'warn'); load(); } catch { /* errore mostrato */ }
+                try { await post('/api/reale/auto', { m: file, account: activeAcct, autoEsegui: true, conferma: 'AUTO' }); toast('Auto-esecuzione attivata.', 'warn'); load(); } catch { /* errore mostrato */ }
               } else {
                 if (!(await confirmModal({
-                  title: `Attivare auto-esecuzione su ${b.nome}?`,
+                  title: `Attivare auto-esecuzione su ${b.nome} (${acctNome})?`,
                   text: 'A ogni ciclo del bot (in modalità REALE), gli ordini sul conto di prova partiranno automaticamente senza approvazione manuale. Tutti i guard di sicurezza restano attivi.',
                   confirmLabel: 'Attiva AUTO',
                 }))) return;
-                try { await post('/api/reale/auto', { m: file, autoEsegui: true, conferma: true }); toast('Auto-esecuzione attivata sul conto di prova.', 'success'); load(); } catch { /* errore mostrato */ }
+                try { await post('/api/reale/auto', { m: file, account: activeAcct, autoEsegui: true, conferma: true }); toast('Auto-esecuzione attivata sul conto di prova.', 'success'); load(); } catch { /* errore mostrato */ }
               }
             }, d.soldiVeri ? 'btn-danger' : 'btn-primary') : null),
           btn('Kill-Switch del conto', async () => {
-            if (!(await confirmModal({ title: 'Kill-Switch del conto reale', text: 'Disattiva il conto, spegne l\'auto-esecuzione, annulla tutti gli ordini aperti presso il broker e cancella le proposte. Le posizioni restano come sono.', confirmLabel: 'Ferma tutto', danger: true }))) return;
-            try { const r = await post('/api/reale/kill', { m: file }); toast(r.messaggio, 'warn'); load(); } catch { /* errore mostrato */ }
+            if (!(await confirmModal({ title: `Kill-Switch account "${acctNome}"`, text: 'Disattiva questo account, spegne l\'auto-esecuzione, annulla tutti gli ordini aperti presso il broker e cancella le proposte. Le posizioni restano come sono.', confirmLabel: 'Ferma tutto', danger: true }))) return;
+            try { const r = await post('/api/reale/kill', { m: file, account: activeAcct }); toast(r.messaggio, 'warn'); load(); } catch { /* errore mostrato */ }
           }, 'btn-danger')));
       out.push(mode.el);
 
       // ---- ordini da approvare ----
       const prop = card(`Ordini da approvare (${d.proposte.length})`, { actions: [btn('Calcola gli ordini', async () => {
-        try { const r = await post('/api/reale/proponi', { m: file }, { timeoutMs: 90000 }); toast(r.proposte ? `${r.proposte} ordini proposti.` : 'Il conto è già allineato al bot.', 'info'); load(); } catch { /* errore mostrato */ }
+        try { const r = await post('/api/reale/proponi', { m: file, account: activeAcct }, { timeoutMs: 90000 }); toast(r.proposte ? `${r.proposte} ordini proposti.` : 'Il conto è già allineato al bot.', 'info'); load(); } catch { /* errore mostrato */ }
       }, 'btn-ghost')] });
       if (d.autoEsegui) {
         prop.body.append(h('div', { class: 'hint warn', text: 'Auto-esecuzione attiva: gli ordini validi partono automaticamente a ogni ciclo del bot; qui compaiono solo proposte bloccate (VETO-AI / Fat-Finger / Circuit-Breaker / Shock) o calcolate manualmente.' }));
@@ -419,21 +508,21 @@ export async function mount(root, { signal } = {}) {
           const modeLabel = d.limitCollarBps > 0 ? `ordini Limit (collar ±${num(d.limitCollarBps / 100, 2)}%)` : 'ordini a mercato';
           if (!(await confirmModal({ title: d.soldiVeri ? 'Inviare ordini con SOLDI VERI?' : 'Inviare gli ordini al conto di prova?', text: `${ids.length} ${modeLabel} su ${b.nome}, per circa ${money(tot, cur)} in totale. Il prezzo finale può differire da quello mostrato.`, confirmLabel: 'Invia', danger: d.soldiVeri }))) return;
           try {
-            const r = await post('/api/reale/approva', { m: file, ids }, { timeoutMs: 120000 });
+            const r = await post('/api/reale/approva', { m: file, account: activeAcct, ids }, { timeoutMs: 120000 });
             toast(`${r.inviati} ordini inviati${r.errori.length ? `, ${r.errori.length} non inviati: ${r.errori.join('; ')}` : ''}.`, r.errori.length ? 'error' : 'success');
             load();
           } catch { /* errore mostrato */ }
         }, d.soldiVeri ? 'btn-danger' : 'btn-primary');
         send.disabled = !real;
         prop.body.append(h('div', { class: 'form-actions' }, send,
-          btn('Rifiuta i selezionati', async () => { try { await post('/api/reale/rifiuta', { m: file, ids: selected() }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')),
+          btn('Rifiuta i selezionati', async () => { try { await post('/api/reale/rifiuta', { m: file, account: activeAcct, ids: selected() }); load(); } catch { /* errore mostrato */ } }, 'btn-ghost')),
         ...(real ? [] : [h('div', { class: 'hint warn', text: 'Per inviare gli ordini passa a REALE con l\'interruttore in alto.' })]));
       }
       out.push(prop.el);
 
       const hist = card('Storico degli ordini inviati', {
         actions: d.storico?.length ? [btn('Esporta CSV', () => {
-          downloadCsv(`ordini-reali-${m.nome.toLowerCase()}.csv`,
+          downloadCsv(`ordini-reali-${m.nome.toLowerCase()}-${activeAcct}.csv`,
             ['Quando', 'Conto', 'Azione', 'Titolo', 'Importo', 'Quantita', 'Esito', 'Dettaglio'],
             d.storico.map(r => [new Date(r.t * 1000).toISOString(), r.broker, r.lato, r.titolo, r.importo, r.quantita, r.esito, r.dettaglio]));
         }, 'btn-ghost')] : undefined,
