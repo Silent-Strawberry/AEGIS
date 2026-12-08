@@ -2,7 +2,7 @@
 // Bitvavo), con le spiegazioni. Il conto vero copia il portafoglio del bot che impara: il bot PROPONE gli ordini
 // e partono solo quelli che approvi, e solo in modalita' REALE. Le chiavi API restano su questo PC, cifrate.
 import { get, post, marketList, market, isReal } from '../api.js';
-import { h, card, loadInto, table, field, textInput, select, btn, openModal, confirmModal, toast, tabs } from '../ui.js';
+import { h, card, loadInto, table, field, textInput, select, checkbox, btn, openModal, confirmModal, toast, tabs } from '../ui.js';
 import { num, dateTime, pct, pctSigned, parseNumber, inputNumber } from '../format.js';
 import { money } from '../console.js';
 import { desc, downloadCsv } from '../widgets.js';
@@ -330,9 +330,19 @@ export async function mount(root, { signal } = {}) {
 
       // ---- budget e limiti ----
       const lim = card('Budget, limiti di rischio ed esecuzione');
+      const autoLim = checkbox('Adatta automaticamente i limiti al capitale del conto', Boolean(d.autoLimiti));
+      const autoBudgetPct = textInput({ value: d.autoBudgetPct !== undefined ? inputNumber(Math.round(d.autoBudgetPct * 1000) / 10, 1) : '100', placeholder: '100', inputmode: 'decimal' });
+      const autoMaxOrdPct = textInput({ value: d.autoMaxOrdinePct !== undefined ? inputNumber(Math.round(d.autoMaxOrdinePct * 1000) / 10, 1) : '35', placeholder: '35', inputmode: 'decimal' });
       const budget = textInput({ value: d.budget ? inputNumber(d.budget, 2) : '', placeholder: 'tutto il conto', inputmode: 'decimal' });
       const maxOrd = textInput({ value: d.maxOrdine ? inputNumber(d.maxOrdine, 2) : '', placeholder: 'nessun limite', inputmode: 'decimal' });
       const maxDay = textInput({ value: d.maxOrdiniGiorno ? String(d.maxOrdiniGiorno) : '', placeholder: 'nessun limite', inputmode: 'numeric' });
+      const syncAutoFields = () => {
+        const on = autoLim.input.checked;
+        budget.disabled = on; maxOrd.disabled = on; maxDay.disabled = on;
+        autoBudgetPct.disabled = !on; autoMaxOrdPct.disabled = !on;
+      };
+      autoLim.input.addEventListener('change', syncAutoFields);
+      syncAutoFields();
       const collar = textInput({ value: d.limitCollarBps ? inputNumber(d.limitCollarBps, 2) : '', placeholder: '0 = mercato (es. 35 = ±0,35%)', inputmode: 'decimal' });
       const dupWin = textInput({ value: d.duplicateWindowSec !== undefined ? String(d.duplicateWindowSec) : '300', placeholder: '300s (0 = spento)', inputmode: 'numeric' });
       const fatFinger = textInput({ value: d.maxPriceDevPct !== undefined ? inputNumber(Math.round(d.maxPriceDevPct * 1000) / 10, 2) : '8', placeholder: '8% (0 = spento)', inputmode: 'decimal' });
@@ -340,7 +350,11 @@ export async function mount(root, { signal } = {}) {
       const dailyLoss = textInput({ value: d.maxDailyLossPct !== undefined ? inputNumber(Math.round(d.maxDailyLossPct * 1000) / 10, 2) : '5', placeholder: '5% (0 = spento)', inputmode: 'decimal' });
       const n = el => { const t = el.value.trim(); if (!t) return 0; const v = parseNumber(t); return v === null ? Number.NaN : v; };
       lim.body.append(
+        autoLim,
+        h('div', { class: 'hint', text: 'Con i limiti automatici attivi, AEGIS adegua Budget massimo, Importo massimo per ordine e Ordini/giorno al saldo reale del conto a ogni aggiornamento e ciclo del bot (anche in caso di depositi, prelievi o guadagni/perdite).' }),
         h('div', { class: 'form-grid' },
+          field('Quota capitale usabile dal bot (%)', autoBudgetPct, 'Percentuale del valore del conto assegnata al bot (5%–100%, default 100%).'),
+          field('Max per singolo ordine (% del budget)', autoMaxOrdPct, 'Limite massimo per singolo acquisto in % del budget (5%–100%, default 35%).'),
           field(`Budget massimo per il bot (${cur})`, budget, 'Il bot non userà mai più di questo importo sul conto.'),
           field(`Importo massimo per ordine (${cur})`, maxOrd, 'Gli ordini più grandi vengono rifiutati invece di partire.'),
           field('Ordini massimi al giorno', maxDay, 'Oltre questo numero gli ordini del giorno vengono rifiutati.'),
@@ -350,8 +364,19 @@ export async function mount(root, { signal } = {}) {
           field('Stale Data Guard (età max dati, giorni)', staleDays, 'Blocca nuove proposte se l\'ultimo dato storico è più vecchio di N giorni (default 5g, 0 = spento).'),
           field('Circuit Breaker perdita giornaliera (%)', dailyLoss, 'Blocca nuovi acquisti se il conto perde oltre -X% nella giornata (default 5%, 0 = spento).')),
         h('div', { class: 'form-actions' }, btn('Salva i limiti', ev => runBusy(ev.currentTarget, async () => {
-          const v = { budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay), limitCollarBps: n(collar), duplicateWindowSec: n(dupWin), maxPriceDevPct: n(fatFinger) / 100, maxDataAgeDays: n(staleDays), maxDailyLossPct: n(dailyLoss) / 100 };
+          const v = {
+            autoLimiti: autoLim.input.checked,
+            autoBudgetPct: n(autoBudgetPct) / 100,
+            autoMaxOrdinePct: n(autoMaxOrdPct) / 100,
+            budget: n(budget), maxOrdine: n(maxOrd), maxOrdiniGiorno: n(maxDay),
+            limitCollarBps: n(collar), duplicateWindowSec: n(dupWin), maxPriceDevPct: n(fatFinger) / 100,
+            maxDataAgeDays: n(staleDays), maxDailyLossPct: n(dailyLoss) / 100,
+          };
           if (![v.budget, v.maxOrdine, v.maxOrdiniGiorno, v.limitCollarBps, v.duplicateWindowSec, v.maxPriceDevPct, v.maxDataAgeDays, v.maxDailyLossPct].every(x => Number.isFinite(x) && x >= 0)) { toast('Valori non validi.', 'warn'); return; }
+          if (v.autoLimiti && (!(v.autoBudgetPct >= 0.05 && v.autoBudgetPct <= 1.0) || !(v.autoMaxOrdinePct >= 0.05 && v.autoMaxOrdinePct <= 1.0))) {
+            toast('Le percentuali automatiche devono essere comprese tra 5% e 100%.', 'warn');
+            return;
+          }
           try { await post('/api/impostazioni', { m: file, account: acctId, sezione: 'limiti', valori: v }); toast('Limiti salvati.', 'success'); load(); } catch { /* errore mostrato */ }
         }), 'btn-primary')));
       out.push(lim.el);

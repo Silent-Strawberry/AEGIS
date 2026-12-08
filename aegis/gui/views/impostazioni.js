@@ -93,7 +93,7 @@ export async function mount(root, { signal } = {}) {
       h('ul', { class: 'plain-list' }, s.protezioni.map(t => h('li', { text: t }))),
       h('h4', { class: 'sub-title', text: 'Limiti dei conti reali' }),
       ...(accts.length ? accts.map(l => h('div', null,
-        h('div', { class: 'hint', text: `${l.nome || 'Account'} · ${l.broker || '—'}${l.attivo ? (l.autoEsegui ? ' (ATTIVO · AUTO)' : ' (ATTIVO)') : ' (non attivo)'}` }),
+        h('div', { class: 'hint', text: `${l.nome || 'Account'} · ${l.broker || '—'}${l.attivo ? (l.autoEsegui ? ' (ATTIVO · AUTO)' : ' (ATTIVO)') : ' (non attivo)'}${l.autoLimiti ? ` · limiti AUTO (${Math.round((l.autoBudgetPct ?? 1) * 100)}% / max ${Math.round((l.autoMaxOrdinePct ?? 0.35) * 100)}%)` : ''}` }),
         h('dl', { class: 'kv' },
           h('dt', { text: 'Budget massimo' }), h('dd', { text: l.budget ? money(l.budget, cur) : 'tutto il conto' }),
           h('dt', { text: 'Importo massimo per ordine' }), h('dd', { text: l.maxOrdine ? money(l.maxOrdine, cur) : 'nessun limite' }),
