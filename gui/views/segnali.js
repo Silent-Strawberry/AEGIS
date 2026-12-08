@@ -1,10 +1,11 @@
 // Segnali e stime: il portafoglio del modello oggi, riscalato sul capitale scelto, gli ordini per la prossima apertura
 // e le stime statistiche per titolo (fasce di prezzo a 1 settimana e 1 mese, come le "Stime" di BotMercati).
-import { get, withMarket, marketName } from '../api.js';
-import { h, card, loadInto, table, field, textInput, btn } from '../ui.js';
+import { get, post, withMarket, market, marketName } from '../api.js';
+import { h, card, loadInto, table, field, textInput, btn, toast } from '../ui.js';
 import { pct, pctSigned, num, qty, tone, parseNumber } from '../format.js';
 import { money } from '../console.js';
 import { desc, kpi, estimatesView, downloadCsv } from '../widgets.js';
+import { promptVetoOverride, formatTtl } from '../kaira.js';
 
 export const title = 'Segnali e stime';
 
@@ -130,13 +131,60 @@ export async function mount(root, { signal } = {}) {
 
     const orders = card('Ordini per la prossima apertura');
     orders.body.append(d.ordini.length ? table([
-      { label: 'Azione', value: o => h('span', { class: o.lato === 'COMPRA' ? 'gain' : 'loss', text: o.lato }) },
+      { label: 'Azione', value: o => (o.vetoAi
+        ? h('span', { class: 'loss', text: `${o.lato} · VETO-AI` })
+        : h('span', { class: o.lato === 'COMPRA' ? 'gain' : 'loss', text: o.lato })) },
       { label: 'Titolo', value: o => o.titolo },
       { label: 'Azioni', num: true, value: o => `~${qty(o.azioni)}` },
       { label: 'Importo', num: true, value: o => money(o.valore, cur) },
       { label: 'Peso obiettivo', num: true, value: o => pct(o.pesoObiettivo, 1) },
-      { label: 'Motivo', value: o => o.motivo + (o.rinviato ? ' (rinviato)' : '') },
+      { label: 'Motivo', value: o => (o.vetoAi
+        ? `${o.motivo} · VETO KAIRA (${formatTtl(o.vetoAi.ttlRemainingSeconds)}): ${o.vetoAi.thesis || 'rischio grave'}`
+        : o.motivo + (o.rinviato ? ' (rinviato)' : '')) },
     ], d.ordini) : h('div', { class: 'empty', text: `Nessun ordine domani. Prossimo ribilanciamento tra circa ${d.prossimoRibilanciamento} sedute (prima se scatta uno stop, il crash guard o un cambio di regime).` }));
+
+    const vetiList = d.kairaVeti ?? [];
+    const vetoCard = vetiList.length ? card(`Veti KAIRA AI su ${marketName()} (${vetiList.length})`) : null;
+    if (vetoCard) {
+      vetoCard.body.append(
+        table([
+          { label: 'Titolo', value: v => v.symbol },
+          { label: 'Stato', value: v => h('span', { class: v.overridden ? 'warn' : 'loss', text: v.overridden ? 'SBLOCCATO (OVERRIDE)' : 'VETO-AI ATTIVO' }) },
+          { label: 'TTL', num: true, value: v => formatTtl(v.ttlRemainingSeconds) },
+          { label: 'Motivazione / Tesi', value: v => (v.overridden ? `${v.thesis || ''} · Override: ${v.overrideReason || ''}` : (v.thesis || '—')) },
+          { label: 'Azione', value: v => (v.overridden
+            ? btn('Ripristina veto', async () => {
+                try { await post('/api/kaira/veto/restore', { m: market(), simbolo: v.symbol }); toast(`VETO-AI ripristinato su ${v.symbol}.`, 'info'); go(); } catch { /* mostrato */ }
+              }, 'btn-ghost')
+            : btn('Sblocca veto (Override)', () => promptVetoOverride({ marketFile: market(), symbol: v.symbol, thesis: v.thesis, onDone: go }), 'btn-ghost')) },
+        ], vetiList),
+        h('div', { class: 'hint', text: 'I veti AI bloccano solo nuovi acquisti (`COMPRA` -> `VETO-AI`), mai le vendite. Gli sblocchi manuali sono registrati nel diario e nell\'audit.' }),
+      );
+    }
+
+    const auditWrap = h('div', null, h('div', { class: 'hint', text: 'Apri per caricare lo storico dei veti AI e il rendimento ex-post (+5g / +20g).' }));
+    const auditDetails = h('details', { class: 'journal-details' },
+      h('summary', { text: 'Audit storico efficacia VETO-AI' }),
+      auditWrap);
+    auditDetails.addEventListener('toggle', () => {
+      if (!auditDetails.open || auditDetails.dataset.loaded) return;
+      auditDetails.dataset.loaded = '1';
+      loadInto(auditWrap, () => get(withMarket('/api/kaira/veto-audit'), { quiet: true, signal }), au => {
+        const sm = au.summary ?? {};
+        const rows = au.entries ?? [];
+        return [
+          h('div', { class: 'hint', text: `Totale veti: ${sm.total ?? 0} · Sbloccati: ${sm.overridden ?? 0} · Utili a +5g: ${typeof sm.helpful5dPct === 'number' ? pct(sm.helpful5dPct, 0) : '—'} (media ${typeof sm.avgRet5d === 'number' ? pctSigned(sm.avgRet5d, 1) : '—'}) · Utili a +20g: ${typeof sm.helpful20dPct === 'number' ? pct(sm.helpful20dPct, 0) : '—'}` }),
+          table([
+            { label: 'Data', value: x => x.issued_date },
+            { label: 'Titolo', value: x => x.symbol },
+            { label: 'Prezzo veto', num: true, value: x => (typeof x.price_at_veto === 'number' ? money(x.price_at_veto, cur) : '—') },
+            { label: '+5g', num: true, value: x => (typeof x.ret_5d === 'number' ? h('span', { class: tone(x.ret_5d), text: pctSigned(x.ret_5d, 1) }) : '—') },
+            { label: '+20g', num: true, value: x => (typeof x.ret_20d === 'number' ? h('span', { class: tone(x.ret_20d), text: pctSigned(x.ret_20d, 1) }) : '—') },
+            { label: 'Esito / Tesi', value: x => (x.overridden ? `[OVERRIDE: ${x.override_reason || ''}] ` : '') + (x.thesis || '—') },
+          ], rows, { emptyText: 'Nessun veto AI registrato nello storico per questo mercato.' }),
+        ];
+      }, { signal });
+    });
 
     const pos = card(`Portafoglio del modello su ${money(d.capitale, cur, 0)}`);
     pos.body.append(table([
@@ -238,7 +286,7 @@ export async function mount(root, { signal } = {}) {
       taxBox.push(tc.el);
     }
 
-    out.push(...dqBanner, orders.el, pos.el, ...(healthCards.length ? [h('div', { class: 'two-col' }, ...healthCards)] : []), ...taxBox, h('div', { class: 'two-col' }, prot.el, groups.el),
+    out.push(...dqBanner, ...(vetoCard ? [vetoCard.el] : []), orders.el, auditDetails, pos.el, ...(healthCards.length ? [h('div', { class: 'two-col' }, ...healthCards)] : []), ...taxBox, h('div', { class: 'two-col' }, prot.el, groups.el),
       h('div', { class: 'hint', text: 'Gli ordini sono quelli che il backtest eseguirebbe alla prossima apertura. Per seguirli nel tempo usa il paper trading.' }));
     return out;
   }

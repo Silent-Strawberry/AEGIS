@@ -33,6 +33,7 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/icons.js", include_str!("../gui/icons.js"), "text/javascript; charset=utf-8"),
     ("/console.js", include_str!("../gui/console.js"), "text/javascript; charset=utf-8"),
     ("/widgets.js", include_str!("../gui/widgets.js"), "text/javascript; charset=utf-8"),
+    ("/kaira.js", include_str!("../gui/kaira.js"), "text/javascript; charset=utf-8"),
     ("/logo.svg", include_str!("../gui/logo.svg"), "image/svg+xml"),
     ("/views/panoramica.js", include_str!("../gui/views/panoramica.js"), "text/javascript; charset=utf-8"),
     ("/views/azioni.js", include_str!("../gui/views/azioni.js"), "text/javascript; charset=utf-8"),
@@ -319,12 +320,12 @@ fn bot_cycle(state: &Shared) {
             let regime_now = panel_for(state, &m, false)
                 .map(|(pn, _)| if pn.n_days() > 0 { pn.regime[pn.n_days() - 1].name().to_string() } else { "N/D".into() })
                 .unwrap_or_else(|_| "N/D".into());
-            if let Some(reason) = crate::kaira_ai::should_auto_trigger(&regime_now, tensione, n_spike) {
+            if let Some(reason) = crate::kaira_ai::should_auto_trigger(&m, &regime_now, tensione, n_spike) {
                 let st_clone = state.clone();
                 let m_clone = m.clone();
                 let radar_clone = radar.clone();
                 std::thread::spawn(move || {
-                    let ctx = build_kaira_context(&st_clone, &m_clone, Some(radar_clone));
+                    let ctx = build_kaira_context(&st_clone, &m_clone, Some(radar_clone), None);
                     let res = crate::kaira_ai::analyze_market(&m_clone, None, None, None, &reason, ctx);
                     if res["ok"].as_bool().unwrap_or(false) {
                         let ins = &res["insight"];
@@ -346,7 +347,7 @@ fn bot_cycle(state: &Shared) {
     }
 }
 
-fn build_kaira_context(state: &Shared, file: &str, radar_opt: Option<Value>) -> Value {
+fn build_kaira_context(state: &Shared, file: &str, radar_opt: Option<Value>, focus_symbol: Option<&str>) -> Value {
     let mkt_name = crate::markets()
         .into_iter()
         .find(|(_, f)| f == file)
@@ -356,7 +357,11 @@ fn build_kaira_context(state: &Shared, file: &str, radar_opt: Option<Value>) -> 
     let mut regime_lento = "N/D".to_string();
     let mut vix = Value::Null;
     let mut breadth = Value::Null;
-    if let Ok((pn, _)) = panel_for(state, file, false) {
+    let mut titolo_quant = Value::Null;
+    let mut prezzi_mercato = serde_json::Map::new();
+    let focus_clean = focus_symbol.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_uppercase());
+
+    if let Ok((pn, st)) = panel_for(state, file, false) {
         if pn.n_days() > 0 {
             let t = pn.n_days() - 1;
             regime = pn.regime[t].name().to_string();
@@ -367,6 +372,25 @@ fn build_kaira_context(state: &Shared, file: &str, radar_opt: Option<Value>) -> 
             if pn.breadth[t].is_finite() {
                 breadth = json!(pn.breadth[t]);
             }
+            if let Some(ref sym) = focus_clean {
+                if let Some(tq) = crate::analysis::ticker_quant_json(&pn, &st, sym) {
+                    titolo_quant = tq;
+                }
+            }
+        }
+    }
+    if focus_clean.is_some() && titolo_quant.is_null() {
+        let sym = focus_clean.as_deref().unwrap_or("");
+        for (_, other_file) in crate::markets() {
+            if other_file == file {
+                continue;
+            }
+            if let Ok((pn, st)) = panel_for(state, &other_file, false) {
+                if let Some(tq) = crate::analysis::ticker_quant_json(&pn, &st, sym) {
+                    titolo_quant = tq;
+                    break;
+                }
+            }
         }
     }
     let posizioni = live_json(file)
@@ -376,6 +400,16 @@ fn build_kaira_context(state: &Shared, file: &str, radar_opt: Option<Value>) -> 
             crate::bot::read_report(Path::new(file)).and_then(|r| r["posizioni"].as_array().cloned())
         })
         .unwrap_or_default();
+    for p in &posizioni {
+        if let (Some(sym), Some(px)) = (
+            p["titolo"].as_str(),
+            p["live"].as_f64().or_else(|| p["ultimo"].as_f64()).or_else(|| p["prezzo"].as_f64()),
+        ) {
+            if px.is_finite() && px > 0.0 {
+                prezzi_mercato.insert(sym.to_uppercase(), json!(px));
+            }
+        }
+    }
     let radar = radar_opt.unwrap_or_else(|| crate::news_radar::scan(file));
     let earnings = crate::gui_api::upcoming_earnings(file);
     let ml = crate::gui_api::market_live();
@@ -386,11 +420,105 @@ fn build_kaira_context(state: &Shared, file: &str, radar_opt: Option<Value>) -> 
         "vix": vix,
         "breadth": breadth,
         "posizioni": posizioni,
+        "prezziMercato": prezzi_mercato,
+        "titoloQuant": titolo_quant,
         "spike": radar["spike"],
         "notizie": radar["notizie"],
         "earnings": earnings["earnings"],
         "fearGreed": ml["fearGreed"],
         "eurUsd": ml["eurUsd"],
+    })
+}
+
+fn build_ai_snapshot(state: &Shared, market_opt: Option<&str>) -> Value {
+    let all_mkts = crate::markets();
+    let targets: Vec<(String, String)> = match market_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => all_mkts.into_iter().filter(|(_, f)| f == m).collect(),
+        None => all_mkts,
+    };
+    let (bot_running, bot_in_cycle, bot_last_cycle, bot_interval) = {
+        let st = lock_state(state);
+        (st.bot.running, st.bot.in_cycle, st.bot.last_cycle, st.bot.interval_min)
+    };
+    let build_entries = |max_pos: usize, max_vetoes: usize| -> Vec<Value> {
+        let mut arr = Vec::new();
+        for (label, file) in &targets {
+            let mut regime = "N/D".to_string();
+            let mut date_s = String::new();
+            let mut vix = Value::Null;
+            if let Ok((pn, _)) = panel_for(state, file, false) {
+                if pn.n_days() > 0 {
+                    let t = pn.n_days() - 1;
+                    regime = pn.regime[t].name().to_string();
+                    date_s = day_to_date(pn.days[t]);
+                    if pn.vix[t].is_finite() {
+                        vix = json!((pn.vix[t] * 10.0).round() / 10.0);
+                    }
+                }
+            }
+            let rep = crate::bot::read_report(Path::new(file));
+            let val = rep.as_ref().and_then(|r| r["valore"].as_f64()).map(|x| (x * 100.0).round() / 100.0);
+            let ret = rep.as_ref().and_then(|r| r["rendimento"].as_f64()).map(|x| (x * 10000.0).round() / 10000.0);
+            let dd = rep.as_ref().and_then(|r| r["maxDrawdown"].as_f64()).map(|x| (x * 10000.0).round() / 10000.0);
+            let top_pos: Vec<Value> = rep
+                .as_ref()
+                .and_then(|r| r["posizioni"].as_array())
+                .into_iter()
+                .flatten()
+                .take(max_pos)
+                .map(|p| {
+                    json!({
+                        "s": p["titolo"],
+                        "w": p["peso"].as_f64().map(|x| (x * 1000.0).round() / 1000.0),
+                        "pnl": p["pnl"].as_f64().map(|x| (x * 1000.0).round() / 1000.0),
+                    })
+                })
+                .collect();
+            let radar_cached = crate::news_radar::cached_tension(file);
+            let vetoes: Vec<Value> = crate::kaira_ai::active_vetoes(Some(file))
+                .into_iter()
+                .take(max_vetoes)
+                .map(|v| json!({ "s": v["symbol"], "ttl": v["ttlRemainingSeconds"] }))
+                .collect();
+            arr.push(json!({
+                "m": file,
+                "nome": label,
+                "data": date_s,
+                "regime": regime,
+                "vix": vix,
+                "val": val,
+                "ret": ret,
+                "dd": dd,
+                "pos": top_pos,
+                "radar": radar_cached.map(|(ten, st_s, sp)| json!({ "ten": ten, "stato": st_s, "spike": sp })),
+                "veti": vetoes,
+            }));
+        }
+        arr
+    };
+
+    for (max_pos, max_vetoes) in [(5usize, 5usize), (2, 2), (0, 1), (0, 0)] {
+        let snap = json!({
+            "ts": crate::bot::now_ts(),
+            "modo": crate::gui_api::mode(),
+            "bot": {
+                "attivo": bot_running,
+                "inCiclo": bot_in_cycle,
+                "ultimoCiclo": bot_last_cycle,
+                "intervalloMin": bot_interval,
+            },
+            "mercati": build_entries(max_pos, max_vetoes),
+        });
+        if serde_json::to_vec(&snap).map(|b| b.len() < 4096).unwrap_or(false) {
+            return snap;
+        }
+    }
+    json!({
+        "ts": crate::bot::now_ts(),
+        "modo": crate::gui_api::mode(),
+        "bot": { "attivo": bot_running, "inCiclo": bot_in_cycle },
+        "mercati": [],
+        "truncated": true,
     })
 }
 
@@ -638,6 +766,7 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
             })
         })
         .collect();
+    let kaira_vetoes = crate::kaira_ai::vetoes_for_ui(Some(file));
     let mut orders = Vec::new();
     for o in &r.pending {
         let s = o.s;
@@ -648,9 +777,23 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
         if delta.abs() < 1e-6 || !qpx.is_finite() || qpx <= 0.0 {
             continue;
         }
+        let lato = if delta > 0.0 { "COMPRA" } else { "VENDI" };
+        let veto_ai = if lato == "COMPRA" {
+            kaira_vetoes.iter().find(|v| {
+                !v["overridden"].as_bool().unwrap_or(false)
+                    && v["symbol"].as_str().is_some_and(|vs| vs.eq_ignore_ascii_case(&pn.syms[s]))
+            }).map(|v| json!({
+                "thesis": v["thesis"],
+                "ttlRemainingSeconds": v["ttlRemainingSeconds"],
+                "score": v["score"],
+            }))
+        } else {
+            None
+        };
         orders.push(json!({
-            "lato": if delta > 0.0 { "COMPRA" } else { "VENDI" }, "titolo": pn.syms[s], "azioni": st.costs.shown_qty(delta.abs() / qpx),
+            "lato": lato, "titolo": pn.syms[s], "azioni": st.costs.shown_qty(delta.abs() / qpx),
             "valore": delta.abs(), "pesoObiettivo": o.target_value / eq_safe, "motivo": o.reason.name(), "rinviato": o.age > 0 || !pn.has_bar(s, t),
+            "vetoAi": veto_ai,
         }));
     }
     let ens_score = |o: usize| -> f64 {
@@ -723,7 +866,7 @@ fn signals_json(state: &Shared, file: &str, capital: Option<f64>) -> Result<Valu
     let imposta_stimata = imponibile_oggi * tax_rate;
     let dq = crate::analysis::data_quality_audit(pn, st.weekdays_only);
     Ok(json!({
-        "capitale": capital, "posizioni": pos, "ordini": orders, "gruppi": groups, "protezioni": prot,
+        "capitale": capital, "posizioni": pos, "ordini": orders, "kairaVeti": kaira_vetoes, "gruppi": groups, "protezioni": prot,
         "investito": inv_frac, "liquidita": 1.0 - inv_frac, "prossimoRibilanciamento": next,
         "ensemble": st.ensemble.len() + 1, "orizzonte": st.model_horizon, "mercato": market_json(pn, &st),
         "auditDati": { "totaleTitoli": dq.n_symbols, "fermi": dq.stale_symbols, "saltiAnomali": dq.spike_symbols },
@@ -1034,7 +1177,52 @@ fn handle(mut req: Request, state: Shared) {
         (Method::Get, "/api/earnings") => market_file(&q).map(|m| crate::gui_api::upcoming_earnings(&m)),
         (Method::Get, "/api/kaira/status") => {
             let probe = q.get("probe").map(|x| x == "1" || x == "true").unwrap_or(false);
-            Ok(crate::kaira_ai::status_json(probe))
+            let m_opt = q.get("m").map(String::as_str).filter(|s| !s.is_empty());
+            Ok(crate::kaira_ai::status_json(probe, m_opt))
+        }
+        (Method::Get, "/api/kaira/progress") => Ok(crate::kaira_ai::progress_json()),
+        (Method::Post, "/api/kaira/cancel") => {
+            let r = crate::kaira_ai::cancel_active();
+            if r["wasRunning"].as_bool().unwrap_or(false) {
+                lock_state(&state).bot.log("ai", "", "Richiesto annullamento analisi KAIRA AI in corso");
+            }
+            Ok(r)
+        }
+        (Method::Get, "/api/kaira/memories") => {
+            let cfg = crate::kaira_ai::load_config();
+            crate::kaira_ai::fetch_memories(&cfg)
+        }
+        (Method::Get, "/api/kaira/research") => {
+            let cfg = crate::kaira_ai::load_config();
+            crate::kaira_ai::fetch_research(&cfg)
+        }
+        (Method::Post, "/api/kaira/veto/override") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let sym = v["simbolo"].as_str().unwrap_or("").trim();
+                let motivo = v["motivo"].as_str().unwrap_or("").trim();
+                let res = crate::kaira_ai::override_veto(&m, sym, motivo)?;
+                let _ = crate::live::clear_veto_on_proposal(Path::new(&m), sym, motivo);
+                lock_state(&state).bot.log("ai", &m, format!("Override manuale VETO-AI su {}: {}", sym.to_uppercase(), motivo));
+                Ok(res)
+            })
+        }
+        (Method::Post, "/api/kaira/veto/restore") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let sym = v["simbolo"].as_str().unwrap_or("").trim();
+                let res = crate::kaira_ai::restore_veto(&m, sym)?;
+                lock_state(&state).bot.log("ai", &m, format!("Ripristinato VETO-AI su {}", sym.to_uppercase()));
+                Ok(res)
+            })
+        }
+        (Method::Get, "/api/kaira/veto-audit") => {
+            market_file(&q).map(|m| {
+                let pn_opt = panel_for(&state, &m, false).ok().map(|(pn, _)| pn);
+                crate::kaira_ai::evaluate_veto_audit(&m, pn_opt.as_deref())
+            })
         }
         (Method::Post, "/api/kaira/config") => {
             let v = read_body(&mut req);
@@ -1050,8 +1238,11 @@ fn handle(mut req: Request, state: Shared) {
                 let sym = v["simbolo"].as_str();
                 let quest = v["domanda"].as_str();
                 let use_web = v["web"].as_bool();
-                let ctx = build_kaira_context(&state, &m, None);
-                let res = crate::kaira_ai::analyze_market(&m, sym, quest, use_web, "Analisi manuale dalla dashboard AEGIS", ctx);
+                let mem_id = v["memoryId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let mem_part = v["memoryPart"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let mem = mem_id.map(|id| (id, mem_part));
+                let ctx = build_kaira_context(&state, &m, None, sym);
+                let res = crate::kaira_ai::analyze_market_with_memory(&m, sym, quest, use_web, "Analisi manuale dalla dashboard AEGIS", ctx, mem);
                 if res["ok"].as_bool().unwrap_or(false) {
                     let ins = &res["insight"];
                     lock_state(&state).bot.log("ai", &m, format!(
@@ -1062,6 +1253,68 @@ fn handle(mut req: Request, state: Shared) {
                 }
                 res
             })
+        }
+        (Method::Post, "/api/kaira/postmortem") => {
+            let v = read_body(&mut req);
+            let mq: HashMap<String, String> = [("m".to_string(), v["m"].as_str().unwrap_or("").to_string())].into();
+            market_file(&mq).and_then(|m| {
+                let kind = v["tipo"].as_str().unwrap_or("simulazione").to_ascii_lowercase();
+                let mkt_name = crate::markets().into_iter().find(|(_, f)| f == &m).map(|(n, _)| n).unwrap_or_else(|| m.clone());
+                let summary = if kind == "backtest" {
+                    let id = v["id"].as_str().filter(|s| !s.is_empty());
+                    let bt = crate::gui_api::backtest_open(id)?;
+                    json!({
+                        "da": bt["da"],
+                        "a": bt["a"],
+                        "benchmark": bt["benchmark"],
+                        "capitale": bt["capitale"],
+                        "aegis": bt["aegis"],
+                        "indice": bt["indice"],
+                        "vsIndice": bt["vsIndice"],
+                        "rolling12m": bt["rolling12m"],
+                        "attribuzione": bt["attribuzione"],
+                    })
+                } else {
+                    let rep = crate::bot::read_report(Path::new(&m)).ok_or("Nessuna simulazione trovata per questo mercato.")?;
+                    let periodi: Vec<Value> = rep["periodi"].as_array().into_iter().flatten().rev().take(6).cloned().collect();
+                    json!({
+                        "inizio": rep["inizio"],
+                        "fine": rep["fine"],
+                        "benchmark": rep["benchmark"],
+                        "capitale": rep["capitale"],
+                        "valore": rep["valore"],
+                        "cagr": rep["cagr"],
+                        "indiceCagr": rep["indiceCagr"],
+                        "rendimento": rep["rendimento"],
+                        "maxDrawdown": rep["maxDrawdown"],
+                        "studi": rep["studi"],
+                        "periodiSottoIndice": rep["periodiSottoIndice"],
+                        "ultimiPeriodi": periodi,
+                        "peggioriTrade": rep["peggiori"].as_array().into_iter().flatten().take(5).cloned().collect::<Vec<_>>(),
+                        "miglioriTrade": rep["migliori"].as_array().into_iter().flatten().take(5).cloned().collect::<Vec<_>>(),
+                    })
+                };
+                let quest = v["domanda"].as_str();
+                let use_web = v["web"].as_bool().unwrap_or(false);
+                let mem_id = v["memoryId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let mem_part = v["memoryPart"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let mem = mem_id.map(|id| (id, mem_part));
+                let res = crate::kaira_ai::analyze_postmortem(&kind, &m, &mkt_name, summary, quest, use_web, mem);
+                if res["ok"].as_bool().unwrap_or(false) {
+                    let pm = &res["postmortem"];
+                    lock_state(&state).bot.log("ai", &m, format!(
+                        "KAIRA Post-Mortem ({}) [{}]: {}",
+                        kind,
+                        pm["verdict"].as_str().unwrap_or("DISCRETO"),
+                        pm["executive_briefing"].as_str().unwrap_or("")
+                    ));
+                }
+                Ok(res)
+            })
+        }
+        (Method::Get, "/api/ai/snapshot") => {
+            let m_opt = q.get("m").map(String::as_str).filter(|s| !s.is_empty());
+            Ok(build_ai_snapshot(&state, m_opt))
         }
         (Method::Get, "/api/impostazioni") => market_file(&q).and_then(|m| crate::gui_api::settings_json(Path::new(&m))),
         (Method::Post, "/api/impostazioni") => {
@@ -1375,5 +1628,15 @@ mod tests {
         assert!(!safe_arg("--config=evil.toml"));
         assert!(!safe_arg("a;rm -rf"));
         assert!(!safe_arg(""));
+    }
+
+    #[test]
+    fn ai_snapshot_is_compact_under_4kb() {
+        let state: Shared = Arc::new(Mutex::new(State::default()));
+        let snap = build_ai_snapshot(&state, None);
+        let raw = serde_json::to_vec(&snap).unwrap();
+        assert!(raw.len() < 4096, "snapshot too big: {} bytes", raw.len());
+        assert!(snap["bot"].is_object());
+        assert!(snap["mercati"].is_array());
     }
 }

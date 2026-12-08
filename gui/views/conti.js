@@ -6,6 +6,7 @@ import { h, card, loadInto, table, field, textInput, select, btn, openModal, con
 import { num, dateTime, pct, pctSigned, parseNumber, inputNumber } from '../format.js';
 import { money } from '../console.js';
 import { desc, downloadCsv } from '../widgets.js';
+import { promptVetoOverride } from '../kaira.js';
 
 export const title = 'Impostazioni conti';
 
@@ -360,13 +361,19 @@ export async function mount(root, { signal } = {}) {
       const checks = new Map();
       prop.body.append(table([
         { label: '', value: o => { const exp = isExpired(o); const c = h('input', { attrs: { type: 'checkbox', 'aria-label': `Seleziona ${o.titolo}` } }); c.checked = !exp && (o.lato === 'COMPRA' || o.lato === 'VENDI'); c.disabled = exp || !(o.lato === 'COMPRA' || o.lato === 'VENDI'); checks.set(o.id, c); return c; } },
-        { label: 'Azione', value: o => h('span', { class: isExpired(o) ? 'muted' : o.lato === 'COMPRA' ? 'gain' : (o.lato === 'VENDI' || o.lato === 'FAT-FINGER' || o.lato === 'CIRCUIT-BREAKER') ? 'loss' : 'warn', text: o.lato }) },
+        { label: 'Azione', value: o => h('span', { class: isExpired(o) ? 'muted' : o.lato === 'COMPRA' ? 'gain' : (o.lato === 'VENDI' || o.lato === 'VETO-AI' || o.lato === 'FAT-FINGER' || o.lato === 'CIRCUIT-BREAKER') ? 'loss' : 'warn', text: o.lato }) },
         { label: 'Titolo', value: o => o.titolo },
         { label: 'Importo', num: true, value: o => money(o.importo, cur) },
         { label: 'Quantità', num: true, value: o => num(o.quantita, o.quantita < 10 ? 6 : 2) },
         { label: 'Prezzo', num: true, value: o => (o.prezzo ? money(o.prezzo, cur) : '—') },
         { label: 'Peso obiettivo', num: true, value: o => pct(o.peso_obiettivo, 1) },
-        { label: 'Motivo', value: o => (isExpired(o) ? h('span', { class: 'loss', text: `SCADUTA (> ${Math.round(ttl / 60)} min) — rigenera le proposte` }) : o.motivo) },
+        { label: 'Motivo', value: o => (isExpired(o)
+          ? h('span', { class: 'loss', text: `SCADUTA (> ${Math.round(ttl / 60)} min) — rigenera le proposte` })
+          : o.lato === 'VETO-AI'
+            ? h('div', { class: 'inline-row' },
+                h('span', { text: o.motivo }),
+                btn('Sblocca veto', () => promptVetoOverride({ marketFile: file, symbol: o.titolo, thesis: o.motivo, onDone: load }), 'btn-ghost'))
+            : o.motivo) },
       ], d.proposte, { emptyText: 'Nessun ordine in attesa.' }));
       const selected = () => [...checks].filter(([, c]) => c.checked && !c.disabled).map(([id]) => id);
       if (d.proposte.length) {

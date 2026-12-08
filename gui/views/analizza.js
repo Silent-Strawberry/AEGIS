@@ -4,6 +4,7 @@ import { get, post, withMarket, market } from '../api.js';
 import { num, pctSigned } from '../format.js';
 import { jobConsole } from '../console.js';
 import { desc } from '../widgets.js';
+import { runKairaRequest } from '../kaira.js';
 
 export const title = 'Analizza un titolo';
 
@@ -21,13 +22,17 @@ export async function mount(root, { signal } = {}) {
   const askKaira = async () => {
     const s = input.value.trim().toUpperCase();
     if (!s) { input.focus(); toast('Inserisci prima un simbolo.', 'warn'); return; }
-    kairaBox.replaceChildren(card(`KAIRA AI Mind · ${s}`).el);
-    kairaBox.firstChild.querySelector('.card-body').replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), `Ricerca web e analisi KAIRA su ${s}…`));
     try {
-      const res = await post('/api/kaira/analyze', { m: market(), simbolo: s, web: true }, { signal, timeoutMs: 180000 });
+      const res = await runKairaRequest({
+        url: '/api/kaira/analyze',
+        body: { m: market(), simbolo: s, web: true },
+        mountBox: kairaBox,
+        title: `KAIRA AI Mind · ${s} (contesto quantitativo AEGIS incluso)`,
+        signal,
+      });
       if (signal?.aborted) return;
       if (!res?.ok) {
-        kairaBox.replaceChildren(h('div', { class: 'error-box', text: res?.error || 'KAIRA non disponibile.' }));
+        kairaBox.replaceChildren(h('div', { class: res?.cancelled ? 'banner banner-info' : 'error-box', text: res?.error || 'KAIRA non disponibile.' }));
         return;
       }
       const ins = res.insight;
@@ -43,7 +48,7 @@ export async function mount(root, { signal } = {}) {
           h('div', { text: symCard.thesis || '—' })) : null,
         safeSources.length ? h('div', { class: 'kaira-sources' }, safeSources.map(src =>
           h('a', { class: 'kaira-source-link', attrs: { href: src.url, target: '_blank', rel: 'noopener noreferrer' }, text: src.title || src.url }))) : null,
-        h('div', { class: 'hint', text: `Modello: ${ins.model || 'KAIRA'} · ${num(ins.elapsed_s ?? 0, 1)} s` }),
+        h('div', { class: 'hint', text: `Modello: ${ins.model || 'KAIRA'} · ${num(ins.elapsed_s ?? 0, 1)} s${ins.tok_s ? ` · ${num(ins.tok_s, 1)} tok/s` : ''}${ins.node_name ? ` · Nodo ${ins.node_name}` : ''} · Contesto quantitativo AEGIS allegato` }),
       );
       kairaBox.replaceChildren(c.el);
     } catch (e) {
