@@ -1591,12 +1591,7 @@ fn handle(mut req: Request, state: Shared) {
                         }
                     }
                     if let Some(x) = v["budget"].as_f64().filter(|x| x.is_finite()) {
-                        let next_b = x.max(0.0);
-                        let real_money = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
-                        if s.auto_esegui && real_money && next_b <= 0.0 {
-                            return Err("con auto-esecuzione attiva su soldi veri il budget deve restare > 0".into());
-                        }
-                        s.budget = next_b;
+                        s.budget = x.max(0.0);
                     }
                     Ok(json!({ "ok": true }))
                 })
@@ -1731,7 +1726,7 @@ fn handle(mut req: Request, state: Shared) {
                 Err("avvia prima una simulazione (vista Simulazione) per almeno un mercato".to_string())
             } else {
                 if let Some(i) = v["intervallo"].as_u64() {
-                    b.interval_min = i.clamp(5, 1440);
+                    b.interval_min = i.clamp(1, 1440);
                 }
                 b.running = true;
                 b.run_now = true;

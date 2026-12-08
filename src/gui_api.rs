@@ -647,9 +647,9 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
         "limiti" => {
             let acct_req = body["account"].as_str().or_else(|| v["account"].as_str());
             let acct = crate::live::resolve_account_id(cfg, acct_req, true)?;
-            let budget = num_in(v, "budget", 0.0, 1e9, "Budget massimo")?;
-            let max_ordine = num_in(v, "maxOrdine", 0.0, 1e9, "Importo massimo per ordine")?;
-            let max_ordini_giorno = num_in(v, "maxOrdiniGiorno", 0.0, 1000.0, "Ordini massimi al giorno")? as u32;
+            let budget = num_in(v, "budget", 0.0, 1e12, "Budget massimo")?;
+            let max_ordine = num_in(v, "maxOrdine", 0.0, 1e12, "Importo massimo per ordine")?;
+            let max_ordini_giorno = num_in(v, "maxOrdiniGiorno", 0.0, 1_000_000.0, "Ordini massimi al giorno")? as u32;
             let limit_collar_bps = if v.get("limitCollarBps").is_some() { Some(num_in(v, "limitCollarBps", 0.0, 500.0, "Collar limite (bps)")?) } else { None };
             let duplicate_window_sec = if v.get("duplicateWindowSec").is_some() { Some(num_in(v, "duplicateWindowSec", 0.0, 86400.0, "Anti-duplicato (secondi)")? as i64) } else { None };
             let max_price_dev_pct = if v.get("maxPriceDevPct").is_some() { Some(num_in(v, "maxPriceDevPct", 0.0, 0.5, "Guardia Fat-Finger (%)")?) } else { None };
@@ -657,13 +657,16 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             let max_daily_loss_pct = if v.get("maxDailyLossPct").is_some() { Some(num_in(v, "maxDailyLossPct", 0.0, 0.5, "Circuit Breaker perdita giornaliera (%)")?) } else { None };
             let auto_limiti = v.get("autoLimiti").and_then(|x| x.as_bool());
             let auto_budget_pct = if v.get("autoBudgetPct").is_some() { Some(num_in(v, "autoBudgetPct", 0.05, 1.0, "Quota capitale per il bot (%)")?) } else { None };
-            let auto_max_ordine_pct = if v.get("autoMaxOrdinePct").is_some() { Some(num_in(v, "autoMaxOrdinePct", 0.05, 1.0, "Max singolo ordine (% del budget)")?) } else { None };
-            let (sync_needed, broker_id) = crate::live::with_state_mut_for(cfg, &acct, |s| {
-                let real_money = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
-                let next_auto = auto_limiti.unwrap_or(s.auto_limiti);
-                if s.auto_esegui && real_money && !next_auto && !(budget > 0.0 && max_ordine > 0.0 && max_ordini_giorno > 0) {
-                    return Err("con auto-esecuzione attiva su soldi veri devi mantenere Budget > 0, Max ordine > 0 e Max ordini/giorno > 0 (oppure disattiva prima l'auto-esecuzione)".into());
+            let auto_max_ordine_pct = if v.get("autoMaxOrdinePct").is_some() {
+                let x = num_in(v, "autoMaxOrdinePct", 0.0, 1.0, "Max singolo ordine (% del budget)")?;
+                if x > 0.0 && x < 0.05 {
+                    return Err("Max singolo ordine (% del budget): inserisci 0 (illimitato) oppure tra 5% e 100%".into());
                 }
+                Some(x)
+            } else {
+                None
+            };
+            let (sync_needed, broker_id) = crate::live::with_state_mut_for(cfg, &acct, |s| {
                 s.budget = budget;
                 s.max_ordine = max_ordine;
                 s.max_ordini_giorno = max_ordini_giorno;
