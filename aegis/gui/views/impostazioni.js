@@ -186,7 +186,7 @@ export async function mount(root, { signal } = {}) {
     ];
   }, { signal });
 
-  const loadKairaSettings = () => loadInto(kairaCard.body, () => get('/api/kaira/status', opts), k => {
+  const loadKairaSettings = () => loadInto(kairaCard.body, () => get(withMarket('/api/kaira/status'), opts), k => {
     const c = k.config ?? {};
     const st = k.status ?? {};
     const en = checkbox('Abilita KAIRA AI Mind', Boolean(c.enabled));
@@ -199,6 +199,10 @@ export async function mount(root, { signal } = {}) {
     const effIn = textInput({ value: String(c.effort ?? 30), inputmode: 'numeric' });
     const toIn = textInput({ value: String(c.timeoutSeconds ?? 120), inputmode: 'numeric' });
     const intIn = textInput({ value: String(c.minIntervalSeconds ?? 900), inputmode: 'numeric' });
+    const nodesIn = textInput({ value: Array.isArray(c.clusterNodes) ? c.clusterNodes.join(', ') : '', placeholder: 'es. kay, local (vuoto = automatico)' });
+    const memIdIn = textInput({ value: c.defaultMemoryId || '', placeholder: 'opzionale: ID memoria KAIRA' });
+    const memPartIn = textInput({ value: c.defaultMemoryPart || '', placeholder: 'opzionale: sezione memoria' });
+    const memBrowseBox = h('div');
     const backoffTxt = k.backoffRemainingSeconds > 0 ? ` · pausa errori: ${k.backoffRemainingSeconds}s` : '';
     const extraTxt = st.online ? `${st.engineKind ? ` · ${st.engineKind}` : ''}${st.ctx ? ` · ctx ${st.ctx}` : ''}${st.webSearchReady ? ' · Web Search OK' : ''}` : '';
     return [
@@ -212,7 +216,10 @@ export async function mount(root, { signal } = {}) {
         field('API Key (opzionale)', keyIn),
         field('Effort KAIRA (10-100)', effIn),
         field('Timeout lettura (s)', toIn),
-        field('Intervallo auto-analisi (s)', intIn)),
+        field('Intervallo auto-analisi (s)', intIn),
+        field('Nodi Cluster KAIRA (separati da virgola)', nodesIn, Array.isArray(st.clusterNodeNames) && st.clusterNodeNames.length ? `Rilevati: ${st.clusterNodeNames.join(', ')}` : 'Vuoto = instradamento predefinito KAIRA.'),
+        field('Memoria KAIRA default (ID)', memIdIn),
+        field('Sezione memoria (part)', memPartIn)),
       h('div', { class: 'form-actions' },
         btn('Salva configurazione AI', async () => {
           try {
@@ -227,6 +234,9 @@ export async function mount(root, { signal } = {}) {
               effort: Number(effIn.value) || 30,
               timeoutSeconds: Number(toIn.value) || 120,
               minIntervalSeconds: Number(intIn.value) || 900,
+              clusterNodes: nodesIn.value.trim(),
+              defaultMemoryId: memIdIn.value.trim(),
+              defaultMemoryPart: memPartIn.value.trim(),
             });
             keyIn.value = '';
             toast('Configurazione KAIRA AI salvata.', 'success');
@@ -241,9 +251,39 @@ export async function mount(root, { signal } = {}) {
             loadKairaSettings();
           } catch { /* errore mostrato */ }
         }, 'btn-ghost'),
+        btn('Esplora Memorie & Ricerche KAIRA', async () => {
+          memBrowseBox.replaceChildren(h('div', { class: 'loading' }, h('span', { class: 'spinner' }), 'Lettura memorie e ricerche da KAIRA…'));
+          try {
+            const [mRes, rRes] = await Promise.all([
+              get('/api/kaira/memories', { quiet: true, signal, timeoutMs: 6000 }),
+              get('/api/kaira/research', { quiet: true, signal, timeoutMs: 6000 }),
+            ]);
+            const mems = mRes?.items ?? [];
+            const ress = rRes?.items ?? [];
+            memBrowseBox.replaceChildren(
+              h('div', { class: 'two-col' },
+                h('div', null,
+                  h('h4', { class: 'sub-title', text: `Memorie KAIRA (${mems.length})` }),
+                  table([
+                    { label: 'ID', value: x => x.id || x.name || '—' },
+                    { label: 'Titolo', value: x => x.title || x.label || x.id || '—' },
+                    { label: '', value: x => btn('Usa', () => { memIdIn.value = x.id || x.name || ''; toast('ID memoria impostato: premi Salva configurazione AI.', 'info'); }, 'btn-ghost') },
+                  ], mems, { emptyText: 'Nessuna memoria salvata.' })),
+                h('div', null,
+                  h('h4', { class: 'sub-title', text: `Sessioni Ricerca KAIRA (${ress.length})` }),
+                  table([
+                    { label: 'Titolo / Query', value: x => x.title || x.query || x.topic || x.id || '—' },
+                    { label: 'Stato', value: x => x.status || x.state || '—' },
+                  ], ress, { emptyText: 'Nessuna ricerca trovata.' }))),
+            );
+          } catch (e) {
+            memBrowseBox.replaceChildren(h('div', { class: 'error-box', text: e.message || 'Impossibile leggere memorie/ricerche da KAIRA.' }));
+          }
+        }, 'btn-ghost'),
         c.hasApiKey ? btn('Rimuovi API Key', async () => {
           try { await post('/api/kaira/config', { clearApiKey: true }); toast('API Key rimossa.', 'info'); loadKairaSettings(); } catch { /* errore mostrato */ }
         }, 'btn-ghost') : null),
+      memBrowseBox,
     ];
   }, { signal });
 

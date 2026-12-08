@@ -5,6 +5,7 @@ import { h, card, loadInto, table, field, textInput, select, btn, confirmModal, 
 import { pct, pctSigned, num, date, tone, qty, inputNumber, parseNumber } from '../format.js';
 import { money, jobConsole } from '../console.js';
 import { desc, kpi, downloadCsv, periodChart, portfolioLive, simPortfolio } from '../widgets.js';
+import { runKairaRequest, renderPostMortem } from '../kaira.js';
 
 export const title = 'Impostazioni simulazioni';
 
@@ -115,7 +116,32 @@ export async function mount(root, { signal } = {}) {
       kpi('Studi fatti', String(d.studi), d.prossimoStudioTraSedute !== null && d.prossimoStudioTraSedute !== undefined ? `prossimo tra circa ${d.prossimoStudioTraSedute} sedute` : `uno ogni ${d.mesiPerPeriodo} mesi`),
       kpi('Costi e tasse', money(d.commissioni + d.tasse, cur), `commissioni ${money(d.commissioni, cur)} · tasse ${money(d.tasse, cur)}`))];
 
-    const chart = card(`Curva del conto dal ${date(d.inizio)} al ${date(d.fine)}`, { actions: [btn('Continua sui dati nuovi', () => run(['--continua'], 'Simulazione aggiornata.'), 'btn-primary')] });
+    const pmBox = h('div');
+    const askPostMortem = async () => {
+      try {
+        const res = await runKairaRequest({
+          url: '/api/kaira/postmortem',
+          body: { tipo: 'simulazione', m: market() },
+          mountBox: pmBox,
+          title: `Diagnosi Post-Mortem Simulazione · ${marketName()}`,
+          signal,
+        });
+        if (signal?.aborted) return;
+        if (!res?.ok) {
+          pmBox.replaceChildren(h('div', { class: res?.cancelled ? 'banner banner-info' : 'error-box', text: res?.error || 'KAIRA non disponibile.' }));
+          return;
+        }
+        pmBox.replaceChildren(renderPostMortem(`Post-Mortem Simulazione · ${marketName()}`, res.postmortem));
+      } catch (e) {
+        if (e?.code !== 'aborted') pmBox.replaceChildren(h('div', { class: 'error-box', text: e.message || 'Errore KAIRA.' }));
+      }
+    };
+    const chart = card(`Curva del conto dal ${date(d.inizio)} al ${date(d.fine)}`, {
+      actions: [
+        btn('Chiedi a KAIRA (Post-Mortem)', askPostMortem, 'btn-ghost'),
+        btn('Continua sui dati nuovi', () => run(['--continua'], 'Simulazione aggiornata.'), 'btn-primary'),
+      ],
+    });
     const pc = periodChart({ id: 'simulazioni', points: d.curva, cur, botLabel: 'Bot', benchLabel: d.benchmark, signal, live: portfolioLive(market(), async () => simPortfolio(d)) });
     chart.body.append(pc.el, h('div', { class: 'legend' }, h('span', null, h('i', { class: 'l-aegis' }), 'Bot che impara (netto)'), h('span', null, h('i', { class: 'l-bench' }), `${d.benchmark} compra e tieni (lordo)`)));
 
@@ -172,7 +198,7 @@ export async function mount(root, { signal } = {}) {
     };
     paintPos(null);
     get(withMarket('/api/live'), { quiet: true, signal, timeoutMs: 60000 }).then(paintPos).catch(() => {});
-    out.push(chart.el, learned.el, h('div', { class: 'two-col' }, errors.el, pos.el), startForm(d, true));
+    out.push(chart.el, pmBox, learned.el, h('div', { class: 'two-col' }, errors.el, pos.el), startForm(d, true));
     return out;
   }
 

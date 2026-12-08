@@ -701,6 +701,78 @@ pub fn portfolio_stress_scenarios(beta_bench: f64, invested_frac: f64, capital: 
         .collect()
 }
 
+/// Riepilogo quantitativo strutturato per un singolo titolo (usato anche come contesto per KAIRA AI Mind).
+pub fn ticker_quant_json(pn: &Panel, st: &Settings, sym: &str) -> Option<serde_json::Value> {
+    let s = pn.index_of(sym)?;
+    let t = last_bar(pn, s)?;
+    let px_raw = pn.close[s][t];
+    let px = pn.quoted(s, t, px_raw);
+    let atr_q = pn.quoted(s, t, pn.atr[s][t]);
+    let fe = &pn.feat[s][t];
+    let ss = sym_stats(pn, st, s, t);
+    let mc = masters_checklist(pn, st, s, t);
+    let ps = position_sizing_guide(px, atr_q, st.capital, 0.01, st.costs.whole_shares);
+    let n_conf = crate::engine::n_confirm(pn, s, t);
+
+    let rets: Vec<f64> = (t.saturating_sub(504)..=t)
+        .filter(|&k| k > 0 && pn.has_bar(s, k) && pn.last[s][k - 1].is_finite() && pn.last[s][k - 1] > 0.0)
+        .map(|k| pn.close[s][k] / pn.last[s][k - 1] - 1.0)
+        .collect();
+    let (var95, cvar95) = if rets.len() > 50 {
+        let mut r = rets;
+        r.sort_by(|a, b| a.total_cmp(b));
+        let k = (r.len() as f64 * 0.05) as usize;
+        let v = r[k];
+        let cv = r[..=k].iter().sum::<f64>() / (k + 1) as f64;
+        (Some(v), Some(cv))
+    } else {
+        (None, None)
+    };
+    let mu = ss.nu + 0.5 * ss.sigma * ss.sigma;
+    let kelly = if ss.sigma > 0.0 { mu / (ss.sigma * ss.sigma) } else { 0.0 };
+    let fin = |v: f64| if v.is_finite() { serde_json::json!(v) } else { serde_json::Value::Null };
+
+    Some(serde_json::json!({
+        "simbolo": pn.syms[s],
+        "data": day_to_date(pn.days[t]),
+        "valuta": if st.base_currency.is_empty() { "USD" } else { st.base_currency.as_str() },
+        "prezzo": fin(px),
+        "regime": pn.regime[t].name(),
+        "regimeScore": fin(pn.regime_score[t]),
+        "distSma200": fin(fe[f::TREND200]),
+        "aboveEma50": fin(fe[f::ABOVE_EMA50]),
+        "emaGap": fin(fe[f::EMA_GAP]),
+        "rsi14": fin(fe[f::RSI14]),
+        "mom1m": fin(fe[f::R_1M]),
+        "mom3m": fin(fe[f::MOM_3]),
+        "mom6m": fin(fe[f::MOM_6]),
+        "mom12_1m": fin(fe[f::MOM_12_1]),
+        "dd52": fin(fe[f::DD252]),
+        "r2_126": fin(fe[f::R2_126]),
+        "er20": fin(fe[f::ER20]),
+        "minervini": mc.minervini_score,
+        "buffett": mc.buffett_quality,
+        "tudorAboveSma200": mc.tudor_above_sma200,
+        "vcpRatio": fin(mc.vcp_ratio),
+        "vcpReady": mc.vcp_ready,
+        "redFlags": mc.traps,
+        "volAnnua": fin(ss.sigma),
+        "atr": fin(atr_q),
+        "atrPct": fin(fe[f::ATR_PCT]),
+        "stop2Atr": if ps.stop_price > 0.0 && ps.stop_price.is_finite() { serde_json::json!(ps.stop_price) } else { serde_json::Value::Null },
+        "stopDistPct": if ps.stop_dist_pct > 0.0 && ps.stop_dist_pct.is_finite() { serde_json::json!(ps.stop_dist_pct) } else { serde_json::Value::Null },
+        "var95": var95.filter(|x| x.is_finite()),
+        "cvar95": cvar95.filter(|x| x.is_finite()),
+        "pSu": fin(ss.p_abs),
+        "pRel": fin(ss.p_rel),
+        "driftPrudente": fin(ss.nu),
+        "kelly": fin(kelly),
+        "conferme": n_conf,
+        "confermeMax": crate::engine::N_CONFIRM,
+        "orizzonte": st.model_horizon,
+    }))
+}
+
 pub fn analyze(pn: &Panel, st: &Settings, sym: &str) -> Result<(), String> {
     let s = pn.index_of(sym).ok_or(format!(
         "{sym}: nessun dato valido su Yahoo Finance (simbolo errato? Usa il formato Yahoo, es. ENI.MI, SAP.DE, AAPL)"

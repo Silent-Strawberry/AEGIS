@@ -6,6 +6,7 @@ import { h, card, tabs, field, textInput, btn, table, loadInto, toast, checkbox 
 import { jobConsole, money } from '../console.js';
 import { num, pct, pctSigned, date, dateTime, tone, parseNumber } from '../format.js';
 import { desc, kpi, downloadCsv, periodChart, portfolioLive } from '../widgets.js';
+import { runKairaRequest, renderPostMortem } from '../kaira.js';
 
 export const title = 'Backtest e verifiche';
 
@@ -254,10 +255,33 @@ export async function mount(root, { signal } = {}) {
               ], attr.peggiori ?? [], { emptyText: 'Nessun detrattore negativo.' })),
           ]
           : [];
+        const pmBox = h('div');
+        const askPostMortem = async () => {
+          try {
+            const res = await runKairaRequest({
+              url: '/api/kaira/postmortem',
+              body: { tipo: 'backtest', m: r.mercato, id: r.id || '' },
+              mountBox: pmBox,
+              title: `Diagnosi Post-Mortem Backtest · ${r.mercato}`,
+              signal: sig,
+            });
+            if (sig?.aborted) return;
+            if (!res?.ok) {
+              pmBox.replaceChildren(h('div', { class: res?.cancelled ? 'banner banner-info' : 'error-box', text: res?.error || 'KAIRA non disponibile.' }));
+              return;
+            }
+            pmBox.replaceChildren(renderPostMortem(`Post-Mortem Backtest · ${r.mercato}`, res.postmortem));
+          } catch (e) {
+            if (e?.code !== 'aborted') pmBox.replaceChildren(h('div', { class: 'error-box', text: e.message || 'Errore KAIRA.' }));
+          }
+        };
         resultBody.replaceChildren(
           h('div', { class: 'hint', text: `${r.mercato} · dal ${date(r.da)} al ${date(r.a)} · capitale ${money(r.capitale, cur, 0)} · eseguito il ${dateTime(r.creato * 1000)}` }),
           h('div', { class: 'hint', text: changesText(r) }),
-          h('div', { class: 'form-actions' }, btn('Esporta Tearsheet (.md)', exportTearsheet, 'btn-ghost')),
+          h('div', { class: 'form-actions' },
+            btn('Esporta Tearsheet (.md)', exportTearsheet, 'btn-ghost'),
+            btn('Chiedi a KAIRA (Post-Mortem)', askPostMortem, 'btn-ghost')),
+          pmBox,
           h('div', { class: 'grid-kpi' }, kpi('Rendimento annuo (CAGR)', pctSigned(s.cagr, 1), `indice ${pctSigned(b.cagr, 1)} lordo, ${pctSigned(r.indiceNettoCagr, 1)} netto`, tone(s.cagr - (r.indiceNettoCagr ?? b.cagr))),
             kpi('Massimo drawdown', pct(s.maxDrawdown, 1), `indice ${pct(b.maxDrawdown, 1)}`, 'loss'), kpi('Sharpe', num(s.sharpe, 2), `indice ${num(b.sharpe, 2)}`),
             kpi('Operazioni vincenti', pct(s.vincenti, 0), `${num(s.operazioni, 0)} operazioni chiuse`), kpi('Capitale finale', money(s.finale, cur, 0), `indice ${money(b.finale, cur, 0)}`)),

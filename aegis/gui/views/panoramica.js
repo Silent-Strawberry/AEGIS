@@ -6,6 +6,7 @@ import { pct, pctSigned, num, date, dateTime, tone, qty } from '../format.js';
 import { icon } from '../icons.js';
 import { money } from '../console.js';
 import { desc, journal, botEntries, BOT_KINDS, periodChart, portfolioLive, simPortfolio, downloadCsv } from '../widgets.js';
+import { runKairaRequest } from '../kaira.js';
 
 export const title = 'Panoramica';
 
@@ -385,7 +386,7 @@ export async function mount(root, { signal } = {}) {
       h('div', { class: 'kaira-head' },
         h('span', { class: `pill ${stanceCls}`, text: `${ins.market_stance || 'NEUTRAL'} · ${Math.round((ins.confidence ?? 0.5) * 100)}%` }),
         h('span', { class: 'pill', text: `Regime: ${ins.regime_hint || '—'}` }),
-        h('span', { class: 'hint num', text: `${ins.model || 'KAIRA'} · ${num(ins.elapsed_s ?? 0, 1)} s${ins.tok_s ? ` · ${num(ins.tok_s, 1)} tok/s` : ''}${ins.web_used ? ' · Web Search' : ''}` })),
+        h('span', { class: 'hint num', text: `${ins.model || 'KAIRA'} · ${num(ins.elapsed_s ?? 0, 1)} s${ins.tok_s ? ` · ${num(ins.tok_s, 1)} tok/s` : ''}${ins.node_name ? ` · Nodo ${ins.node_name}` : ''}${ins.web_used ? ' · Web Search' : ''}` })),
       h('div', { class: 'kaira-briefing', text: ins.executive_briefing || '' }),
       h('div', { class: 'two-col' },
         h('div', null, h('h4', { class: 'sub-title', text: 'Catalizzatori Macro & Settore' }),
@@ -417,7 +418,8 @@ export async function mount(root, { signal } = {}) {
 
   async function loadKaira(probe = false, notify = false) {
     try {
-      kairaData = await get(`/api/kaira/status${probe ? '?probe=1' : ''}`, { quiet: true, signal, timeoutMs: 6000 });
+      const q = withMarket('/api/kaira/status') + (probe ? '&probe=1' : '');
+      kairaData = await get(q, { quiet: true, signal, timeoutMs: 6000 });
       if (signal?.aborted) return;
       paintKaira();
       if (notify) {
@@ -431,13 +433,19 @@ export async function mount(root, { signal } = {}) {
     kairaAnalyzeBtn.disabled = true; kairaAskBtn.disabled = true;
     kairaAnalyzeBtn.textContent = 'Analisi KAIRA...';
     try {
-      const res = await post('/api/kaira/analyze', { m: market(), simbolo: sym, domanda: question, web: kairaWebChk.input.checked }, { signal, timeoutMs: 180000 });
+      const res = await runKairaRequest({
+        url: '/api/kaira/analyze',
+        body: { m: market(), simbolo: sym, domanda: question, web: kairaWebChk.input.checked },
+        mountBox: kairaBody,
+        title: `KAIRA AI Mind · ${marketName()}`,
+        signal,
+      });
       if (res?.ok) {
         toast(`KAIRA completato (${res.insight?.market_stance || 'OK'} · ${num(res.insight?.elapsed_s ?? 0, 1)}s).`, 'success');
         await loadKaira(false, false);
         loadBot();
       } else {
-        toast(res?.error || 'KAIRA non disponibile.', 'error');
+        toast(res?.error || 'KAIRA non disponibile.', res?.cancelled ? 'info' : 'error');
         await loadKaira(false, false);
       }
     } catch { /* errore mostrato */ }
@@ -486,7 +494,7 @@ export async function mount(root, { signal } = {}) {
 
   await Promise.all([loadBot(), loadRep(), loadMkt()]);
   if (signal?.aborted) return;
-  loadLive(); loadNews(); loadReal(); loadKaira(true, false); loadEarnings();
+  loadLive(); loadNews(); loadReal(); loadKaira(false, false); loadEarnings();
   let lastCycle = bot?.ultimoCiclo;
   const t1 = setInterval(async () => {
     if (signal?.aborted) return;

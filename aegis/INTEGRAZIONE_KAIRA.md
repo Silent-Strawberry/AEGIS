@@ -157,16 +157,23 @@ Dall'audit statico incrociato tra **AEGIS** (`src/kaira_ai.rs`, `src/live.rs`, `
 
 | Priorità | # | Area | Stato Attuale | Collegamento Mancante / Fix Previsto |
 | :--- | :-: | :--- | :--- | :--- |
-| **P0** | 1 | `MindState` per-mercato | Stato globale unico (`latest_insight`, `last_regime_seen`, `last_run_epoch`) | Isolare `MindState` e `active_vetoes(market)` per mercato (`europa` / `usa` / `crypto`) |
-| **P0** | 2 | Contesto quantitativo single-ticker | `analizza.js` invia solo `{ m, simbolo, web: true }` | Costruire `build_kaira_context` lato AEGIS con SMA200, RSI, Mom, Minervini/Buffett/VCP, Red Flags, P(su), VaR/CVaR, stop ATR |
-| **P0** | 3 | UI dedicata `VETO-AI` e override tracciabile | Il veto blocca i `COMPRA` solo nei log/proposte senza UI dedicata | Badge `VETO-AI` con tesi, TTL residuo e bottone override manuale tracciato in `Segnali` e `Conto Reale` |
-| **P0** | 4 | Annullamento esplicito (`cancel`) | Nessun endpoint di stop; attesa fino a timeout (120–180s) | `POST /api/kaira/cancel` su AEGIS: azzera `RUNNING` e chiude lo stream HTTP (KAIRA rileva `clientGone` senza bisogno di `X-KAIRA-Token`) |
-| **P1** | 5 | Streaming stato/progresso live | Spinner statico per 120–180s durante `/api/chat` | Inoltrare stato fasi (`web_search`, `tok/s`, nodo cluster) verso la UI AEGIS |
-| **P1** | 6 | Routing `ClusterRouter` | `cluster_nodes` non esposto in configurazione AEGIS | Supporto `cluster_nodes` / `node_name` / `node_local` da `kaira_ai.json` per scegliere nodo locale o GPU dedicata |
-| **P1** | 7 | Memoria condivisa & ricerca KAIRA | Nessun uso di `/api/memories`, `/api/research` o `ChatRequest.memory` | Lettura read-only `GET /api/memories` & `GET /api/research` e allegato `memory: {"id","part"}` nei prompt |
-| **P1** | 8 | Diagnosi post-mortem su Simulazioni & Backtest | Bottone KAIRA presente solo su Panoramica e Analizza titolo | Bottone **"Chiedi a KAIRA (Post-Mortem)"** in `simulazioni.js` e `laboratorio.js` con metriche CAGR/DD/PF/regime |
-| **P2** | 9 | Snapshot compatto AEGIS → KAIRA | KAIRA non ha un endpoint di lettura rapida dello stato AEGIS | Endpoint read-only `GET /api/ai/snapshot` (< 4 KB JSON) su AEGIS |
-| **P2** | 10 | Healthcheck & Audit efficacia veti | Nessun check KAIRA in `/api/reale/salute` né storico accuracy | Check non bloccante in `/api/reale/salute` + audit storico `VETO-AI` vs rendimento successivo del titolo |
+| **P0** | 1 | `MindState` per-mercato | Stato isolato per mercato (`markets` + migrazione legacy) | **IMPLEMENTATO (lato AEGIS)**: `MarketMindState` & `active_vetoes(Some(market))` |
+| **P0** | 2 | Contesto quantitativo single-ticker | `ticker_quant_json` + prompt strutturato | **IMPLEMENTATO (lato AEGIS)**: SMA200, RSI, Mom, Minervini/Buffett/VCP, Red Flags, P(su), VaR/CVaR, stop ATR |
+| **P0** | 3 | UI dedicata `VETO-AI` e override tracciabile | Badge `VETO-AI`, TTL e override tracciato | **IMPLEMENTATO (lato AEGIS)**: `POST /api/kaira/veto/override`, `/restore`, UI in `Segnali` & `Conto Reale` |
+| **P0** | 4 | Annullamento esplicito (`cancel`) | Flag cooperativo `CANCEL_REQUESTED` | **IMPLEMENTATO (lato AEGIS)**: `POST /api/kaira/cancel` azzera `RUNNING` e chiude lo stream (`clientGone`) |
+| **P1** | 5 | Streaming stato/progresso live | Polling live 1s durante l'analisi | **IMPLEMENTATO (lato AEGIS)**: `GET /api/kaira/progress` (`web_search`, `tok/s`, nodo) + `gui/kaira.js` |
+| **P1** | 6 | Routing `ClusterRouter` | Campi configurazione + `cluster_nodes` in `ChatRequest` | **IMPLEMENTATO (lato AEGIS)**: `clusterNodes` in `kaira_ai.json` e `Impostazioni` |
+| **P1** | 7 | Memoria condivisa & ricerca KAIRA | Lettura read-only & allegato `memory` | **IMPLEMENTATO (lato AEGIS)**: `GET /api/kaira/memories`, `GET /api/kaira/research`, `defaultMemoryId/Part` |
+| **P1** | 8 | Diagnosi post-mortem su Simulazioni & Backtest | Prompt dedicato `SYSTEM_PROMPT_POSTMORTEM` | **IMPLEMENTATO (lato AEGIS)**: `POST /api/kaira/postmortem` + bottone in `simulazioni.js` & `laboratorio.js` |
+| **P2** | 9 | Snapshot compatto AEGIS → KAIRA | JSON read-only < 4 KB | **IMPLEMENTATO (lato AEGIS)**: `GET /api/ai/snapshot` |
+| **P2** | 10 | Healthcheck & Audit efficacia veti | Check zero-network + ex-post `+5g/+20g` | **IMPLEMENTATO (lato AEGIS)**: check in `/api/reale/salute` + `GET /api/kaira/veto-audit` |
+
+### Endpoint AEGIS Aggiunti per l'Integrazione
+- `GET /api/kaira/progress` e `POST /api/kaira/cancel` — stato live della richiesta AI e annullamento cooperativo immediato.
+- `POST /api/kaira/veto/override`, `POST /api/kaira/veto/restore`, `GET /api/kaira/veto-audit` — gestione UI dei veti per mercato, sblocco manuale tracciato e valutazione storica `+5g/+20g`.
+- `GET /api/kaira/memories`, `GET /api/kaira/research` — consultazione read-only on-demand di memorie e ricerche KAIRA (bloccata con zero HTTP se `enabled: false`).
+- `POST /api/kaira/postmortem` — analisi strutturata di simulazioni e backtest.
+- `GET /api/ai/snapshot` — snapshot JSON compatto (`< 4 KB`) dello stato AEGIS per lettura esterna.
 
 ### Dettaglio Specifiche Tecniche (P0 → P2)
 

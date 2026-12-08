@@ -490,7 +490,7 @@ pub fn scan(file: &str) -> Value {
             }
         }
     }
-    let kaira_veti = crate::kaira_ai::active_vetoes();
+    let kaira_veti = crate::kaira_ai::active_vetoes(Some(file));
     for kv in &kaira_veti {
         if let Some(s) = kv["symbol"].as_str() {
             if !veto_titoli.contains(&s.to_string()) {
@@ -525,6 +525,19 @@ pub fn scan(file: &str) -> Value {
     }
     map.insert(file.to_string(), (Instant::now(), out.clone()));
     out
+}
+
+/// Legge solo dalla cache in memoria l'ultima tensione Radar (< 600s) senza fare richieste di rete.
+pub fn cached_tension(file: &str) -> Option<(u64, String, usize)> {
+    let g = RADAR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, out) = g.as_ref()?.get(file)?;
+    if at.elapsed() > Duration::from_secs(600) {
+        return None;
+    }
+    let ten = out["tensione"].as_u64().unwrap_or(0);
+    let stato = out["stato"].as_str().unwrap_or("CALMO").to_string();
+    let n_spikes = out["spike"].as_array().map(|a| a.len()).unwrap_or(0);
+    Some((ten, stato, n_spikes))
 }
 
 #[cfg(test)]

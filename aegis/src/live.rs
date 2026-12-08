@@ -226,6 +226,8 @@ pub fn preflight(cfg: &Path) -> Value {
         "ok",
         if ncfg.enabled { "Attive (notifiche_aegis.json)".into() } else { "Disattivate (opt-in)".into() },
     );
+    let (k_st, k_det) = crate::kaira_ai::preflight_summary(&cfg_str);
+    add("KAIRA AI Mind", &k_st, k_det);
 
     if let Ok(st_cfg) = crate::config::Settings::load(cfg) {
         let bl_n = st_cfg.universe.blacklist.len();
@@ -522,6 +524,30 @@ pub(crate) fn apply_ai_vetoes(proposte: &mut [Proposal], vetoes: &[serde_json::V
     }
 }
 
+/// Ripristina in `COMPRA` eventuali proposte `VETO-AI` sul simbolo sbloccato manualmente.
+/// Non tocca mai `VENDI`, `FAT-FINGER` o `CIRCUIT-BREAKER`.
+pub fn clear_veto_on_proposal(cfg: &Path, symbol: &str, reason: &str) -> Result<bool, String> {
+    let sym = symbol.trim();
+    if sym.is_empty() {
+        return Ok(false);
+    }
+    let _guard = LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = load(cfg);
+    let mut changed = false;
+    for p in s.proposte.iter_mut() {
+        if p.lato == "VETO-AI" && p.titolo.trim().eq_ignore_ascii_case(sym) {
+            p.lato = "COMPRA".into();
+            let r_short: String = reason.trim().chars().take(80).collect();
+            p.motivo = format!("Override manuale veto AI ({r_short}) — {}", p.motivo);
+            changed = true;
+        }
+    }
+    if changed {
+        save(cfg, &s)?;
+    }
+    Ok(changed)
+}
+
 /// Calcola gli ordini che porterebbero il conto vero sul portafoglio obiettivo del bot e li salva come proposte.
 pub fn propose(cfg: &Path) -> Result<LiveState, String> {
     let s_snap = {
@@ -562,7 +588,8 @@ pub fn propose(cfg: &Path) -> Result<LiveState, String> {
             }
         }
     }
-    let ai_vetoes = crate::kaira_ai::active_vetoes();
+    let mkt_name = cfg.file_name().and_then(|x| x.to_str()).unwrap_or("aegis.toml");
+    let ai_vetoes = crate::kaira_ai::active_vetoes(Some(mkt_name));
     if !ai_vetoes.is_empty() {
         apply_ai_vetoes(&mut proposte, &ai_vetoes);
     }
@@ -977,5 +1004,36 @@ mod tests {
         assert_eq!(props[0].lato, "VETO-AI");
         assert!(props[0].motivo.contains("Indagine antitrust urgente"));
         assert_eq!(props[1].lato, "VENDI");
+    }
+
+    #[test]
+    fn clear_veto_on_proposal_restores_buy_and_preserves_other_guards() {
+        let tmp = std::env::temp_dir().join(format!("aegis_test_veto_{}.toml", std::process::id()));
+        std::fs::write(&tmp, "capital = 1000.0\n").unwrap();
+        let st = LiveState {
+            broker: "alpaca_paper".into(),
+            proposte: vec![
+                Proposal { id: "1".into(), lato: "VETO-AI".into(), titolo: "NVDA".into(), importo: 500.0, quantita: 4.0, prezzo: 125.0, peso_obiettivo: 0.5, motivo: "Veto KAIRA AI: rischio".into(), creata: 100 },
+                Proposal { id: "2".into(), lato: "FAT-FINGER".into(), titolo: "AAPL".into(), importo: 500.0, quantita: 2.0, prezzo: 250.0, peso_obiettivo: 0.5, motivo: "Prezzo fuori banda".into(), creata: 100 },
+                Proposal { id: "3".into(), lato: "VENDI".into(), titolo: "MSFT".into(), importo: 500.0, quantita: 1.0, prezzo: 500.0, peso_obiettivo: 0.0, motivo: "stop".into(), creata: 100 },
+            ],
+            ..Default::default()
+        };
+        save(&tmp, &st).unwrap();
+        let changed = clear_veto_on_proposal(&tmp, "nvda", "Falso positivo verificato").unwrap();
+        assert!(changed);
+        let reloaded = load(&tmp);
+        assert_eq!(reloaded.proposte[0].lato, "COMPRA");
+        assert!(reloaded.proposte[0].motivo.contains("Override manuale veto AI"));
+        assert_eq!(reloaded.proposte[1].lato, "FAT-FINGER");
+        assert_eq!(reloaded.proposte[2].lato, "VENDI");
+
+        let pf = preflight(&tmp);
+        let checks = pf["controlli"].as_array().unwrap();
+        let k_chk = checks.iter().find(|c| c["nome"] == "KAIRA AI Mind").expect("KAIRA AI Mind in preflight");
+        assert!(matches!(k_chk["stato"].as_str(), Some("ok") | Some("warn")));
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(state_path(&tmp));
     }
 }

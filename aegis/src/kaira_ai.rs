@@ -48,6 +48,26 @@ SCHEMA JSON OBBLIGATORIO:
   "sources": [{"title": "Titolo fonte", "url": "https://..."}]
 }"#;
 
+const SYSTEM_PROMPT_POSTMORTEM: &str = r#"Sei il revisore quantitativo senior di AEGIS (KAIRA AI Mind — Diagnosi Post-Mortem).
+Analizza il riepilogo di una simulazione o di un backtest AEGIS (metriche, confronto con benchmark, periodi o attribuzione P&L) ed evidenzia punti di forza, punti deboli, vulnerabilita' per regime e azioni concrete di miglioramento.
+
+REGOLE FERREE:
+1. Basati esclusivamente sui numeri forniti (e su eventuali ricerche web solo per contesto macro se abilitato). Non inventare statistiche.
+2. Rispondi ESCLUSIVAMENTE con un singolo oggetto JSON valido conforme allo schema richiesto, senza testo fuori dal JSON.
+3. Mantieni le liste compatte (max 4 elementi per lista, frasi chiare in italiano).
+
+SCHEMA JSON OBBLIGATORIO:
+{
+  "verdict": "SOLIDO" | "DISCRETO" | "FRAGILE" | "CRITICO",
+  "confidence": 0.0,
+  "executive_briefing": "Sintesi chiara in italiano (max 3 frasi) sulla qualita' risk-adjusted e sulla robustezza fuori campione.",
+  "strengths": ["punto di forza 1", "punto di forza 2"],
+  "weaknesses": ["punto debole 1", "punto debole 2"],
+  "regime_observations": ["osservazione per regime 1"],
+  "action_items": ["azione pratica 1", "azione pratica 2"],
+  "risk_warnings": ["rischio 1"]
+}"#;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KairaConfig {
@@ -67,6 +87,9 @@ pub struct KairaConfig {
     pub min_interval_seconds: u64,
     pub event_cooldown_seconds: u64,
     pub insight_ttl_seconds: u64,
+    pub cluster_nodes: Vec<String>,
+    pub default_memory_id: String,
+    pub default_memory_part: String,
 }
 
 impl Default for KairaConfig {
@@ -88,8 +111,30 @@ impl Default for KairaConfig {
             min_interval_seconds: 900,
             event_cooldown_seconds: 300,
             insight_ttl_seconds: 3600,
+            cluster_nodes: Vec::new(),
+            default_memory_id: String::new(),
+            default_memory_part: String::new(),
         }
     }
+}
+
+fn sanitize_cluster_nodes(nodes: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in nodes {
+        let s: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+            .take(64)
+            .collect();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 impl KairaConfig {
@@ -113,14 +158,28 @@ impl KairaConfig {
         self.min_interval_seconds = self.min_interval_seconds.clamp(60, 86400);
         self.event_cooldown_seconds = self.event_cooldown_seconds.clamp(30, 3600);
         self.insight_ttl_seconds = self.insight_ttl_seconds.clamp(300, 86400);
+        self.cluster_nodes = sanitize_cluster_nodes(self.cluster_nodes);
+        self.default_memory_id = self.default_memory_id.trim().chars().take(64).collect();
+        self.default_memory_part = self.default_memory_part.trim().chars().take(64).collect();
         self
     }
 }
 
 static CFG_LOCK: Mutex<()> = Mutex::new(());
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 static STATE: OnceLock<Mutex<MindState>> = OnceLock::new();
+static PROGRESS: OnceLock<Mutex<LiveProgress>> = OnceLock::new();
+
+pub(crate) fn market_key(market_file: &str) -> String {
+    let base = Path::new(market_file.trim())
+        .file_name()
+        .and_then(|x| x.to_str())
+        .unwrap_or(market_file.trim())
+        .to_ascii_lowercase();
+    if base.is_empty() { "default".into() } else { base }
+}
 
 pub(crate) fn sanitize_id_part(raw: &str) -> String {
     let s: String = raw
@@ -137,11 +196,117 @@ pub(crate) fn next_request_id() -> String {
     format!("aegis-{}-{seq}", now_epoch())
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LiveProgress {
+    pub active: bool,
+    pub request_id: Option<String>,
+    pub market: Option<String>,
+    pub symbol: Option<String>,
+    pub phase: String,
+    pub current_query: Option<String>,
+    pub web_queries: Vec<String>,
+    pub chars_received: usize,
+    pub tok_s: Option<f64>,
+    pub node_name: Option<String>,
+    pub node_local: Option<bool>,
+    pub started_epoch: i64,
+    pub elapsed_s: f64,
+}
+
+fn live_progress() -> &'static Mutex<LiveProgress> {
+    PROGRESS.get_or_init(|| Mutex::new(LiveProgress { phase: "idle".into(), ..Default::default() }))
+}
+
+fn start_progress(req_id: &str, market: &str, symbol: Option<&str>) {
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    let mut p = live_progress().lock().unwrap_or_else(|e| e.into_inner());
+    *p = LiveProgress {
+        active: true,
+        request_id: Some(req_id.to_string()),
+        market: Some(market.to_string()),
+        symbol: symbol.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_uppercase()),
+        phase: "connecting".into(),
+        current_query: None,
+        web_queries: Vec::new(),
+        chars_received: 0,
+        tok_s: None,
+        node_name: None,
+        node_local: None,
+        started_epoch: now_epoch(),
+        elapsed_s: 0.0,
+    };
+}
+
+pub fn progress_json() -> Value {
+    let mut p = live_progress().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if p.active && p.started_epoch > 0 {
+        p.elapsed_s = (now_epoch() - p.started_epoch).max(0) as f64;
+    }
+    serde_json::to_value(p).unwrap_or_else(|_| json!({ "active": false, "phase": "idle" }))
+}
+
+pub fn cancel_active() -> Value {
+    let was_running = RUNNING.load(Ordering::SeqCst);
+    if was_running {
+        CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+    }
+    let req_id = {
+        let mut p = live_progress().lock().unwrap_or_else(|e| e.into_inner());
+        if p.active {
+            p.phase = "cancelling".into();
+        }
+        p.request_id.clone()
+    };
+    json!({
+        "ok": true,
+        "wasRunning": was_running,
+        "requestId": req_id,
+    })
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct VetoOverride {
+    symbol: String,
+    insight_epoch: i64,
+    overridden_at: i64,
+    reason: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct MarketMindState {
+    latest_insight: Option<Value>,
+    history: Vec<Value>,
+    last_regime_seen: Option<String>,
+    last_run_epoch: i64,
+    veto_overrides: HashMap<String, VetoOverride>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VetoAuditEntry {
+    pub id: String,
+    pub market: String,
+    pub symbol: String,
+    pub issued_epoch: i64,
+    pub issued_date: String,
+    pub price_at_veto: Option<f64>,
+    pub thesis: String,
+    pub overridden: bool,
+    pub override_reason: Option<String>,
+    pub ret_5d: Option<f64>,
+    pub ret_20d: Option<f64>,
+    pub evaluated_at: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct MindState {
     latest_insight: Option<Value>,
     history: Vec<Value>,
+    markets: HashMap<String, MarketMindState>,
+    veto_audit: Vec<VetoAuditEntry>,
     last_status: Option<Value>,
     last_error: Option<String>,
     last_regime_seen: Option<String>,
@@ -158,17 +323,39 @@ fn record_failure(st: &mut MindState, err: String) {
     st.backoff_until_epoch = now_epoch() + delay;
 }
 
+fn migrate_legacy_state(st: &mut MindState) {
+    if st.latest_insight.as_ref().is_some_and(|v| !is_valid_insight(v)) {
+        st.latest_insight = None;
+    }
+    st.history.retain(is_valid_insight);
+    st.history.truncate(12);
+    for m in st.markets.values_mut() {
+        if m.latest_insight.as_ref().is_some_and(|v| !is_valid_insight(v)) {
+            m.latest_insight = None;
+        }
+        m.history.retain(is_valid_insight);
+        m.history.truncate(12);
+    }
+    if st.markets.is_empty() {
+        if let Some(ins) = st.latest_insight.clone() {
+            let key = market_key(ins["mercato"].as_str().unwrap_or("aegis.toml"));
+            let entry = st.markets.entry(key).or_default();
+            entry.latest_insight = Some(ins);
+            entry.history = st.history.clone();
+            entry.last_regime_seen = st.last_regime_seen.clone();
+            entry.last_run_epoch = st.last_run_epoch;
+        }
+    }
+    st.veto_audit.truncate(100);
+}
+
 fn mind_state() -> &'static Mutex<MindState> {
     STATE.get_or_init(|| {
         let mut st: MindState = std::fs::read_to_string(STATE_FILE)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
-        if st.latest_insight.as_ref().is_some_and(|v| !is_valid_insight(v)) {
-            st.latest_insight = None;
-        }
-        st.history.retain(is_valid_insight);
-        st.history.truncate(12);
+        migrate_legacy_state(&mut st);
         Mutex::new(st)
     })
 }
@@ -197,6 +384,8 @@ fn persist_state(st: &MindState) {
     if let Ok(txt) = serde_json::to_string_pretty(&json!({
         "latest_insight": st.latest_insight,
         "history": st.history.iter().take(12).collect::<Vec<_>>(),
+        "markets": st.markets,
+        "veto_audit": st.veto_audit.iter().take(100).collect::<Vec<_>>(),
         "last_regime_seen": st.last_regime_seen,
         "last_run_epoch": st.last_run_epoch,
     })) {
@@ -271,6 +460,9 @@ pub fn config_public_json(cfg: &KairaConfig) -> Value {
         "minIntervalSeconds": cfg.min_interval_seconds,
         "eventCooldownSeconds": cfg.event_cooldown_seconds,
         "insightTtlSeconds": cfg.insight_ttl_seconds,
+        "clusterNodes": cfg.cluster_nodes,
+        "defaultMemoryId": cfg.default_memory_id,
+        "defaultMemoryPart": cfg.default_memory_part,
     })
 }
 
@@ -327,6 +519,17 @@ pub fn save_config(v: &Value) -> Result<Value, String> {
     }
     if let Some(x) = v["insightTtlSeconds"].as_u64() {
         cfg.insight_ttl_seconds = x;
+    }
+    if let Some(arr) = v["clusterNodes"].as_array() {
+        cfg.cluster_nodes = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+    } else if let Some(s) = v["clusterNodes"].as_str() {
+        cfg.cluster_nodes = s.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).map(String::from).collect();
+    }
+    if let Some(id) = v["defaultMemoryId"].as_str() {
+        cfg.default_memory_id = id.trim().to_string();
+    }
+    if let Some(part) = v["defaultMemoryPart"].as_str() {
+        cfg.default_memory_part = part.trim().to_string();
     }
     let cfg = cfg.sanitize();
     let txt = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -651,6 +854,13 @@ pub fn probe_status(cfg: &KairaConfig) -> Value {
                 status["appVersion"] = json!(data["app"]["version"]);
                 status["clusterNodes"] = json!(cluster["nodes_total"]);
                 status["clusterReadyRemote"] = json!(cluster["ready_remote"]);
+                if let Some(nodes) = cluster["nodes"].as_array() {
+                    let names: Vec<String> = nodes
+                        .iter()
+                        .filter_map(|n| n["name"].as_str().or_else(|| n["id"].as_str()).map(String::from))
+                        .collect();
+                    status["clusterNodeNames"] = json!(names);
+                }
                 status["activeModel"] = json!(active_model);
                 status["webSearchReady"] = json!(web_ready);
                 status["canChat"] = json!(can_chat);
@@ -701,8 +911,47 @@ pub fn probe_status(cfg: &KairaConfig) -> Value {
     status
 }
 
+fn fetch_kaira_readonly_list(cfg: &KairaConfig, path: &str, list_key: &str) -> Result<Value, String> {
+    if !cfg.enabled {
+        return Err("KAIRA AI e' disabilitato nelle impostazioni.".into());
+    }
+    if !is_safe_ai_url(&cfg.base_url) {
+        return Err("URL KAIRA non valido".into());
+    }
+    let ag = http_agent(3);
+    let mut req = ag.get(&format!("{}{path}", cfg.base_url));
+    if !cfg.api_key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.api_key));
+    }
+    let resp = req
+        .call()
+        .map_err(|e| format!("Impossibile leggere {path} da KAIRA ({}): {e}", cfg.base_url))?;
+    let data = resp
+        .into_json::<Value>()
+        .map_err(|e| format!("Risposta JSON non valida da {path}: {e}"))?;
+    let items = if data.is_array() {
+        data.clone()
+    } else if data[list_key].is_array() {
+        data[list_key].clone()
+    } else if data["items"].is_array() {
+        data["items"].clone()
+    } else {
+        json!([])
+    };
+    Ok(json!({ "ok": true, "items": items, "raw": data }))
+}
+
+pub fn fetch_memories(cfg: &KairaConfig) -> Result<Value, String> {
+    fetch_kaira_readonly_list(cfg, "/api/memories", "memories")
+}
+
+pub fn fetch_research(cfg: &KairaConfig) -> Result<Value, String> {
+    fetch_kaira_readonly_list(cfg, "/api/research", "sessions")
+}
+
 pub struct SseResult {
     pub ok: bool,
+    pub cancelled: bool,
     pub error: Option<String>,
     pub text: String,
     pub web_queries: Vec<String>,
@@ -710,31 +959,89 @@ pub struct SseResult {
     pub meta: Value,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SseProgressTick {
+    pub phase: String,
+    pub current_query: Option<String>,
+    pub web_queries: Vec<String>,
+    pub chars_received: usize,
+    pub tok_s: Option<f64>,
+    pub node_name: Option<String>,
+    pub node_local: Option<bool>,
+}
+
 pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
+    parse_sse_stream_with_hooks(reader, None, None, |_| {})
+}
+
+pub fn parse_sse_stream_with_hooks<R: BufRead, F: FnMut(&SseProgressTick)>(
+    mut reader: R,
+    cancel_flag: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    mut on_tick: F,
+) -> SseResult {
     let mut content = String::new();
     let mut web_queries: Vec<String> = Vec::new();
     let mut sources: Vec<Value> = Vec::new();
     let mut meta = serde_json::Map::new();
     let mut stream_err: Option<String> = None;
     let mut cancelled = false;
+    let mut current_query: Option<String> = None;
+    let mut phase = "connecting".to_string();
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(Result::ok) {
-        let tr = line.trim();
-        if tr.is_empty() || !tr.starts_with("data:") {
-            continue;
+    loop {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            cancelled = true;
+            if stream_err.is_none() {
+                stream_err = Some("Analisi annullata dall'utente.".into());
+            }
+            break;
         }
-        let data = tr[5..].trim();
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            if stream_err.is_none() {
+                stream_err = Some("Timeout lettura risposta KAIRA.".into());
+            }
+            break;
+        }
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                continue;
+            }
+            Err(e) => {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                    cancelled = true;
+                    stream_err = Some("Analisi annullata dall'utente.".into());
+                } else if stream_err.is_none() {
+                    stream_err = Some(format!("Errore lettura stream SSE: {e}"));
+                }
+                break;
+            }
+        }
+        let tr = line.trim();
+        let data_opt = tr.strip_prefix("data:").map(str::trim).map(str::to_string);
+        line.clear();
+        let Some(data) = data_opt else {
+            continue;
+        };
         if data.is_empty() {
             continue;
         }
         if data == "[DONE]" {
             break;
         }
-        let Ok(evt) = serde_json::from_str::<Value>(data) else {
+        let Ok(evt) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
+        let mut tick_dirty = false;
         if let Some(chunk) = evt["choices"][0]["delta"]["content"].as_str() {
             content.push_str(chunk);
+            if phase != "generating" {
+                phase = "generating".into();
+            }
+            tick_dirty = true;
         }
         // Eventi tool / web_search di KAIRA
         let tool_evt = if evt["tool"].is_object() {
@@ -766,8 +1073,13 @@ pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
             if matches!(tname, "web_search" | "web_extract") {
                 if let Some(q) = targs_val["query"].as_str().or_else(|| targs_val["url"].as_str()).or_else(|| te["url"].as_str()) {
                     let qs: String = q.chars().take(140).collect();
-                    if !qs.is_empty() && !web_queries.contains(&qs) {
-                        web_queries.push(qs);
+                    if !qs.is_empty() {
+                        current_query = Some(qs.clone());
+                        phase = "web_search".into();
+                        tick_dirty = true;
+                        if !web_queries.contains(&qs) {
+                            web_queries.push(qs);
+                        }
                     }
                 }
             }
@@ -796,6 +1108,7 @@ pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
             for (k, v) in ko {
                 meta.insert(k.clone(), v.clone());
             }
+            tick_dirty = true;
             if ko.get("cancelled").and_then(|v| v.as_bool()) == Some(true) {
                 cancelled = true;
                 if stream_err.is_none() {
@@ -812,12 +1125,24 @@ pub fn parse_sse_stream<R: BufRead>(reader: R) -> SseResult {
                 .or_else(|| evt["error"].as_str())
                 .map(String::from);
         }
+        if tick_dirty {
+            on_tick(&SseProgressTick {
+                phase: phase.clone(),
+                current_query: current_query.clone(),
+                web_queries: web_queries.clone(),
+                chars_received: content.len(),
+                tok_s: meta.get("tok_s").and_then(|v| v.as_f64()),
+                node_name: meta.get("node_name").and_then(|v| v.as_str()).map(String::from),
+                node_local: meta.get("node_local").and_then(|v| v.as_bool()),
+            });
+        }
     }
 
     let text = content.trim().to_string();
     sources.truncate(12);
     SseResult {
         ok: !text.is_empty() && !cancelled,
+        cancelled,
         error: stream_err,
         text,
         web_queries,
@@ -862,6 +1187,7 @@ fn fallback_openai_chat(
     }
     Some(SseResult {
         ok: true,
+        cancelled: false,
         error: None,
         text,
         web_queries: Vec::new(),
@@ -870,9 +1196,42 @@ fn fallback_openai_chat(
     })
 }
 
-fn chat_sse(cfg: &KairaConfig, messages: &[Value], use_web: bool, chat_id: &str) -> SseResult {
-    let ag = http_agent(cfg.timeout_seconds);
-    let req_id = next_request_id();
+fn update_progress_from_tick(tick: &SseProgressTick) {
+    let mut p = live_progress().lock().unwrap_or_else(|e| e.into_inner());
+    if !p.active {
+        return;
+    }
+    p.phase = tick.phase.clone();
+    if tick.current_query.is_some() {
+        p.current_query = tick.current_query.clone();
+    }
+    p.web_queries = tick.web_queries.clone();
+    p.chars_received = tick.chars_received;
+    if tick.tok_s.is_some() {
+        p.tok_s = tick.tok_s;
+    }
+    if tick.node_name.is_some() {
+        p.node_name = tick.node_name.clone();
+    }
+    if tick.node_local.is_some() {
+        p.node_local = tick.node_local;
+    }
+    if p.started_epoch > 0 {
+        p.elapsed_s = (now_epoch() - p.started_epoch).max(0) as f64;
+    }
+}
+
+fn chat_sse(
+    cfg: &KairaConfig,
+    messages: &[Value],
+    use_web: bool,
+    chat_id: &str,
+    req_id: &str,
+    memory: Option<(&str, Option<&str>)>,
+    chunk_read_timeout_sec: Option<u64>,
+) -> SseResult {
+    let read_slice = chunk_read_timeout_sec.unwrap_or_else(|| cfg.timeout_seconds.clamp(2, 10));
+    let ag = http_agent(read_slice);
     let safe_chat_id = format!("aegis-{}", sanitize_id_part(chat_id));
     let mut payload = json!({
         "messages": messages,
@@ -896,6 +1255,28 @@ fn chat_sse(cfg: &KairaConfig, messages: &[Value], use_web: bool, chat_id: &str)
     if let Some(t) = cfg.temperature {
         payload["temperature"] = json!(t);
     }
+    if !cfg.cluster_nodes.is_empty() {
+        payload["cluster_nodes"] = json!(cfg.cluster_nodes);
+    }
+    let eff_mem_id = memory.map(|m| m.0.trim()).filter(|s| !s.is_empty()).or_else(|| {
+        let d = cfg.default_memory_id.trim();
+        if d.is_empty() { None } else { Some(d) }
+    });
+    if let Some(mem_id) = eff_mem_id {
+        let part = memory
+            .and_then(|m| m.1)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let d = cfg.default_memory_part.trim();
+                if d.is_empty() { None } else { Some(d) }
+            });
+        let mut mem_obj = json!({ "id": mem_id });
+        if let Some(pt) = part {
+            mem_obj["part"] = json!(pt);
+        }
+        payload["memory"] = mem_obj;
+    }
 
     let mut req = ag
         .post(&format!("{}/api/chat", cfg.base_url))
@@ -904,20 +1285,39 @@ fn chat_sse(cfg: &KairaConfig, messages: &[Value], use_web: bool, chat_id: &str)
     if !cfg.api_key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.api_key));
     }
-    match req.send_json(payload)
-    {
+    let deadline = Instant::now() + Duration::from_secs(cfg.timeout_seconds);
+    match req.send_json(payload) {
         Ok(resp) => {
-            let res = parse_sse_stream(BufReader::new(resp.into_reader()));
-            if !res.text.is_empty() || res.error.is_some() {
+            let res = parse_sse_stream_with_hooks(
+                BufReader::new(resp.into_reader()),
+                Some(&CANCEL_REQUESTED),
+                Some(deadline),
+                update_progress_from_tick,
+            );
+            if res.cancelled || !res.text.is_empty() || res.error.is_some() {
                 return res;
             }
         }
         Err(ureq::Error::Status(code, _)) if code == 404 || code == 405 => {
-            if let Some(fb) = fallback_openai_chat(cfg, &cfg.base_url, messages, cfg.max_tokens) {
-                return fb;
+            if !CANCEL_REQUESTED.load(Ordering::SeqCst) {
+                if let Some(fb) = fallback_openai_chat(cfg, &cfg.base_url, messages, cfg.max_tokens) {
+                    return fb;
+                }
             }
         }
         Err(_) => {}
+    }
+
+    if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+        return SseResult {
+            ok: false,
+            cancelled: true,
+            error: Some("Analisi annullata dall'utente.".into()),
+            text: String::new(),
+            web_queries: Vec::new(),
+            sources: Vec::new(),
+            meta: json!({}),
+        };
     }
 
     if let Some(fb) = fallback_openai_chat(cfg, &cfg.engine_fallback_url, messages, cfg.max_tokens) {
@@ -929,6 +1329,7 @@ fn chat_sse(cfg: &KairaConfig, messages: &[Value], use_web: bool, chat_id: &str)
 
     SseResult {
         ok: false,
+        cancelled: false,
         error: Some(format!("Errore connessione KAIRA ({})", cfg.base_url)),
         text: String::new(),
         web_queries: Vec::new(),
@@ -943,6 +1344,9 @@ struct RunGuard;
 impl Drop for RunGuard {
     fn drop(&mut self) {
         RUNNING.store(false, Ordering::SeqCst);
+        CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+        let mut p = live_progress().lock().unwrap_or_else(|e| e.into_inner());
+        *p = LiveProgress { phase: "idle".into(), ..Default::default() };
     }
 }
 
@@ -1032,6 +1436,65 @@ pub fn build_market_prompt(
             sym.to_uppercase()
         ));
     }
+    if let Some(tq) = ctx.get("titoloQuant").filter(|v| v.is_object()) {
+        let fmt_pct = |k: &str| {
+            tq[k].as_f64()
+                .filter(|x| x.is_finite())
+                .map(|x| format!("{:+.1}%", x * 100.0))
+                .unwrap_or_else(|| "N/D".into())
+        };
+        let fmt_num = |k: &str, d: usize| {
+            tq[k].as_f64()
+                .filter(|x| x.is_finite())
+                .map(|x| format!("{x:.d$}"))
+                .unwrap_or_else(|| "N/D".into())
+        };
+        let flags: Vec<&str> = tq["redFlags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str())
+            .take(5)
+            .collect();
+        let flags_txt = if flags.is_empty() { "nessuna".to_string() } else { flags.join(" | ") };
+        focus_block.push_str(&format!(
+            "\nDATI QUANTITATIVI AEGIS SU {} (al {}, valuta {}):\n\
+             - Prezzo: {} | Dist. SMA200: {} | Sopra EMA50: {} | RSI(14): {}\n\
+             - Momentum: 1M={}, 3M={}, 6M={}, 12-1M={} | Drawdown 52s: {}\n\
+             - Checklist Maestri: Minervini {}/5 | Buffett {}/3 | VCP ratio={} (pronto: {}) | Conferme: {}/{}\n\
+             - Probabilita' OOS ({}g): P(su)={}, P(batte mediana)={}, Kelly={}, Vol annua={}\n\
+             - Rischio: Stop 2xATR={} (-{}), VaR95(1g)={}, CVaR95(1g)={}\n\
+             - Red Flags: {}\n",
+            tq["simbolo"].as_str().unwrap_or("TICKER"),
+            tq["data"].as_str().unwrap_or("N/D"),
+            tq["valuta"].as_str().unwrap_or("USD"),
+            fmt_num("prezzo", 2),
+            fmt_pct("distSma200"),
+            if tq["aboveEma50"].as_f64().unwrap_or(0.0) > 0.0 { "SI" } else { "NO" },
+            fmt_num("rsi14", 1),
+            fmt_pct("mom1m"),
+            fmt_pct("mom3m"),
+            fmt_pct("mom6m"),
+            fmt_pct("mom12_1m"),
+            fmt_pct("dd52"),
+            tq["minervini"].as_u64().unwrap_or(0),
+            tq["buffett"].as_u64().unwrap_or(0),
+            fmt_num("vcpRatio", 2),
+            if tq["vcpReady"].as_bool().unwrap_or(false) { "SI" } else { "NO" },
+            tq["conferme"].as_u64().unwrap_or(0),
+            tq["confermeMax"].as_u64().unwrap_or(0),
+            tq["orizzonte"].as_u64().unwrap_or(63),
+            fmt_pct("pSu"),
+            fmt_pct("pRel"),
+            fmt_num("kelly", 2),
+            fmt_pct("volAnnua"),
+            fmt_num("stop2Atr", 2),
+            tq["stopDistPct"].as_f64().map(|x| format!("{:.1}%", x * 100.0)).unwrap_or_else(|| "N/D".into()),
+            fmt_pct("var95"),
+            fmt_pct("cvar95"),
+            flags_txt,
+        ));
+    }
     if let Some(q) = question.map(str::trim).filter(|s| !s.is_empty()) {
         focus_block.push_str(&format!("\nDOMANDA UTENTE: {q}\n"));
     }
@@ -1057,6 +1520,18 @@ pub fn analyze_market(
     trigger_reason: &str,
     ctx: Value,
 ) -> Value {
+    analyze_market_with_memory(market_file, focus_symbol, question, use_web, trigger_reason, ctx, None)
+}
+
+pub fn analyze_market_with_memory(
+    market_file: &str,
+    focus_symbol: Option<&str>,
+    question: Option<&str>,
+    use_web: Option<bool>,
+    trigger_reason: &str,
+    ctx: Value,
+    memory: Option<(&str, Option<&str>)>,
+) -> Value {
     let cfg = load_config();
     if !cfg.enabled {
         return json!({ "ok": false, "error": "KAIRA AI e' disabilitato nelle impostazioni." });
@@ -1079,11 +1554,19 @@ pub fn analyze_market(
         return json!({ "ok": false, "error": "Analisi KAIRA gia' in corso.", "kairaStatus": status });
     }
     let _guard = RunGuard;
+    let req_id = next_request_id();
+    start_progress(&req_id, market_file, focus_symbol);
 
     let started = Instant::now();
     let msgs = build_market_prompt(trigger_reason, focus_symbol, question, &ctx);
     let effective_web = use_web.unwrap_or_else(|| cfg.web_search && status["webSearchReady"].as_bool().unwrap_or(true));
-    let resp = chat_sse(&cfg, &msgs, effective_web, market_file);
+    let resp = chat_sse(&cfg, &msgs, effective_web, market_file, &req_id, memory, None);
+    if resp.cancelled {
+        let err = resp.error.unwrap_or_else(|| "Analisi annullata dall'utente.".into());
+        let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.last_error = Some(err.clone());
+        return json!({ "ok": false, "cancelled": true, "error": err, "kairaStatus": status });
+    }
     if !resp.ok {
         let err = resp.error.unwrap_or_else(|| "Risposta vuota da KAIRA".into());
         let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -1106,7 +1589,9 @@ pub fn analyze_market(
         let err = format!("Output corrotto/vuoto dal modello attivo in KAIRA ({model_name}).");
         let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
         record_failure(&mut st, err.clone());
+        let mkey = market_key(market_file);
         st.last_run_epoch = now_epoch();
+        st.markets.entry(mkey).or_default().last_run_epoch = st.last_run_epoch;
         return json!({ "ok": false, "error": err, "kairaStatus": status });
     }
 
@@ -1152,9 +1637,10 @@ pub fn analyze_market(
     }
     merged_sources.truncate(10);
 
+    let ep = now_epoch();
     let insight = json!({
         "timestamp": chrono::Utc::now().to_rfc3339(),
-        "epoch": now_epoch(),
+        "epoch": ep,
         "mercato": market_file,
         "trigger": trigger_reason,
         "model": model_name,
@@ -1162,6 +1648,8 @@ pub fn analyze_market(
         "web_queries": resp.web_queries,
         "elapsed_s": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
         "tok_s": resp.meta["tok_s"],
+        "node_name": resp.meta["node_name"],
+        "node_local": resp.meta["node_local"],
         "market_stance": parsed.as_ref().and_then(|v| v["market_stance"].as_str()).unwrap_or("NEUTRAL").to_uppercase(),
         "confidence": parsed.as_ref().and_then(|v| v["confidence"].as_f64()).unwrap_or(0.5).clamp(0.0, 1.0),
         "regime_hint": parsed.as_ref().and_then(|v| v["regime_hint"].as_str()).unwrap_or("NEUTRALE").to_uppercase(),
@@ -1175,59 +1663,355 @@ pub fn analyze_market(
 
     {
         let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mkey = market_key(market_file);
         st.latest_insight = Some(insight.clone());
         st.last_error = None;
         st.consecutive_failures = 0;
         st.backoff_until_epoch = 0;
-        st.last_run_epoch = now_epoch();
+        st.last_run_epoch = ep;
         st.last_regime_seen = ctx["regime"].as_str().map(String::from);
         st.history.insert(0, insight.clone());
         st.history.truncate(12);
+
+        let m_entry = st.markets.entry(mkey.clone()).or_default();
+        m_entry.latest_insight = Some(insight.clone());
+        m_entry.last_run_epoch = ep;
+        m_entry.last_regime_seen = ctx["regime"].as_str().map(String::from);
+        m_entry.history.insert(0, insight.clone());
+        m_entry.history.truncate(12);
+        // Rimuovi override scaduti relativi a vecchi insight quando arriva un nuovo veto sullo stesso simbolo
+        m_entry.veto_overrides.retain(|_, ov| ov.insight_epoch == ep || ep - ov.overridden_at < 86400);
+
+        let today_str = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        for si in &symbol_insights {
+            if !(si["veto_buy"].as_bool().unwrap_or(false) || si["bias"].as_str() == Some("VETO")) {
+                continue;
+            }
+            let sym = si["symbol"].as_str().unwrap_or("").to_uppercase();
+            if sym.is_empty() {
+                continue;
+            }
+            let dup_recent = st.veto_audit.iter().any(|e| {
+                e.market == mkey && e.symbol == sym && (ep - e.issued_epoch).abs() < 86400
+            });
+            if dup_recent {
+                continue;
+            }
+            let px_veto = ctx["titoloQuant"]["prezzo"]
+                .as_f64()
+                .filter(|_| ctx["titoloQuant"]["simbolo"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&sym)))
+                .or_else(|| ctx["prezziMercato"][&sym].as_f64())
+                .filter(|x| x.is_finite() && *x > 0.0);
+            st.veto_audit.insert(
+                0,
+                VetoAuditEntry {
+                    id: format!("{mkey}-{sym}-{ep}"),
+                    market: mkey.clone(),
+                    symbol: sym,
+                    issued_epoch: ep,
+                    issued_date: today_str.clone(),
+                    price_at_veto: px_veto,
+                    thesis: si["thesis"].as_str().unwrap_or("").chars().take(180).collect(),
+                    overridden: false,
+                    override_reason: None,
+                    ret_5d: None,
+                    ret_20d: None,
+                    evaluated_at: None,
+                },
+            );
+        }
+        st.veto_audit.truncate(100);
         persist_state(&st);
     }
 
     json!({ "ok": true, "insight": insight, "kairaStatus": status })
 }
 
-pub fn active_vetoes() -> Vec<Value> {
+pub fn build_postmortem_prompt(
+    kind: &str,
+    market_name: &str,
+    summary: &Value,
+    question: Option<&str>,
+) -> Vec<Value> {
+    let summary_txt = serde_json::to_string_pretty(summary).unwrap_or_else(|_| "{}".into());
+    let q_txt = question
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|q| format!("\nDOMANDA SPECIFICA UTENTE: {q}\n"))
+        .unwrap_or_default();
+    let user_prompt = format!(
+        "TIPO ANALISI: {kind}\nMERCATO: {market_name}\nDATI RIEPILOGATIVI AEGIS:\n{summary_txt}\n{q_txt}\n\
+         Produci esclusivamente il JSON post-mortem richiesto."
+    );
+    vec![json!({
+        "role": "user",
+        "content": format!("{SYSTEM_PROMPT_POSTMORTEM}\n\n---\n\n{user_prompt}")
+    })]
+}
+
+pub fn analyze_postmortem(
+    kind: &str,
+    market_file: &str,
+    market_name: &str,
+    summary: Value,
+    question: Option<&str>,
+    use_web: bool,
+    memory: Option<(&str, Option<&str>)>,
+) -> Value {
+    let cfg = load_config();
+    if !cfg.enabled {
+        return json!({ "ok": false, "error": "KAIRA AI e' disabilitato nelle impostazioni." });
+    }
+    let status = probe_status(&cfg);
+    {
+        let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.last_status = Some(status.clone());
+    }
+    if !status["online"].as_bool().unwrap_or(false) || !status["canChat"].as_bool().unwrap_or(false) {
+        let err = status["error"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| format!("KAIRA online ma motore non pronto ({})", status["engineState"].as_str().unwrap_or("OFFLINE")));
+        return json!({ "ok": false, "error": err, "kairaStatus": status });
+    }
+    if RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return json!({ "ok": false, "error": "Analisi KAIRA gia' in corso.", "kairaStatus": status });
+    }
+    let _guard = RunGuard;
+    let req_id = next_request_id();
+    start_progress(&req_id, market_file, Some(kind));
+
+    let started = Instant::now();
+    let msgs = build_postmortem_prompt(kind, market_name, &summary, question);
+    let effective_web = use_web && status["webSearchReady"].as_bool().unwrap_or(true);
+    let resp = chat_sse(&cfg, &msgs, effective_web, &format!("{market_file}-pm"), &req_id, memory, None);
+    if resp.cancelled {
+        return json!({ "ok": false, "cancelled": true, "error": resp.error.unwrap_or_else(|| "Analisi annullata dall'utente.".into()) });
+    }
+    if !resp.ok {
+        return json!({ "ok": false, "error": resp.error.unwrap_or_else(|| "Risposta vuota da KAIRA".into()) });
+    }
+    let parsed = extract_json_object(&resp.text);
+    let clean = strip_think_tags(&resp.text);
+    let briefing = parsed
+        .as_ref()
+        .and_then(|v| v["executive_briefing"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| clean.chars().take(800).collect());
+    if briefing.len() < 20 || is_garbled_text(&briefing) {
+        return json!({ "ok": false, "error": "Output post-mortem vuoto o corrotto da KAIRA." });
+    }
+    let str_arr = |k: &str| -> Vec<String> {
+        parsed
+            .as_ref()
+            .and_then(|v| v[k].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(String::from))
+            .take(5)
+            .collect()
+    };
+    let pm = json!({
+        "kind": kind,
+        "mercato": market_file,
+        "verdict": parsed.as_ref().and_then(|v| v["verdict"].as_str()).unwrap_or("DISCRETO").to_uppercase(),
+        "confidence": parsed.as_ref().and_then(|v| v["confidence"].as_f64()).unwrap_or(0.5).clamp(0.0, 1.0),
+        "executive_briefing": briefing,
+        "strengths": str_arr("strengths"),
+        "weaknesses": str_arr("weaknesses"),
+        "regime_observations": str_arr("regime_observations"),
+        "action_items": str_arr("action_items"),
+        "risk_warnings": str_arr("risk_warnings"),
+        "model": status["activeModel"].as_str().unwrap_or("KAIRA Local"),
+        "elapsed_s": (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+        "tok_s": resp.meta["tok_s"],
+        "node_name": resp.meta["node_name"],
+        "sources": resp.sources,
+    });
+    json!({ "ok": true, "postmortem": pm, "kairaStatus": status })
+}
+
+fn collect_vetoes_from_market(
+    m_key: &str,
+    m_st: &MarketMindState,
+    cfg: &KairaConfig,
+    include_overridden: bool,
+    now: i64,
+) -> Vec<Value> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let Some(ins) = m_st.latest_insight.as_ref() else {
+        return Vec::new();
+    };
+    let ins_epoch = ins["epoch"].as_i64().unwrap_or(0);
+    let age = now - ins_epoch;
+    if age < 0 || age as u64 > cfg.insight_ttl_seconds {
+        return Vec::new();
+    }
+    let ttl_rem = (cfg.insight_ttl_seconds as i64 - age).max(0);
+    let mut out = Vec::new();
+    for s in ins["symbol_insights"].as_array().into_iter().flatten() {
+        if !(s["veto_buy"].as_bool().unwrap_or(false) || s["bias"].as_str() == Some("VETO")) {
+            continue;
+        }
+        let sym_up = s["symbol"].as_str().unwrap_or("").trim().to_uppercase();
+        if sym_up.is_empty() {
+            continue;
+        }
+        let ov = m_st
+            .veto_overrides
+            .get(&sym_up)
+            .filter(|o| o.insight_epoch == ins_epoch || o.overridden_at >= ins_epoch);
+        if ov.is_some() && !include_overridden {
+            continue;
+        }
+        let mut obj = s.clone();
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("mercato".into(), json!(m_key));
+            map.insert("epoch".into(), json!(ins_epoch));
+            map.insert("ttlRemainingSeconds".into(), json!(ttl_rem));
+            map.insert("overridden".into(), json!(ov.is_some()));
+            if let Some(o) = ov {
+                map.insert("overrideReason".into(), json!(o.reason));
+                map.insert("overriddenAt".into(), json!(o.overridden_at));
+            }
+        }
+        out.push(obj);
+    }
+    out
+}
+
+pub fn active_vetoes(market_file: Option<&str>) -> Vec<Value> {
     let cfg = load_config();
     if !cfg.enabled {
         return Vec::new();
     }
     let st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ins) = st.latest_insight.as_ref() else {
-        return Vec::new();
-    };
-    let age = now_epoch() - ins["epoch"].as_i64().unwrap_or(0);
-    if age < 0 || age as u64 > cfg.insight_ttl_seconds {
-        return Vec::new();
+    let now = now_epoch();
+    if let Some(mf) = market_file {
+        let key = market_key(mf);
+        return st
+            .markets
+            .get(&key)
+            .map(|m| collect_vetoes_from_market(&key, m, &cfg, false, now))
+            .unwrap_or_default();
     }
-    ins["symbol_insights"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["veto_buy"].as_bool().unwrap_or(false) || s["bias"].as_str() == Some("VETO"))
-        .cloned()
-        .collect()
+    let mut out = Vec::new();
+    for (k, m) in &st.markets {
+        out.extend(collect_vetoes_from_market(k, m, &cfg, false, now));
+    }
+    out
 }
 
-pub fn should_auto_trigger(regime: &str, tensione: u64, n_spikes: usize) -> Option<String> {
+pub fn vetoes_for_ui(market_file: Option<&str>) -> Vec<Value> {
     let cfg = load_config();
-    if !cfg.enabled || !cfg.auto_in_bot_cycle || RUNNING.load(Ordering::SeqCst) {
-        return None;
+    if !cfg.enabled {
+        return Vec::new();
     }
     let st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
     let now = now_epoch();
+    if let Some(mf) = market_file {
+        let key = market_key(mf);
+        return st
+            .markets
+            .get(&key)
+            .map(|m| collect_vetoes_from_market(&key, m, &cfg, true, now))
+            .unwrap_or_default();
+    }
+    let mut out = Vec::new();
+    for (k, m) in &st.markets {
+        out.extend(collect_vetoes_from_market(k, m, &cfg, true, now));
+    }
+    out
+}
+
+fn override_veto_in(st: &mut MindState, market_file: &str, symbol: &str, reason: &str, now: i64) -> Result<Value, String> {
+    let key = market_key(market_file);
+    let sym = symbol.trim().to_uppercase();
+    if sym.is_empty() {
+        return Err("Simbolo non valido per override veto.".into());
+    }
+    let r_clean = reason.trim();
+    if r_clean.len() < 3 {
+        return Err("Inserisci un motivo di almeno 3 caratteri per l'override manuale.".into());
+    }
+    let m_st = st
+        .markets
+        .get_mut(&key)
+        .ok_or_else(|| format!("Nessuna analisi AI attiva per il mercato {key}"))?;
+    let ins_epoch = m_st
+        .latest_insight
+        .as_ref()
+        .and_then(|ins| ins["epoch"].as_i64())
+        .ok_or_else(|| "Nessun insight AI attivo da sbloccare".to_string())?;
+    m_st.veto_overrides.insert(
+        sym.clone(),
+        VetoOverride {
+            symbol: sym.clone(),
+            insight_epoch: ins_epoch,
+            overridden_at: now,
+            reason: r_clean.chars().take(160).collect(),
+        },
+    );
+    for a in st.veto_audit.iter_mut() {
+        if a.market == key && a.symbol == sym && a.issued_epoch == ins_epoch {
+            a.overridden = true;
+            a.override_reason = Some(r_clean.chars().take(160).collect());
+        }
+    }
+    Ok(json!({ "ok": true, "market": key, "symbol": sym, "overriddenAt": now }))
+}
+
+pub fn override_veto(market_file: &str, symbol: &str, reason: &str) -> Result<Value, String> {
+    let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+    let res = override_veto_in(&mut st, market_file, symbol, reason, now_epoch())?;
+    persist_state(&st);
+    Ok(res)
+}
+
+fn restore_veto_in(st: &mut MindState, market_file: &str, symbol: &str) -> Result<Value, String> {
+    let key = market_key(market_file);
+    let sym = symbol.trim().to_uppercase();
+    if let Some(m_st) = st.markets.get_mut(&key) {
+        m_st.veto_overrides.remove(&sym);
+    }
+    Ok(json!({ "ok": true, "market": key, "symbol": sym }))
+}
+
+pub fn restore_veto(market_file: &str, symbol: &str) -> Result<Value, String> {
+    let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+    let res = restore_veto_in(&mut st, market_file, symbol)?;
+    persist_state(&st);
+    Ok(res)
+}
+
+fn should_auto_trigger_from(
+    st: &MindState,
+    cfg: &KairaConfig,
+    market_file: &str,
+    regime: &str,
+    tensione: u64,
+    n_spikes: usize,
+    now: i64,
+) -> Option<String> {
+    if !cfg.enabled || !cfg.auto_in_bot_cycle || RUNNING.load(Ordering::SeqCst) {
+        return None;
+    }
     if st.backoff_until_epoch > now {
         return None;
     }
-    let elapsed = if st.last_run_epoch > 0 {
-        (now - st.last_run_epoch).max(0) as u64
-    } else {
-        u64::MAX
-    };
+    let mkey = market_key(market_file);
+    let (last_run, last_reg) = st
+        .markets
+        .get(&mkey)
+        .map(|m| (m.last_run_epoch, m.last_regime_seen.as_deref()))
+        .unwrap_or((0, None));
+    let elapsed = if last_run > 0 { (now - last_run).max(0) as u64 } else { u64::MAX };
     if elapsed >= cfg.event_cooldown_seconds {
-        if let Some(prev) = st.last_regime_seen.as_deref() {
+        if let Some(prev) = last_reg {
             if prev != regime {
                 return Some(format!("Cambio regime macro: {prev} -> {regime}"));
             }
@@ -1242,7 +2026,121 @@ pub fn should_auto_trigger(regime: &str, tensione: u64, n_spikes: usize) -> Opti
     None
 }
 
-pub fn status_json(probe_now: bool) -> Value {
+pub fn should_auto_trigger(market_file: &str, regime: &str, tensione: u64, n_spikes: usize) -> Option<String> {
+    let cfg = load_config();
+    let st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+    should_auto_trigger_from(&st, &cfg, market_file, regime, tensione, n_spikes, now_epoch())
+}
+
+pub fn preflight_summary(market_file: &str) -> (String, String) {
+    let cfg = load_config();
+    if !cfg.enabled {
+        return ("ok".into(), "Disattivata nelle impostazioni (opt-in)".into());
+    }
+    let st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_epoch();
+    let vetoes = st
+        .markets
+        .get(&market_key(market_file))
+        .map(|m| collect_vetoes_from_market(&market_key(market_file), m, &cfg, false, now))
+        .unwrap_or_default();
+    let backoff = (st.backoff_until_epoch - now).max(0);
+    if backoff > 0 {
+        return (
+            "warn".into(),
+            format!("Attiva (auto-ciclo: {}) ma in pausa errori per {}s ({} veti attivi)", if cfg.auto_in_bot_cycle { "ON" } else { "OFF" }, backoff, vetoes.len()),
+        );
+    }
+    let online = st.last_status.as_ref().and_then(|s| s["online"].as_bool()).unwrap_or(false);
+    if !online {
+        return (
+            "warn".into(),
+            format!("Abilitata su {} (ultimo stato non online/non verificato; {} veti attivi)", cfg.base_url, vetoes.len()),
+        );
+    }
+    (
+        "ok".into(),
+        format!("Online su {} ({} veti attivi su questo mercato)", cfg.base_url, vetoes.len()),
+    )
+}
+
+fn evaluate_veto_audit_entries(entries: &mut [VetoAuditEntry], market_key_str: &str, pn: Option<&crate::panel::Panel>, now: i64) -> bool {
+    let Some(pn) = pn else { return false };
+    if pn.n_days() == 0 {
+        return false;
+    }
+    let mut changed = false;
+    for e in entries.iter_mut() {
+        if e.market != market_key_str {
+            continue;
+        }
+        let Some(sym_idx) = pn.index_of(&e.symbol) else {
+            continue;
+        };
+        let Some(day_i64) = crate::data::date_to_day(&e.issued_date) else {
+            continue;
+        };
+        let t0 = pn.day_index(day_i64).min(pn.n_days().saturating_sub(1));
+        let base_px = e.price_at_veto.filter(|p| p.is_finite() && *p > 0.0).unwrap_or_else(|| {
+            if pn.has_bar(sym_idx, t0) { pn.quoted(sym_idx, t0, pn.close[sym_idx][t0]) } else { 0.0 }
+        });
+        if !(base_px > 0.0 && base_px.is_finite()) {
+            continue;
+        }
+        if e.ret_5d.is_none() && t0 + 5 < pn.n_days() && pn.has_bar(sym_idx, t0 + 5) {
+            let p5 = pn.quoted(sym_idx, t0 + 5, pn.close[sym_idx][t0 + 5]);
+            if p5 > 0.0 && p5.is_finite() {
+                e.ret_5d = Some(p5 / base_px - 1.0);
+                e.evaluated_at = Some(now);
+                changed = true;
+            }
+        }
+        if e.ret_20d.is_none() && t0 + 20 < pn.n_days() && pn.has_bar(sym_idx, t0 + 20) {
+            let p20 = pn.quoted(sym_idx, t0 + 20, pn.close[sym_idx][t0 + 20]);
+            if p20 > 0.0 && p20.is_finite() {
+                e.ret_20d = Some(p20 / base_px - 1.0);
+                e.evaluated_at = Some(now);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+pub fn evaluate_veto_audit(market_file: &str, pn: Option<&crate::panel::Panel>) -> Value {
+    let mkey = market_key(market_file);
+    let now = now_epoch();
+    let mut st = mind_state().lock().unwrap_or_else(|e| e.into_inner());
+    let changed = evaluate_veto_audit_entries(&mut st.veto_audit, &mkey, pn, now);
+    if changed {
+        persist_state(&st);
+    }
+    let m_entries: Vec<&VetoAuditEntry> = st.veto_audit.iter().filter(|e| e.market == mkey).take(30).collect();
+    let r5: Vec<f64> = m_entries.iter().filter_map(|e| e.ret_5d).collect();
+    let r20: Vec<f64> = m_entries.iter().filter_map(|e| e.ret_20d).collect();
+    let helpful_pct = |xs: &[f64]| -> Option<f64> {
+        if xs.is_empty() { None } else { Some(xs.iter().filter(|&&x| x < 0.0).count() as f64 / xs.len() as f64) }
+    };
+    let avg_ret = |xs: &[f64]| -> Option<f64> {
+        if xs.is_empty() { None } else { Some(xs.iter().sum::<f64>() / xs.len() as f64) }
+    };
+    json!({
+        "market": mkey,
+        "entries": m_entries,
+        "summary": {
+            "total": m_entries.len(),
+            "overridden": m_entries.iter().filter(|e| e.overridden).count(),
+            "eval5dCount": r5.len(),
+            "helpful5dPct": helpful_pct(&r5),
+            "avgRet5d": avg_ret(&r5),
+            "eval20dCount": r20.len(),
+            "helpful20dPct": helpful_pct(&r20),
+            "avgRet20d": avg_ret(&r20),
+        }
+    })
+}
+
+pub fn status_json(probe_now: bool, market_file: Option<&str>) -> Value {
     let cfg = load_config();
     let st_probe = if probe_now { Some(probe_status(&cfg)) } else { None };
     let mut guard = mind_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -1258,39 +2156,68 @@ pub fn status_json(probe_now: bool) -> Value {
             "canChat": false,
         })
     });
+    let now = now_epoch();
+    let selected_key = market_file.map(market_key);
+    let m_state = selected_key.as_ref().and_then(|k| guard.markets.get(k));
+    let latest_insight = if selected_key.is_some() {
+        m_state.and_then(|m| m.latest_insight.clone())
+    } else {
+        guard.latest_insight.clone()
+    };
+    let history: Vec<Value> = if selected_key.is_some() {
+        m_state.map(|m| m.history.iter().take(6).cloned().collect()).unwrap_or_default()
+    } else {
+        guard.history.iter().take(6).cloned().collect()
+    };
+    let history_count = if selected_key.is_some() {
+        m_state.map(|m| m.history.len()).unwrap_or(0)
+    } else {
+        guard.history.len()
+    };
+    let active_vetoes_vec = if let Some(ref k) = selected_key {
+        m_state.map(|m| collect_vetoes_from_market(k, m, &cfg, false, now)).unwrap_or_default()
+    } else {
+        let mut all = Vec::new();
+        for (k, m) in &guard.markets {
+            all.extend(collect_vetoes_from_market(k, m, &cfg, false, now));
+        }
+        all
+    };
+    let veto_details = if let Some(ref k) = selected_key {
+        m_state.map(|m| collect_vetoes_from_market(k, m, &cfg, true, now)).unwrap_or_default()
+    } else {
+        let mut all = Vec::new();
+        for (k, m) in &guard.markets {
+            all.extend(collect_vetoes_from_market(k, m, &cfg, true, now));
+        }
+        all
+    };
+    let all_markets_summary: serde_json::Map<String, Value> = guard
+        .markets
+        .iter()
+        .map(|(k, m)| {
+            let v_cnt = collect_vetoes_from_market(k, m, &cfg, false, now).len();
+            let stance = m.latest_insight.as_ref().and_then(|ins| ins["market_stance"].as_str()).unwrap_or("—");
+            (k.clone(), json!({ "stance": stance, "epoch": m.last_run_epoch, "activeVetoesCount": v_cnt }))
+        })
+        .collect();
     json!({
         "enabled": cfg.enabled,
         "running": RUNNING.load(Ordering::SeqCst),
+        "market": selected_key,
         "config": config_public_json(&cfg),
         "status": status,
+        "progress": progress_json(),
         "lastError": guard.last_error,
         "consecutiveFailures": guard.consecutive_failures,
-        "backoffRemainingSeconds": (guard.backoff_until_epoch - now_epoch()).max(0),
-        "latestInsight": guard.latest_insight,
-        "history": guard.history.iter().take(6).collect::<Vec<_>>(),
-        "historyCount": guard.history.len(),
-        "activeVetoes": active_vetoes_from(&guard, &cfg),
+        "backoffRemainingSeconds": (guard.backoff_until_epoch - now).max(0),
+        "latestInsight": latest_insight,
+        "history": history,
+        "historyCount": history_count,
+        "activeVetoes": active_vetoes_vec,
+        "vetoDetails": veto_details,
+        "allMarketsSummary": all_markets_summary,
     })
-}
-
-fn active_vetoes_from(st: &MindState, cfg: &KairaConfig) -> Vec<Value> {
-    if !cfg.enabled {
-        return Vec::new();
-    }
-    let Some(ins) = st.latest_insight.as_ref() else {
-        return Vec::new();
-    };
-    let age = now_epoch() - ins["epoch"].as_i64().unwrap_or(0);
-    if age < 0 || age as u64 > cfg.insight_ttl_seconds {
-        return Vec::new();
-    }
-    ins["symbol_insights"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["veto_buy"].as_bool().unwrap_or(false) || s["bias"].as_str() == Some("VETO"))
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]
@@ -1362,9 +2289,10 @@ mod tests {
     fn active_vetoes_respects_ttl() {
         let mut cfg = KairaConfig::default();
         cfg.insight_ttl_seconds = 600;
-        let st = MindState {
+        let now = now_epoch();
+        let st = MarketMindState {
             latest_insight: Some(json!({
-                "epoch": now_epoch(),
+                "epoch": now,
                 "executive_briefing": "Testo valido di almeno venti caratteri.",
                 "symbol_insights": [
                     { "symbol": "NVDA", "bias": "VETO", "veto_buy": true, "score": -0.8, "thesis": "Export ban" },
@@ -1373,19 +2301,19 @@ mod tests {
             })),
             ..Default::default()
         };
-        let v = active_vetoes_from(&st, &cfg);
+        let v = collect_vetoes_from_market("aegis.toml", &st, &cfg, false, now);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0]["symbol"], "NVDA");
 
-        let st_old = MindState {
+        let st_old = MarketMindState {
             latest_insight: Some(json!({
-                "epoch": now_epoch() - 1200,
+                "epoch": now - 1200,
                 "executive_briefing": "Testo valido ma scaduto da venti minuti.",
                 "symbol_insights": [{ "symbol": "NVDA", "bias": "VETO", "veto_buy": true }]
             })),
             ..Default::default()
         };
-        assert!(active_vetoes_from(&st_old, &cfg).is_empty());
+        assert!(collect_vetoes_from_market("aegis.toml", &st_old, &cfg, false, now).is_empty());
     }
 
     #[test]
@@ -1424,5 +2352,316 @@ mod tests {
             assert!((delta - *exp).abs() <= 2, "step {idx}: expected ~{exp}, got {delta}");
             assert_eq!(st.consecutive_failures, (idx + 1) as u32);
         }
+    }
+
+    #[test]
+    fn per_market_isolation_legacy_migration_and_override_restore() {
+        let now = now_epoch();
+        let mut cfg = KairaConfig::default();
+        cfg.insight_ttl_seconds = 600;
+        cfg.event_cooldown_seconds = 60;
+        cfg.min_interval_seconds = 900;
+
+        let mut st = MindState {
+            latest_insight: Some(json!({
+                "epoch": now - 10,
+                "mercato": "aegis.toml",
+                "executive_briefing": "Analisi USA valida e leggibile.",
+                "symbol_insights": [
+                    { "symbol": "NVDA", "bias": "VETO", "veto_buy": true, "thesis": "Indagine" }
+                ]
+            })),
+            last_regime_seen: Some("RISK-ON".into()),
+            last_run_epoch: now - 120,
+            ..Default::default()
+        };
+        migrate_legacy_state(&mut st);
+        assert!(st.markets.contains_key("aegis.toml"));
+
+        st.markets.insert("aegis_crypto.toml".into(), MarketMindState {
+            latest_insight: Some(json!({
+                "epoch": now - 5,
+                "mercato": "aegis_crypto.toml",
+                "executive_briefing": "Analisi Crypto indipendente da USA.",
+                "symbol_insights": [
+                    { "symbol": "SOL-USD", "bias": "VETO", "veto_buy": true, "thesis": "Outage rete" }
+                ]
+            })),
+            last_regime_seen: Some("CRISI".into()),
+            last_run_epoch: now - 120,
+            ..Default::default()
+        });
+
+        let usa_v = collect_vetoes_from_market("aegis.toml", &st.markets["aegis.toml"], &cfg, false, now);
+        let crypto_v = collect_vetoes_from_market("aegis_crypto.toml", &st.markets["aegis_crypto.toml"], &cfg, false, now);
+        assert_eq!(usa_v.len(), 1);
+        assert_eq!(usa_v[0]["symbol"], "NVDA");
+        assert_eq!(crypto_v.len(), 1);
+        assert_eq!(crypto_v[0]["symbol"], "SOL-USD");
+
+        // Nessun falso cambio regime se USA resta RISK-ON mentre Crypto e' in CRISI
+        assert!(should_auto_trigger_from(&st, &cfg, "aegis.toml", "RISK-ON", 10, 0, now).is_none());
+        let trig = should_auto_trigger_from(&st, &cfg, "aegis.toml", "RISK-OFF", 10, 0, now);
+        assert!(trig.as_deref().unwrap_or("").contains("RISK-ON -> RISK-OFF"));
+
+        // Override e restore
+        assert!(override_veto_in(&mut st, "aegis.toml", "nvda", "Falso positivo confermato", now).is_ok());
+        assert!(collect_vetoes_from_market("aegis.toml", &st.markets["aegis.toml"], &cfg, false, now).is_empty());
+        let ui_v = collect_vetoes_from_market("aegis.toml", &st.markets["aegis.toml"], &cfg, true, now);
+        assert_eq!(ui_v.len(), 1);
+        assert_eq!(ui_v[0]["overridden"], true);
+        assert!(restore_veto_in(&mut st, "aegis.toml", "NVDA").is_ok());
+        assert_eq!(collect_vetoes_from_market("aegis.toml", &st.markets["aegis.toml"], &cfg, false, now).len(), 1);
+    }
+
+    #[test]
+    fn build_market_prompt_includes_quant_ticker_and_postmortem() {
+        let ctx = json!({
+            "mercatoNome": "USA",
+            "regime": "RISK-ON",
+            "regimeLento": "RISK-ON",
+            "vix": 15.2,
+            "breadth": 0.68,
+            "titoloQuant": {
+                "simbolo": "NVDA",
+                "data": "2026-12-07",
+                "valuta": "USD",
+                "prezzo": 140.5,
+                "distSma200": 0.18,
+                "aboveEma50": 1.0,
+                "rsi14": 62.3,
+                "mom1m": 0.05,
+                "mom3m": 0.14,
+                "mom6m": 0.32,
+                "mom12_1m": 0.55,
+                "dd52": -0.04,
+                "minervini": 5,
+                "buffett": 3,
+                "vcpRatio": 0.64,
+                "vcpReady": true,
+                "conferme": 5,
+                "confermeMax": 6,
+                "orizzonte": 63,
+                "pSu": 0.61,
+                "pRel": 0.58,
+                "kelly": 1.25,
+                "volAnnua": 0.34,
+                "stop2Atr": 128.0,
+                "stopDistPct": 0.089,
+                "var95": -0.032,
+                "cvar95": -0.045,
+                "redFlags": ["EUFORIA / ESTENSIONE: test"]
+            }
+        });
+        let msgs = build_market_prompt("Manuale", Some("NVDA"), None, &ctx);
+        let txt = msgs[0]["content"].as_str().unwrap();
+        assert!(txt.contains("DATI QUANTITATIVI AEGIS SU NVDA"));
+        assert!(txt.contains("Minervini 5/5"));
+        assert!(txt.contains("Buffett 3/3"));
+        assert!(txt.contains("VCP ratio=0.64 (pronto: SI)"));
+        assert!(txt.contains("P(su)=+61.0%"));
+        assert!(txt.contains("VaR95(1g)=-3.2%"));
+        assert!(txt.contains("Stop 2xATR=128.00"));
+        assert!(txt.contains("EUFORIA / ESTENSIONE: test"));
+
+        let pm = build_postmortem_prompt("backtest", "USA", &json!({ "cagr": 0.18, "maxDrawdown": -0.14 }), Some("Come ridurre il DD?"));
+        let pm_txt = pm[0]["content"].as_str().unwrap();
+        assert!(pm_txt.contains("SCHEMA JSON OBBLIGATORIO"));
+        assert!(pm_txt.contains("Come ridurre il DD?"));
+    }
+
+    #[test]
+    fn mock_http_sse_cluster_memory_progress_and_readonly_lists() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().unwrap();
+        let captured_chat = std::sync::Arc::new(Mutex::new(String::new()));
+        let captured_clone = captured_chat.clone();
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req_bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                while let Ok(n) = sock.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&buf[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if let Some(tot) = expected_total {
+                        if req_bytes.len() >= tot {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_bytes).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /api/chat ") {
+                    *captured_clone.lock().unwrap() = req_str.clone();
+                    let sse_body = concat!(
+                        "data: {\"tool\":{\"name\":\"web_search\",\"args\":{\"query\":\"NVDA earnings\"}}}\n\n",
+                        "data: {\"kaira\":{\"node_name\":\"kay-5090\",\"node_local\":false,\"tok_s\":88.4}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"market_stance\\\":\\\"BULLISH\\\",\\\"executive_briefing\\\":\\\"Domanda AI solida e margini stabili.\\\"}\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse_body.len(),
+                        sse_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if first_line.starts_with("GET /api/memories ") {
+                    let body = r#"{"memories":[{"id":"mem-macro","title":"Macro Q4"}]}"#;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if first_line.starts_with("GET /api/research ") {
+                    let body = r#"{"sessions":[{"id":"res-1","query":"Semiconductor capex"}]}"#;
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = KairaConfig::default();
+        cfg.enabled = true;
+        cfg.base_url = format!("http://{addr}");
+        cfg.cluster_nodes = vec!["kay-5090".into(), "local".into()];
+        cfg.default_memory_id = "mem-macro".into();
+        cfg.default_memory_part = "macro".into();
+        let cfg = cfg.sanitize();
+
+        let mems = fetch_memories(&cfg).expect("fetch_memories");
+        assert_eq!(mems["items"][0]["id"], "mem-macro");
+        let ress = fetch_research(&cfg).expect("fetch_research");
+        assert_eq!(ress["items"][0]["id"], "res-1");
+
+        // Disabled config must NOT make any HTTP request
+        let mut cfg_off = cfg.clone();
+        cfg_off.enabled = false;
+        assert!(fetch_memories(&cfg_off).is_err());
+
+        let msgs = vec![json!({ "role": "user", "content": "Test" })];
+        let mut seen_ticks = Vec::new();
+        let res = chat_sse(&cfg, &msgs, true, "aegis.toml", "aegis-test-1", None, Some(2));
+        assert!(res.ok);
+        assert_eq!(res.meta["node_name"], "kay-5090");
+        assert_eq!(res.meta["node_local"], false);
+        assert_eq!(res.web_queries, vec!["NVDA earnings"]);
+
+        let req_raw = captured_chat.lock().unwrap().clone();
+        assert!(req_raw.contains("\"cluster_nodes\":[\"kay-5090\",\"local\"]"));
+        assert!(req_raw.contains("\"memory\":{\"id\":\"mem-macro\",\"part\":\"macro\"}"));
+
+        // Verifica hook progress su stream
+        let sse = "data: {\"tool\":{\"name\":\"web_search\",\"args\":{\"query\":\"BTC ETF\"}}}\n\ndata: {\"kaira\":{\"node_name\":\"local\",\"node_local\":true,\"tok_s\":45.0}}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ciao\"}}]}\n\ndata: [DONE]\n\n";
+        let _ = parse_sse_stream_with_hooks(Cursor::new(sse.as_bytes()), None, None, |t| seen_ticks.push(t.clone()));
+        assert!(seen_ticks.iter().any(|t| t.phase == "web_search" && t.current_query.as_deref() == Some("BTC ETF")));
+        assert!(seen_ticks.iter().any(|t| t.phase == "generating" && t.node_name.as_deref() == Some("local")));
+
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn cooperative_cancel_stops_slow_sse_without_hanging() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind cancel mock");
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf);
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"inizio\"}}]}\n\n";
+                let _ = sock.write_all(headers.as_bytes());
+                let _ = sock.flush();
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+        });
+
+        let ag = http_agent(1);
+        let resp = ag.post(&format!("http://{addr}/api/chat")).send_json(json!({ "test": true })).unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let res = parse_sse_stream_with_hooks(
+            BufReader::new(resp.into_reader()),
+            Some(&cancel),
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_| {},
+        );
+        assert!(res.cancelled);
+        assert!(!res.ok);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn veto_audit_evaluates_5d_and_20d_returns() {
+        use crate::config::Settings;
+        use crate::data::{Candle, Series};
+        let base_day = crate::data::date_to_day("2024-01-02").unwrap();
+        let make_series = |sym: &str, step: f64| -> Series {
+            let candles = (0..300)
+                .map(|i| {
+                    let px = 100.0 + (i as f64) * step;
+                    Candle { day: base_day + i as i64, open: px, high: px + 1.0, low: px - 1.0, close: px, volume: 100_000.0, div: 0.0, adj: 1.0 }
+                })
+                .collect();
+            Series { symbol: sym.into(), candles, currency: "USD".into(), expires: 0 }
+        };
+        let mut st = Settings::default();
+        st.universe.benchmark = "SPY".into();
+        st.universe.symbols = vec!["NVDA".into()];
+        let pn = crate::panel::build(&[make_series("SPY", 0.5), make_series("NVDA", 1.0)], &st).expect("panel build");
+        let nvda_idx = pn.index_of("NVDA").unwrap();
+        let day0 = crate::data::day_to_date(pn.days[250]);
+        let p0 = pn.quoted(nvda_idx, 250, pn.close[nvda_idx][250]);
+        let p5_exp = pn.quoted(nvda_idx, 255, pn.close[nvda_idx][255]) / p0 - 1.0;
+        let p20_exp = pn.quoted(nvda_idx, 270, pn.close[nvda_idx][270]) / p0 - 1.0;
+
+        let mut entries = vec![VetoAuditEntry {
+            id: "aegis.toml-NVDA-1".into(),
+            market: "aegis.toml".into(),
+            symbol: "NVDA".into(),
+            issued_epoch: 1000,
+            issued_date: day0,
+            price_at_veto: Some(p0),
+            thesis: "Test veto".into(),
+            overridden: false,
+            override_reason: None,
+            ret_5d: None,
+            ret_20d: None,
+            evaluated_at: None,
+        }];
+        let changed = evaluate_veto_audit_entries(&mut entries, "aegis.toml", Some(&pn), 2000);
+        assert!(changed);
+        assert!((entries[0].ret_5d.unwrap() - p5_exp).abs() < 1e-9);
+        assert!((entries[0].ret_20d.unwrap() - p20_exp).abs() < 1e-9);
+        assert_eq!(entries[0].evaluated_at, Some(2000));
     }
 }
