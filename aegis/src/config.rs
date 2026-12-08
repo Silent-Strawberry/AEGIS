@@ -486,13 +486,13 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Carica la configurazione. Se il file esiste ma contiene errori si FERMA: continuare con i
+    /// Carica la configurazione. Se il file manca o contiene errori si FERMA (fail-closed): continuare con i
     /// default farebbe girare (e salvare sopra il file) un universo diverso da quello dell'utente.
     pub fn load(path: &Path) -> Result<Settings, String> {
-        let mut s = match std::fs::read_to_string(path) {
-            Ok(txt) => toml::from_str::<Settings>(&txt).map_err(|e| format!("errore in {}:\n{e}\nCorreggi il file (nessuna modifica e' stata fatta).", path.display()))?,
-            Err(_) => Settings::default(),
-        };
+        let txt = std::fs::read_to_string(path)
+            .map_err(|e| format!("impossibile leggere {}: {e}", path.display()))?;
+        let mut s = toml::from_str::<Settings>(&txt)
+            .map_err(|e| format!("errore in {}:\n{e}\nCorreggi il file (nessuna modifica e' stata fatta).", path.display()))?;
         s.params.sanitize();
         for e in s.ensemble.iter_mut() {
             e.sanitize();
@@ -620,5 +620,12 @@ mod tests {
         let mut bad = Settings::default();
         bad.costs.min_order_value = -5.0;
         assert!(bad.validate().iter().any(|x| x.contains("minimo ordine")));
+    }
+
+    #[test]
+    fn load_missing_file_fails_closed() {
+        let missing = std::env::temp_dir().join(format!("aegis_missing_cfg_{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        assert!(Settings::load(&missing).is_err());
     }
 }
