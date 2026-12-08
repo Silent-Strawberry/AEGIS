@@ -151,6 +151,51 @@ Quando le modifiche al codice di KAIRA saranno terminate e vorrai riattivare l'i
 
 ---
 
-## 7. Nota di Separazione Repository
+## 7. Gap Analysis e Piano di Integrazione Completo (Collegamenti Mancanti)
+
+Dall'audit statico incrociato tra **AEGIS** (`src/kaira_ai.rs`, `src/live.rs`, `src/server.rs`, `gui/views/*.js`) e **KAIRA** (`src/host/Api.cs`, `Engine.cs`, `WebTools.cs`) emergono **10 collegamenti mancanti o parziali**, ordinati per impatto operativo su sicurezza, affidabilità multi-mercato e qualità delle analisi:
+
+| Priorità | # | Area | Stato Attuale | Collegamento Mancante / Fix Previsto |
+| :--- | :-: | :--- | :--- | :--- |
+| **P0** | 1 | `MindState` per-mercato | Stato globale unico (`latest_insight`, `last_regime_seen`, `last_run_epoch`) | Isolare `MindState` e `active_vetoes(market)` per mercato (`europa` / `usa` / `crypto`) |
+| **P0** | 2 | Contesto quantitativo single-ticker | `analizza.js` invia solo `{ m, simbolo, web: true }` | Costruire `build_kaira_context` lato AEGIS con SMA200, RSI, Mom, Minervini/Buffett/VCP, Red Flags, P(su), VaR/CVaR, stop ATR |
+| **P0** | 3 | UI dedicata `VETO-AI` e override tracciabile | Il veto blocca i `COMPRA` solo nei log/proposte senza UI dedicata | Badge `VETO-AI` con tesi, TTL residuo e bottone override manuale tracciato in `Segnali` e `Conto Reale` |
+| **P0** | 4 | Annullamento esplicito (`cancel`) | Nessun endpoint di stop; attesa fino a timeout (120–180s) | `POST /api/kaira/cancel` su AEGIS: azzera `RUNNING` e chiude lo stream HTTP (KAIRA rileva `clientGone` senza bisogno di `X-KAIRA-Token`) |
+| **P1** | 5 | Streaming stato/progresso live | Spinner statico per 120–180s durante `/api/chat` | Inoltrare stato fasi (`web_search`, `tok/s`, nodo cluster) verso la UI AEGIS |
+| **P1** | 6 | Routing `ClusterRouter` | `cluster_nodes` non esposto in configurazione AEGIS | Supporto `cluster_nodes` / `node_name` / `node_local` da `kaira_ai.json` per scegliere nodo locale o GPU dedicata |
+| **P1** | 7 | Memoria condivisa & ricerca KAIRA | Nessun uso di `/api/memories`, `/api/research` o `ChatRequest.memory` | Lettura read-only `GET /api/memories` & `GET /api/research` e allegato `memory: {"id","part"}` nei prompt |
+| **P1** | 8 | Diagnosi post-mortem su Simulazioni & Backtest | Bottone KAIRA presente solo su Panoramica e Analizza titolo | Bottone **"Chiedi a KAIRA (Post-Mortem)"** in `simulazioni.js` e `laboratorio.js` con metriche CAGR/DD/PF/regime |
+| **P2** | 9 | Snapshot compatto AEGIS → KAIRA | KAIRA non ha un endpoint di lettura rapida dello stato AEGIS | Endpoint read-only `GET /api/ai/snapshot` (< 4 KB JSON) su AEGIS |
+| **P2** | 10 | Healthcheck & Audit efficacia veti | Nessun check KAIRA in `/api/reale/salute` né storico accuracy | Check non bloccante in `/api/reale/salute` + audit storico `VETO-AI` vs rendimento successivo del titolo |
+
+### Dettaglio Specifiche Tecniche (P0 → P2)
+
+#### P0 — Critici per correttezza multi-mercato e controllo operativo
+1. **Isolamento `MindState` e `active_vetoes(market)` per mercato** (`src/kaira_ai.rs`, `src/live.rs`):
+   - *Problema*: oggi `MindState` conserva un solo `latest_insight`, un solo `last_regime_seen` e un solo `last_run_epoch`. Nel bot multi-mercato (`europa`, `usa`, `crypto`), l'analisi di Crypto sovrascrive l'insight e il regime di USA/Europa e fa scattare falsi cambi di regime tra mercati diversi.
+   - *Soluzione*: indicizzare `MindState` per chiave mercato (`HashMap<String, MarketMindState>`), filtrare `active_vetoes(market)` sul mercato corrente e mostrare l'insight per mercato nella UI Panoramica/Segnali.
+2. **Contesto quantitativo completo su Analisi Singolo Titolo** (`gui/views/analizza.js`, `src/server.rs`, `src/kaira_ai.rs`):
+   - *Problema*: `askKaira` invia solo `{ m: market(), simbolo: s, web: true }`, quindi KAIRA risponde senza conoscere gli indicatori calcolati da AEGIS.
+   - *Soluzione*: passare (o calcolare server-side in `build_kaira_context`) prezzo, distanze SMA50/SMA200, RSI(14), Momentum 20/60g, punteggi Minervini/Buffett/VCP, eventuali Red Flags, probabilità `P(su)`, VaR/CVaR e stop ATR nel prompt strutturato.
+3. **UI dedicata `VETO-AI` con tesi, TTL e override manuale tracciato** (`gui/views/segnali.js`, `gui/views/reale.js`, `src/kaira_ai.rs`):
+   - *Problema*: quando `apply_ai_vetoes()` trasforma un `COMPRA` in `VETO-AI`, la motivazione e la scadenza non sono visibili chiaramente in tabella né sbloccabili manualmente in caso di falso positivo.
+   - *Soluzione*: esporre i veti attivi in `Segnali` / `Conto Reale` con badge `VETO-AI`, tesi sintetica, TTL residuo e azione `Sblocca veto (Override)` registrata nei log di audit (solo su conferma utente; `VENDI` resta sempre non bloccabile).
+4. **Endpoint di annullamento esplicito `POST /api/kaira/cancel`** (`src/server.rs`, `src/kaira_ai.rs`, UI):
+   - *Problema*: se una richiesta verso KAIRA impiega troppo tempo o blocca lo stato `RUNNING`, non esiste un comando per interromperla subito.
+   - *Soluzione*: aggiungere `POST /api/kaira/cancel` in AEGIS che imposta un flag di cancellazione e lascia cadere la connessione HTTP in corso: KAIRA rileva `clientGone` sul socket e interrompe la generazione in sicurezza senza richiedere `X-KAIRA-Token` (che invece sarebbe necessario per `/api/chat/cancel`).
+
+#### P1 — Potenziamento analisi, cluster e memoria
+5. **Streaming stato/progresso live verso UI AEGIS**: esporre lo stato di avanzamento della richiesta (fase `web_search` con query in corso, token/s, nodo cluster attivo) via polling leggero o SSE invece di mostrare uno spinner statico per 120–180s.
+6. **Routing `ClusterRouter` via `kaira_ai.json`**: supportare campi opzionali `cluster_nodes` e preferenze `node_name` / `node_local` in `ChatRequest` così da instradare analisi pesanti su nodo GPU remoto (es. `kay` 5090) o locale senza toccare KAIRA.
+7. **Integrazione read-only Memoria e Ricerche KAIRA**: interrogare `GET /api/memories` e `GET /api/research` (sola lettura) e permettere di allegare `memory: {"id", "part"}` alle richieste `/api/chat` per fornire contesto storico persistente (es. note macro o report precedenti).
+8. **Diagnosi Post-Mortem su Simulazioni e Backtest** (`gui/views/simulazioni.js`, `gui/views/laboratorio.js`): aggiungere un bottone dedicato che invii a KAIRA il riepilogo della simulazione/walk-forward (CAGR, Max Drawdown, Profit Factor, Win Rate, Sharpe, distribuzione regimi e peggiori trade) per ottenere una critica strutturata dei punti deboli.
+
+#### P2 — Osservabilità bidirezionale e audit storico
+9. **Endpoint compatto `GET /api/ai/snapshot` su AEGIS**: esporre uno snapshot JSON read-only sotto i 4 KB (regime Radar per mercato, posizioni aperte, PnL/DD, ultimi segnali e veti attivi) pronto per essere letto in futuro da un tool KAIRA → AEGIS.
+10. **Check non bloccante in `/api/reale/salute` & Audit efficacia `VETO-AI`**: includere lo stato KAIRA come avviso informativo non bloccante nella salute del conto reale e registrare l'esito ex-post (rendimento a +5g/+20g dei titoli vetati) per misurare se i veti AI migliorano o frenano la strategia.
+
+---
+
+## 8. Nota di Separazione Repository
 
 `src/kaira_ai.rs` e `INTEGRAZIONE_KAIRA.md` appartengono esclusivamente al repository **AEGIS** (`Silent-Strawberry/AEGIS`) e non devono mai essere inclusi in PR verso `JustVugg/colibri`.
