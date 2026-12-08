@@ -588,6 +588,7 @@ pub fn settings_json(cfg: &Path) -> Result<Value, String> {
             json!({
                 "id": a.id, "nome": a.nome, "broker": s.broker, "attivo": s.attivo, "autoEsegui": s.auto_esegui,
                 "budget": s.budget, "maxOrdine": s.max_ordine, "maxOrdiniGiorno": s.max_ordini_giorno,
+                "autoLimiti": s.auto_limiti, "autoBudgetPct": s.auto_budget_pct, "autoMaxOrdinePct": s.auto_max_ordine_pct,
                 "limitCollarBps": s.limit_collar_bps, "duplicateWindowSec": s.duplicate_window_sec,
                 "maxPriceDevPct": s.max_price_dev_pct, "maxDataAgeDays": s.max_data_age_days,
                 "maxDailyLossPct": s.max_daily_loss_pct
@@ -600,7 +601,7 @@ pub fn settings_json(cfg: &Path) -> Result<Value, String> {
         "costi": { "commissionePct": st.costs.commission_pct, "commissioneMin": st.costs.commission_min, "commissioneMax": st.costs.commission_max, "slippageBps": st.costs.slippage_bps, "azioniIntere": st.costs.whole_shares },
         "tasse": { "attive": st.tax.enabled, "aliquota": st.tax.rate, "aliquotaDividendi": st.tax.dividend_rate, "anniZainetto": st.tax.loss_carry_years },
         "protezioni": protections(&st),
-        "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno, "limitCollarBps": live.limit_collar_bps, "duplicateWindowSec": live.duplicate_window_sec, "maxPriceDevPct": live.max_price_dev_pct, "maxDataAgeDays": live.max_data_age_days, "maxDailyLossPct": live.max_daily_loss_pct },
+        "limiti": { "broker": live.broker, "budget": live.budget, "maxOrdine": live.max_ordine, "maxOrdiniGiorno": live.max_ordini_giorno, "autoLimiti": live.auto_limiti, "autoBudgetPct": live.auto_budget_pct, "autoMaxOrdinePct": live.auto_max_ordine_pct, "limitCollarBps": live.limit_collar_bps, "duplicateWindowSec": live.duplicate_window_sec, "maxPriceDevPct": live.max_price_dev_pct, "maxDataAgeDays": live.max_data_age_days, "maxDailyLossPct": live.max_daily_loss_pct },
         "limitiTutti": limiti_tutti,
         "fisco": rep.map(|r| json!({ "tasse": r["tasse"], "commissioni": r["commissioni"], "zainetto": r["zainetto"], "inizio": r["inizio"], "fine": r["fine"], "valuta": r["valuta"] })),
     }))
@@ -654,21 +655,34 @@ pub fn save_settings(cfg: &Path, body: &Value) -> Result<(), String> {
             let max_price_dev_pct = if v.get("maxPriceDevPct").is_some() { Some(num_in(v, "maxPriceDevPct", 0.0, 0.5, "Guardia Fat-Finger (%)")?) } else { None };
             let max_data_age_days = if v.get("maxDataAgeDays").is_some() { Some(num_in(v, "maxDataAgeDays", 0.0, 365.0, "Eta' massima dati (giorni)")? as i64) } else { None };
             let max_daily_loss_pct = if v.get("maxDailyLossPct").is_some() { Some(num_in(v, "maxDailyLossPct", 0.0, 0.5, "Circuit Breaker perdita giornaliera (%)")?) } else { None };
-            crate::live::with_state_mut_for(cfg, &acct, |s| {
+            let auto_limiti = v.get("autoLimiti").and_then(|x| x.as_bool());
+            let auto_budget_pct = if v.get("autoBudgetPct").is_some() { Some(num_in(v, "autoBudgetPct", 0.05, 1.0, "Quota capitale per il bot (%)")?) } else { None };
+            let auto_max_ordine_pct = if v.get("autoMaxOrdinePct").is_some() { Some(num_in(v, "autoMaxOrdinePct", 0.05, 1.0, "Max singolo ordine (% del budget)")?) } else { None };
+            let (sync_needed, broker_id) = crate::live::with_state_mut_for(cfg, &acct, |s| {
                 let real_money = crate::broker::info(&s.broker).map(|b| b.real_money).unwrap_or(false);
-                if s.auto_esegui && real_money && !(budget > 0.0 && max_ordine > 0.0 && max_ordini_giorno > 0) {
+                let next_auto = auto_limiti.unwrap_or(s.auto_limiti);
+                if s.auto_esegui && real_money && !next_auto && !(budget > 0.0 && max_ordine > 0.0 && max_ordini_giorno > 0) {
                     return Err("con auto-esecuzione attiva su soldi veri devi mantenere Budget > 0, Max ordine > 0 e Max ordini/giorno > 0 (oppure disattiva prima l'auto-esecuzione)".into());
                 }
                 s.budget = budget;
                 s.max_ordine = max_ordine;
                 s.max_ordini_giorno = max_ordini_giorno;
+                if let Some(x) = auto_limiti { s.auto_limiti = x; }
+                if let Some(x) = auto_budget_pct { s.auto_budget_pct = x; }
+                if let Some(x) = auto_max_ordine_pct { s.auto_max_ordine_pct = x; }
                 if let Some(x) = limit_collar_bps { s.limit_collar_bps = x; }
                 if let Some(x) = duplicate_window_sec { s.duplicate_window_sec = x; }
                 if let Some(x) = max_price_dev_pct { s.max_price_dev_pct = x; }
                 if let Some(x) = max_data_age_days { s.max_data_age_days = x; }
                 if let Some(x) = max_daily_loss_pct { s.max_daily_loss_pct = x; }
-                Ok(())
-            })
+                Ok((s.auto_limiti, s.broker.clone()))
+            })?;
+            if sync_needed && !broker_id.is_empty() && crate::broker::has_keys_for(&broker_id, &acct) {
+                if let Ok(a) = crate::broker::with_account_scope(&acct, || crate::broker::account(&broker_id)) {
+                    let _ = crate::live::sync_auto_limits(cfg, &acct, a.equity);
+                }
+            }
+            Ok(())
         }
         x => Err(format!("sezione sconosciuta: {x}")),
     }
